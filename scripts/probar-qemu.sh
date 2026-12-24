@@ -5,6 +5,26 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ESP=${1:-"$ROOT/kernel-rust/esp"}
+# M-442 carril 10: puertos y espera parametrizables. Con puertos
+# fijos, dos corridas en la misma maquina (carriles en paralelo o
+# matriz de CI) se pisan: el servidor local de una recibe el GET o
+# la consulta DNS de la otra, o ni siquiera puede escuchar. La
+# suite scripts/regresion-qemu.sh elige puertos libres y los pasa
+# por estas variables; sin ellas el comportamiento es el de siempre.
+PUERTO_TCP=${CHASEOS_PUERTO_TCP:-18080}
+PUERTO_DNS=${CHASEOS_PUERTO_DNS:-19001}
+# Vueltas de 0,2 s esperando la terminal (150 = 30 s de siempre;
+# bajo carga paralela OVMF tarda mas y 30 s dio falsos fallos).
+ESPERA_TERMINAL=${CHASEOS_ESPERA_TERMINAL:-150}
+# Vueltas de 0,2 s esperando el siguiente prompt "chase> " tras
+# cada comando (300 = 60 s). Antes se dormia 1 s fijo por comando
+# (4 s en calibrar): con la maquina cargada el huesped no alcanza
+# a responder, los comandos se encolan/pierden en el FIFO y la
+# prueba falla por temporizacion, no por el kernel (medido en
+# M-442: 10/44 marcadores con carga 11 y seis QEMU en paralelo).
+# Esperar el prompt real sincroniza con el huesped y ademas
+# acelera la corrida normal, que ya no duerme de mas.
+ESPERA_CMD=${CHASEOS_ESPERA_CMD:-300}
 # Siempre recompilar: probar un BOOTX64.EFI viejo daria un OK falso.
 export PATH="$HOME/.cargo/bin:$PATH"
 (cd "$ROOT/kernel-rust" && cargo build --release)
@@ -94,12 +114,12 @@ PY
 # cliente TCP del kernel. QEMU reenvia con guestfwd el destino
 # 10.0.2.100:80 del huesped a 127.0.0.1:18080 de esta maquina:
 # sin internet, sin DNS y con la peticion guardada como prueba.
-python3 - "$TMP" <<'PYTCP' &
+python3 - "$TMP" "$PUERTO_TCP" <<'PYTCP' &
 import socket, sys
 tmp = sys.argv[1]
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 18080))
+srv.bind(("127.0.0.1", int(sys.argv[2])))
 srv.listen(1)
 srv.settimeout(180)
 open(tmp + "/tcp.ready", "w").write("listo\n")
@@ -130,12 +150,12 @@ SPID=$!
 # Ethernet/IP/UDP/DNS real y checksums correctos. El kernel
 # consulta y parsea de verdad; en hardware real el DNS
 # vendra del DHCP de la red y respondera un servidor real.
-python3 - "$TMP" <<'PYDNS' &
+python3 - "$TMP" "$PUERTO_DNS" <<'PYDNS' &
 import socket, struct, sys
 tmp = sys.argv[1]
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 19001))
+srv.bind(("127.0.0.1", int(sys.argv[2])))
 srv.listen(1)
 srv.settimeout(180)
 open(tmp + "/dns.ready", "w").write("listo\n")
@@ -204,9 +224,9 @@ qemu-system-x86_64 -machine q35 -m 256M \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$TMP/VARS.fd" \
   -drive file=fat:rw:"$ESP",format=raw,if=ide \
-  -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:18080 \
+  -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:"$PUERTO_TCP" \
   -netdev hubport,id=hub0,hubid=0,netdev=n0 \
-  -netdev socket,id=sock0,connect=127.0.0.1:19001 \
+  -netdev socket,id=sock0,connect=127.0.0.1:"$PUERTO_DNS" \
   -netdev hubport,id=hub1,hubid=0,netdev=sock0 \
   -netdev hubport,id=hubg,hubid=0 \
   -device virtio-net-pci,netdev=hubg,disable-modern=on \
@@ -225,7 +245,7 @@ cat "$TMP/mon.out" > "$TMP/monitor.log" &
 i=0
 while ! grep -q 'CHASEOS_RUST_TERMINAL_OK' "$TMP/serial.log" 2>/dev/null; do
   i=$((i+1))
-  [ $i -lt 150 ] || { cat "$TMP/serial.log"; echo "FALLO: terminal no vista" >&2; exit 1; }
+  [ $i -lt "$ESPERA_TERMINAL" ] || { cat "$TMP/serial.log"; echo "FALLO: terminal no vista" >&2; exit 1; }
   sleep 0.2
 done
 # Etapa 8 (M-400): teclas PS/2 reales por el monitor de QEMU.
@@ -248,14 +268,31 @@ sleep 1
 printf 'mouse_button 0\n' > "$TMP/mon.in"
 sleep 1
 for cmd in ayuda init memoria asignador cpu pci reloj drivers disco fat red tareas gdt paginacion teclado raton audio syscall usuario usuario temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+  antes=$(grep -c 'chase> ' "$TMP/serial.log" 2>/dev/null || true)
   printf '%s\r' "$cmd" > "$TMP/ser.in"
-  # calibrar espera dos cambios de segundo del RTC: darle aire
-  # para que los comandos siguientes no se pierdan en el FIFO.
-  if [ "$cmd" = calibrar ]; then sleep 4; else sleep 1; fi
+  # fallo detiene el nucleo con diagnostico: no vuelve el prompt.
+  if [ "$cmd" != fallo ]; then
+    i=0
+    while [ "$(grep -c 'chase> ' "$TMP/serial.log" 2>/dev/null || true)" -le "$antes" ]; do
+      i=$((i+1))
+      if [ $i -ge "$ESPERA_CMD" ]; then
+        cat "$TMP/serial.log"
+        echo "FALLO: sin prompt tras el comando: $cmd" >&2; exit 1
+      fi
+      sleep 0.2
+    done
+  fi
 done
 sleep 1
 kill "$QPID" 2>/dev/null || true
 QPID=""
+# Esperar a que el cat del FIFO serial termine de vaciar al
+# registro antes de verificar: verificar con el vaciado a medias
+# dio "no se vio" de marcadores que si estaban en camino.
+i=0
+while [ -n "$CPID" ] && kill -0 "$CPID" 2>/dev/null && [ $i -lt 25 ]; do
+  sleep 0.2; i=$((i+1))
+done
 sleep 0.5
 cat "$TMP/serial.log"
 for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
@@ -268,8 +305,14 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
 done
 # Segunda medicion: tras aplicar la cuenta calibrada, un segundo
 # RTC debe dar ~1000 ticks; si no, la calibracion no se aplico.
-awk '/ticks APIC por segundo RTC:/{n++; v=$6} END{
-  if (n < 2 || v < 900 || v > 1100) {
+# Rango estricto por defecto (900-1100, el de CI). En un
+# anfitrion saturado el tiempo del huesped se dilata y se han
+# medido ~530 ticks/s con los 44 marcadores presentes (M-442);
+# solo para ese caso declarado se puede ensanchar con
+# CHASEOS_TICKS_MIN/CHASEOS_TICKS_MAX, nunca en CI.
+awk -v min="${CHASEOS_TICKS_MIN:-900}" -v max="${CHASEOS_TICKS_MAX:-1100}" \
+  '/ticks APIC por segundo RTC:/{n++; v=$6} END{
+  if (n < 2 || v < min || v > max) {
     print "FALLO: segunda medicion tras calibrar: " v " ticks/s" > "/dev/stderr"; exit 1
   }
   print "segunda medicion tras calibrar: " v " ticks/s (meta 1000)"

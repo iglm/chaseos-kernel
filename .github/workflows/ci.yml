@@ -4,12 +4,34 @@ name: CI
 # nadie lo notara. Este flujo compila el kernel UEFI, lo arranca
 # en QEMU/OVMF con la prueba real de la casa y corre las pruebas
 # Go con detector de carreras.
+#
+# Revision M-442 carril 10 (pruebas y endurecimiento):
+# - timeout-minutes: un QEMU colgado ya no quema las 6 h por
+#   defecto de GitHub Actions.
+# - concurrency: corridas superadas de la misma rama se cancelan.
+# - La puerta QEMU es la suite de regresion
+#   (scripts/regresion-qemu.sh), que deriva todos los marcadores
+#   CHASEOS_RUST_*_OK del fuente y falla si falta cualquiera o si
+#   aparece un marcador negativo; su registro queda como
+#   artefacto cuando algo falla (antes el registro vivia en un
+#   temporal que la propia prueba borraba).
+# - Autoprueba negativa: la suite debe RECHAZAR un registro
+#   truncado; si algun dia deja de poder fallar, CI lo caza.
+# Pendiente anotado, no hecho aqui: fijar las acciones por SHA
+# completo (hoy van por etiqueta mayor) y fijar la version de
+# Rust (hoy stable flotante; el kernel es cero crates y edicion
+# 2021, asi que el riesgo es bajo, pero la reproducibilidad
+# exacta pide un rust-toolchain.toml acordado).
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   kernel-y-go:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,13 +39,30 @@ jobs:
           targets: x86_64-unknown-uefi
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version-file: controladores-go/go.mod
+      - name: Versiones de la cadena de herramientas
+        run: rustc --version && cargo --version && go version
       - name: Instalar QEMU y OVMF
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf
       - name: Compilar kernel Rust UEFI (cero crates)
         run: cd kernel-rust && cargo build --release
-      - name: Arrancar en QEMU y verificar terminal real
-        run: sh scripts/probar-qemu.sh
+      - name: Autoprueba negativa de la suite de regresion
+        run: |
+          head -n 40 evidencia/prueba-qemu-etapa12t-2026-12-24.log > /tmp/truncado.log
+          if sh scripts/regresion-qemu.sh --solo-verificar-log /tmp/truncado.log; then
+            echo "FALLO: la suite acepto un registro truncado" >&2; exit 1
+          fi
+          echo "bien: la suite rechazo el registro truncado"
+      - name: Regresion QEMU completa (todos los marcadores del fuente)
+        run: sh scripts/regresion-qemu.sh --log regresion-qemu.log
+      - name: Guardar registro QEMU si algo fallo
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regresion-qemu-log
+          path: regresion-qemu.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Controladores Go (pruebas con -race y vet)
         run: cd controladores-go && go test -race ./... && go vet ./...
       - name: Chase init Go (compila y vet)
