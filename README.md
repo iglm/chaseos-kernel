@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **32.768
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **34.816
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -59,8 +59,20 @@ con auxiliares según el equipo.
   dile a 10.0.2.15» y la respuesta del gateway de la red de
   usuario de QEMU verificada en MAC e IP (en QEMU: PCI 0:2.0,
   MAC `52:54:00:12:34:56`, colas 256/256, gateway
-  `52:55:0a:00:02:02`, 74 bytes recibidos). Sin IP/TCP
-  todavía —eso llega cosechando smoltcp (0BSD)— y sin Wi-Fi.
+  `52:55:0a:00:02:02`, 74 bytes recibidos).
+- **Ping IPv4/ICMP propio** (etapa 10b, M-405, mismo comando
+  `red`, marcador `CHASEOS_RUST_ICMP_OK`): con la MAC del
+  gateway aprendida por ARP, el kernel republica los mismos
+  descriptores RX/TX (anillos al índice 2), construye un
+  paquete IPv4/ICMP echo request de cero crates con checksums
+  IPv4 e ICMP calculados en el propio kernel (id `0x4348`,
+  secuencia 1, payload de 32 bytes
+  `CHASEOS-ICMP-ETAPA10B-1234567890`) y solo declara OK si el
+  echo reply de 10.0.2.2 vuelve verificando MAC origen/destino,
+  IP origen/destino, protocolo, identificador, secuencia,
+  payload byte a byte y ambos checksums en cero al re-sumar.
+  En QEMU: respuesta de 84 bytes por DMA. Sin DHCP/UDP/TCP
+  todavía y sin Wi-Fi.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -93,7 +105,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa10a-2026-12-23.log` (la prueba
+  `evidencia/prueba-qemu-etapa10b-2026-12-23.log` (la prueba
   inyecta teclas PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
@@ -125,7 +137,8 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
-virtio-net legacy con ARP (sin IP/TCP ni Wi-Fi todavía),
+virtio-net legacy con ARP e IPv4/ICMP mínimo (sin DHCP, UDP,
+TCP ni Wi-Fi todavía),
 sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

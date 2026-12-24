@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 10a (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 10b (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -28,15 +28,18 @@
 //! `fat` monta FAT12/16 de solo lectura sobre esa lectura:
 //! BPB, directorio raiz 8.3 y cadena de clusters de HOLA.TXT
 //! verificada byte a byte en su prefijo (etapa 9b, M-403) y red
-//! virtio-net legacy por PCI: MAC propia, colas RX/TX y un ARP
+//! virtio-net legacy por PCI: MAC propia, colas RX/TX, un ARP
 //! real de ida y vuelta contra el gateway de QEMU (etapa 10a,
-//! M-404, comando `red`).
+//! M-404, comando `red`) y sobre esa MAC aprendida un ping
+//! IPv4/ICMP propio, cero crates, con checksums propios y
+//! respuesta eco verificada (etapa 10b, M-405).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
-//! escritura), red solo virtio-net legacy con ARP (sin IP/TCP
-//! todavia y sin Wi-Fi), sin procesos de usuario. Marcadores
+//! escritura), red solo virtio-net legacy con ARP e IPv4/ICMP
+//! minimo (sin DHCP/UDP/TCP todavia y sin Wi-Fi), sin procesos
+//! de usuario. Marcadores
 //! solo cuando son verdad.
 
 #![no_std]
@@ -2638,7 +2641,7 @@ unsafe fn report_fat() {
     }
 }
 
-// ---------------- red virtio-net legacy (etapa 10a, M-404) ----------------
+// ---------------- red virtio-net legacy (etapas 10a/10b, M-404/M-405) ----------------
 // Mismo transporte legacy PCI que el disco: vendedor 0x1AF4,
 // dispositivo 0x1000, BAR0 de E/S y registros +0x00..+0x13.
 // La config de red vive en +0x14: MAC de 6 bytes si el
@@ -2649,8 +2652,14 @@ unsafe fn report_fat() {
 // buffer RX, se envia por DMA un ARP broadcast preguntando por
 // el gateway 10.0.2.2 de la red de usuario de QEMU desde
 // 10.0.2.15 y solo hay OK si la respuesta ARP vuelve por la
-// cola RX con MAC e IP coherentes. Sin IP/TCP todavia (eso es
-// smoltcp despues) y sin Wi-Fi: Debian cubre el hardware real.
+// cola RX con MAC e IP coherentes. Etapa 10b (M-405): con la
+// MAC del gateway aprendida por ARP se republican los mismos
+// descriptores RX/TX y se envia un ICMP echo request IPv4
+// propio (checksums IPv4 e ICMP calculados aqui, cero crates);
+// solo hay CHASEOS_RUST_ICMP_OK si el echo reply vuelve con
+// MAC, IP, identificador, secuencia y payload coherentes y
+// checksums validos. Sin DHCP/UDP/TCP todavia y sin Wi-Fi:
+// Debian cubre el hardware real.
 
 struct NetQueue {
     queue: *mut u8,
@@ -2693,24 +2702,58 @@ unsafe fn net_queue_setup(io: u16, index: u16, write: bool, post: bool) -> Optio
     Some(NetQueue { queue, buffer, used_off, qsize })
 }
 
-unsafe fn net_wait_used(q: &NetQueue) -> Option<u32> {
+unsafe fn net_wait_used(q: &NetQueue, expected: u16) -> Option<u32> {
     // Espera acotada por ticks APIC (~3 s a 1000 Hz calibrados,
     // mas si aun no se calibro) y por vueltas: si la red no
     // responde se declara, no se cuelga el nucleo para siempre.
+    // `expected` es el indice del anillo usado que se espera
+    // (1 = ARP, 2 = ICMP al republicar el mismo descriptor).
     let used = q.queue.add(q.used_off as usize);
     let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
     let mut spins: u64 = 0;
-    while ptr::read_volatile(used.add(2) as *const u16) == 0
+    while ptr::read_volatile(used.add(2) as *const u16) < expected
         && APIC_TICKS.load(Ordering::Relaxed) < deadline
         && spins < 500_000_000
     {
         asm!("pause", options(nomem, nostack));
         spins += 1;
     }
-    if ptr::read_volatile(used.add(2) as *const u16) == 0 {
+    if ptr::read_volatile(used.add(2) as *const u16) < expected {
         return None;
     }
-    Some(ptr::read_volatile(used.add(8) as *const u32))
+    // Entrada (expected-1) del anillo usado: id u32 + len u32.
+    let slot = ((expected as u64 - 1) % q.qsize) as usize;
+    Some(ptr::read_volatile(used.add(4 + slot * 8 + 4) as *const u32))
+}
+
+unsafe fn net_repost(q: &NetQueue, io: u16, index: u16, new_idx: u16) {
+    // Republicar el unico descriptor (id 0) en la siguiente
+    // ranura del anillo disponible y avisar al dispositivo.
+    let avail = q.queue.add((16 * q.qsize) as usize);
+    let slot = ((new_idx as u64 - 1) % q.qsize) as usize;
+    ptr::write_volatile(avail.add(4 + slot * 2) as *mut u16, 0);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    ptr::write_volatile(avail.add(2) as *mut u16, new_idx);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    outw(io + 0x10, index); // notify
+}
+
+unsafe fn ip_checksum(data: *const u8, len: usize) -> u16 {
+    // Suma de complemento a uno (RFC 1071), propia y sin crates.
+    let mut sum: u32 = 0;
+    let mut i = 0usize;
+    while i + 1 < len {
+        sum += ((ptr::read_volatile(data.add(i)) as u32) << 8)
+            | ptr::read_volatile(data.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < len {
+        sum += (ptr::read_volatile(data.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 unsafe fn print_mac(mac: &[u8; 6]) {
@@ -2831,17 +2874,21 @@ unsafe fn report_net() {
     for (i, b) in [10u8, 0, 2, 2].iter().enumerate() {
         ptr::write_volatile(f.add(38 + i), *b); // IP buscada
     }
+    // Longitud exacta del descriptor TX: cabecera virtio de 10
+    // bytes + trama Ethernet de 60; no enviar el buffer entero.
+    ptr::write_volatile(tx.queue.add(8) as *mut u32, 10 + 60);
     let tx_avail = tx.queue.add((16 * tx.qsize) as usize);
     core::sync::atomic::fence(Ordering::SeqCst);
     ptr::write_volatile(tx_avail.add(2) as *mut u16, 1);
     core::sync::atomic::fence(Ordering::SeqCst);
     outw(io + 0x10, 1); // notify cola TX
-    let tx_len = net_wait_used(&tx);
+    let tx_len = net_wait_used(&tx, 1);
     print("arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx usado bytes ");
     print_u64(tx_len.unwrap_or(0) as u64);
     print("\n");
-    let rx_len = net_wait_used(&rx);
+    let rx_len = net_wait_used(&rx, 1);
     let mut ok = false;
+    let mut gateway_mac = [0u8; 6];
     if let Some(len) = rx_len {
         if len >= 10 + 42 {
             let r = rx.buffer.add(10);
@@ -2875,6 +2922,7 @@ unsafe fn report_net() {
             print(", rx usado bytes ");
             print_u64(len as u64);
             print("\n");
+            gateway_mac = smac;
             ok = tx_len.is_some()
                 && rmac == mac
                 && tmac == mac
@@ -2889,6 +2937,114 @@ unsafe fn report_net() {
     if !ok {
         print("red virtio-net: la respuesta ARP no verifico, sin OK\n");
     }
+    // Etapa 10b (M-405): ping IPv4/ICMP propio al gateway cuya
+    // MAC se acaba de aprender por ARP, republicando los mismos
+    // descriptores (anillo usado/avail pasan al indice 2).
+    let mut icmp_ok = false;
+    if ok {
+        net_repost(&rx, io, 0, 2);
+        let payload: &[u8; 32] = b"CHASEOS-ICMP-ETAPA10B-1234567890";
+        let f = tx.buffer.add(10);
+        // Ethernet 14 + IPv4 20 + ICMP 8 + payload 32 = 74 bytes.
+        for i in 0..74usize {
+            ptr::write_volatile(f.add(i), 0);
+        }
+        for i in 0..6 {
+            ptr::write_volatile(f.add(i), gateway_mac[i]);
+            ptr::write_volatile(f.add(6 + i), mac[i]);
+        }
+        ptr::write_volatile(f.add(12), 0x08);
+        ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+        let ip = f.add(14);
+        ptr::write_volatile(ip, 0x45); // IPv4, cabecera 20 bytes
+        ptr::write_volatile(ip.add(3), 60); // longitud total
+        ptr::write_volatile(ip.add(4), 0x43); // id "CH"
+        ptr::write_volatile(ip.add(5), 0x48);
+        ptr::write_volatile(ip.add(6), 0x40); // DF, sin fragmentar
+        ptr::write_volatile(ip.add(8), 64); // TTL
+        ptr::write_volatile(ip.add(9), 1); // protocolo ICMP
+        for (i, b) in [10u8, 0, 2, 15].iter().enumerate() {
+            ptr::write_volatile(ip.add(12 + i), *b);
+        }
+        for (i, b) in [10u8, 0, 2, 2].iter().enumerate() {
+            ptr::write_volatile(ip.add(16 + i), *b);
+        }
+        let ip_csum = ip_checksum(ip, 20);
+        ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+        ptr::write_volatile(ip.add(11), ip_csum as u8);
+        let icmp = ip.add(20);
+        ptr::write_volatile(icmp, 8); // echo request
+        ptr::write_volatile(icmp.add(4), 0x43); // identificador "CH"
+        ptr::write_volatile(icmp.add(5), 0x48);
+        ptr::write_volatile(icmp.add(7), 1); // secuencia 1
+        for i in 0..32usize {
+            ptr::write_volatile(icmp.add(8 + i), payload[i]);
+        }
+        let icmp_csum = ip_checksum(icmp, 40);
+        ptr::write_volatile(icmp.add(2), (icmp_csum >> 8) as u8);
+        ptr::write_volatile(icmp.add(3), icmp_csum as u8);
+        ptr::write_volatile(tx.queue.add(8) as *mut u32, 10 + 74);
+        net_repost(&tx, io, 1, 2);
+        let icmp_tx = net_wait_used(&tx, 2);
+        print("icmp echo enviado a 10.0.2.2 desde 10.0.2.15 id 0x4348 secuencia 1, tx usado bytes ");
+        print_u64(icmp_tx.unwrap_or(0) as u64);
+        print("\n");
+        if let Some(len) = net_wait_used(&rx, 2) {
+            if len >= 10 + 74 {
+                let r = rx.buffer.add(10);
+                let mut dst_mac = [0u8; 6];
+                let mut src_mac = [0u8; 6];
+                for i in 0..6 {
+                    dst_mac[i] = ptr::read_volatile(r.add(i));
+                    src_mac[i] = ptr::read_volatile(r.add(6 + i));
+                }
+                let rip = r.add(14);
+                let ricmp = rip.add(20);
+                let src_ip = [
+                    ptr::read_volatile(rip.add(12)),
+                    ptr::read_volatile(rip.add(13)),
+                    ptr::read_volatile(rip.add(14)),
+                    ptr::read_volatile(rip.add(15)),
+                ];
+                let dst_ip = [
+                    ptr::read_volatile(rip.add(16)),
+                    ptr::read_volatile(rip.add(17)),
+                    ptr::read_volatile(rip.add(18)),
+                    ptr::read_volatile(rip.add(19)),
+                ];
+                let mut payload_ok = true;
+                for i in 0..32usize {
+                    if ptr::read_volatile(ricmp.add(8 + i)) != payload[i] {
+                        payload_ok = false;
+                    }
+                }
+                print("icmp echo respuesta de 10.0.2.2, rx usado bytes ");
+                print_u64(len as u64);
+                print("\n");
+                icmp_ok = icmp_tx.is_some()
+                    && dst_mac == mac
+                    && src_mac == gateway_mac
+                    && ptr::read_volatile(r.add(12)) == 0x08
+                    && ptr::read_volatile(r.add(13)) == 0x00
+                    && ptr::read_volatile(rip) == 0x45
+                    && ptr::read_volatile(rip.add(9)) == 1
+                    && src_ip == [10, 0, 2, 2]
+                    && dst_ip == [10, 0, 2, 15]
+                    && ip_checksum(rip, 20) == 0
+                    && ptr::read_volatile(ricmp) == 0
+                    && ptr::read_volatile(ricmp.add(1)) == 0
+                    && ptr::read_volatile(ricmp.add(4)) == 0x43
+                    && ptr::read_volatile(ricmp.add(5)) == 0x48
+                    && ptr::read_volatile(ricmp.add(6)) == 0
+                    && ptr::read_volatile(ricmp.add(7)) == 1
+                    && ip_checksum(ricmp, 40) == 0
+                    && payload_ok;
+            }
+        }
+        if !icmp_ok {
+            print("red virtio-net: el echo ICMP no verifico, sin OK de etapa 10b\n");
+        }
+    }
     // Reiniciar el dispositivo antes de devolver la memoria de
     // las colas a la arena: ningun DMA debe apuntar a memoria
     // que el siguiente comando reutilice.
@@ -2896,6 +3052,9 @@ unsafe fn report_net() {
     arena_rewind(mark);
     if ok {
         serial_write("CHASEOS_RUST_VIRTIO_NET_OK\n");
+    }
+    if icmp_ok {
+        serial_write("CHASEOS_RUST_ICMP_OK\n");
     }
 }
 
@@ -2914,7 +3073,7 @@ unsafe fn report_init() {
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
-    print("  red virtio-net legacy ....... comando red (ARP)\n");
+    print("  red virtio-net legacy ....... comando red (ARP + ping ICMP)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -2940,8 +3099,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP (red)\n");
-    print("siguientes: IP/TCP con smoltcp, escritura FAT con diario, USB HID, NVMe/AHCI\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP (red)\n");
+    print("siguientes: DHCP/UDP/TCP, escritura FAT con diario, USB HID, NVMe/AHCI\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -3041,7 +3200,7 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
-    print("  red       virtio-net: MAC, colas RX/TX y ARP real\n");
+    print("  red       virtio-net: MAC, ARP real y ping ICMP propio\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -3149,9 +3308,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 10a: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 10b: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP, sin Linux ni\n");
+        print("lectura, red virtio-net con ARP y ping ICMP, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -3274,7 +3433,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10a\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10b\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -3399,7 +3558,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 10a\n");
+        print("ChaseOS nucleo hibrido etapa 10b\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

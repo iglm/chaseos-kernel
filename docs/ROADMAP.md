@@ -45,8 +45,13 @@ aplique, prueba en hardware real declarada como tal.
 5. 🟡 Red: ✅ etapa 10a (2026-12-23, M-404) virtio-net legacy
    propio (PCI `1AF4:1000`, MAC de config, colas RX/TX) con
    ARP real de ida y vuelta contra el gateway 10.0.2.2 de
-   QEMU (`CHASEOS_RUST_VIRTIO_NET_OK`, comando `red`). Falta:
-   IP/TCP cosechando smoltcp (0BSD) con crédito, IRQ de red,
+   QEMU (`CHASEOS_RUST_VIRTIO_NET_OK`, comando `red`).
+   ✅ Etapa 10b (2026-12-23, M-405): IPv4/ICMP propio cero
+   crates sobre esa MAC aprendida — echo request con checksums
+   propios y echo reply verificado en MAC/IP/id/secuencia/
+   payload/checksums (`CHASEOS_RUST_ICMP_OK`, respuesta de
+   84 bytes en QEMU). Falta: DHCP/UDP y luego TCP (cosechar
+   smoltcp 0BSD con crédito o mínimo propio), IRQ de red,
    e1000e/r8169 para hardware real y luego Wi-Fi chip por chip.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.
