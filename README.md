@@ -203,12 +203,25 @@ con auxiliares según el equipo.
   verifica el código, las 4 llamadas y que el CS guardado en
   la puerta fue `0x002B`, es decir que llamó anillo 3 de
   verdad. Límites honestos: un solo programa, sin
-  planificador preemptivo ni procesos separados, su página es
-  escribible y ejecutable porque aún no hay NX, y el puntero
-  de escribir todavía no se valida contra un mapa de proceso.
+  planificador preemptivo ni procesos separados, y su página es
+  escribible y ejecutable porque aún no hay NX.
+- **Validación de punteros de usuario** (etapa 12c, M-420,
+  marcador `CHASEOS_RUST_USER_PTR_OK`): al preparar la página
+  de usuario el núcleo registra su rango, y la llamada
+  `1` (escribir) exige, cuando el CS que llama es de anillo 3,
+  que todo el buffer quede dentro de ese rango sin desborde de
+  la suma; un puntero a memoria del núcleo o un buffer que
+  cruza el borde de la página devuelve `-14` sin leer un solo
+  byte, para que escribir no sirva de lector de memoria del
+  núcleo por la consola. El programa de anillo 3 lo prueba en
+  la misma corrida: escritura válida, versión `0x000C0003`,
+  ticks, los dos punteros malos con `-14` y salida 42, 6
+  llamadas contadas. Límite honesto: el rango es uno solo, el
+  de la única página de usuario; todavía no hay mapa por
+  proceso, NX ni planificador.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12b-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12c-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -246,8 +259,9 @@ mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), puerta syscall `int 0x80` con un primer
-programa en anillo 3 pero sin planificador ni procesos
-separados todavía: el binario Go de Chase aún no corre
+programa en anillo 3 con punteros validados contra su página
+pero sin planificador ni procesos separados todavía: el
+binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.

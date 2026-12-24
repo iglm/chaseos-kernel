@@ -106,10 +106,17 @@ aplique, prueba en hardware real declarada como tal.
    42 por la llamada 4, con CS de la puerta `0x002B`
    verificado, comando `usuario`,
    `CHASEOS_RUST_USER_RING3_OK` en QEMU (evidencia
-   `evidencia/prueba-qemu-etapa12b-2026-12-24.log`). Falta:
-   procesos separados con mapa propio, validación de
-   punteros contra ese mapa, NX, planificador preemptivo y
-   dormir como llamada.
+   `evidencia/prueba-qemu-etapa12b-2026-12-24.log`).
+   ✅ Etapa 12c (2026-12-24, M-420): validación de punteros
+   de usuario en la llamada escribir — rango de la página
+   USER registrado al prepararla, buffer entero dentro del
+   rango sin desborde cuando llama anillo 3, puntero al
+   núcleo y buffer que cruza el borde devuelven `-14` sin
+   leer memoria, versión `0x000C0003`, 6 llamadas y salida
+   42, `CHASEOS_RUST_USER_PTR_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12c-2026-12-24.log`). Falta:
+   procesos separados con mapa propio por proceso, NX,
+   planificador preemptivo y dormir como llamada.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

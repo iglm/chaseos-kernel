@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12b (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12c (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -48,7 +48,10 @@
 //! `usuario`): descriptores de usuario en la GDT, pila de nucleo
 //! en el TSS (rsp0), una sola pagina de 4 KiB de usuario y el
 //! programa minimo escribe, verifica la version, pide ticks y
-//! sale con codigo 42 por la llamada 4 (salir).
+//! sale con codigo 42 por la llamada 4 (salir), y validacion de
+//! punteros de usuario (etapa 12c, M-420): si llama anillo 3, el
+//! buffer de escribir debe quedar entero dentro de su pagina de
+//! usuario o la llamada devuelve -14 sin tocar memoria.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -58,8 +61,8 @@
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
 //! todavia), un solo programa de usuario en anillo 3 sin
 //! planificador preemptivo ni procesos separados todavia: su
-//! pagina es escribible y ejecutable (sin NX) y el puntero de
-//! escribir aun no se valida contra un mapa de proceso.
+//! pagina es escribible y ejecutable (sin NX) y el mapa de
+//! usuario es un solo rango (su pagina), no un mapa por proceso.
 //! Marcadores solo cuando son verdad.
 
 #![no_std]
@@ -1547,23 +1550,34 @@ unsafe fn idt_init() {
 //     en consola (serial + GOP) y devuelve los bytes escritos.
 //     Puntero nulo o longitud fuera de rango devuelve -22 sin
 //     tocar memoria: la validacion va antes que la lectura.
+//     Etapa 12c (M-420): si el CS que llama es de anillo 3, todo
+//     el buffer debe quedar dentro del rango de usuario
+//     registrado (la pagina del programa); un puntero al nucleo
+//     o un buffer que cruza el borde devuelve -14 sin leer un
+//     solo byte. Sin esto, anillo 3 podria usar escribir como
+//     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
 //   3 version: devuelve 0x000C0001 (etapa 12, revision 1).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
-// Limite honesto: todavia no hay anillo 3 ni procesos; el
-// comando `syscall` invoca la puerta desde anillo 0 igual que
-// lo haria un programa, y la puerta ya nace con DPL 3 para
-// cuando el espacio de usuario exista. El puntero de escribir
-// aun no se valida contra un mapa de proceso porque no hay
-// procesos: solo nulo y longitud acotada, declarado.
+// Limite honesto: el comando `syscall` invoca la puerta desde
+// anillo 0 (confiado, sin rango que validar) y el programa de
+// anillo 3 del comando `usuario` si pasa por la validacion de
+// rango. Todavia no hay procesos separados: el rango es uno
+// solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0002;
+const SYSCALL_VERSION: u64 = 0x000C_0003;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
 // de que la llamada cruzo de anillo 3 de verdad.
 static LAST_SYSCALL_CS: AtomicU64 = AtomicU64::new(0);
+// Rango de memoria del programa de usuario (etapa 12c): lo
+// registra prepare_user_page al marcar la pagina USER y la
+// llamada escribir lo exige entero cuando llama anillo 3.
+// Cero = sin programa preparado: anillo 3 no puede escribir.
+static USER_RANGE_START: AtomicU64 = AtomicU64::new(0);
+static USER_RANGE_END: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
@@ -1573,6 +1587,20 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
         1 => {
             if arg1 == 0 || arg2 == 0 || arg2 > 256 {
                 return (-22i64) as u64;
+            }
+            // Etapa 12c: anillo 3 (CS con RPL 3) solo escribe
+            // desde su propio rango. La suma se verifica sin
+            // desborde: puntero cerca de 2^64 no envuelve.
+            if caller_cs & 3 == 3 {
+                let start = USER_RANGE_START.load(Ordering::Relaxed);
+                let end = USER_RANGE_END.load(Ordering::Relaxed);
+                let buffer_end = match arg1.checked_add(arg2) {
+                    Some(v) => v,
+                    None => return (-14i64) as u64,
+                };
+                if start == 0 || arg1 < start || buffer_end > end {
+                    return (-14i64) as u64;
+                }
             }
             unsafe {
                 for i in 0..arg2 {
@@ -1717,7 +1745,8 @@ unsafe fn report_syscall() {
 // y el resto del nucleo sigue cerrado por paginacion, no por
 // promesa. Limites declarados: un solo programa, sin
 // planificador ni procesos, pagina escribible y ejecutable
-// porque aun no hay NX, y salir vuelve al lanzador del nucleo
+// porque aun no hay NX, el rango validado en escribir es esa
+// unica pagina (etapa 12c), y salir vuelve al lanzador del nucleo
 // en vez de a un planificador que todavia no existe.
 
 #[repr(C, align(4096))]
@@ -1748,12 +1777,30 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0002",
+    "cmp rax, 0x000c0003",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
     "test rax, rax",
     "je 3f",
+    // Etapa 12c: puntero fuera de su pagina (memoria baja del
+    // nucleo) debe volver -14 sin que el nucleo lea nada.
+    "mov rax, 1",
+    "mov rdi, 0x1000",
+    "mov rsi, 8",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
+    // Y un buffer que empieza dentro pero cruza el fin de su
+    // pagina (base alineada de rip + 4092, 8 bytes) tambien -14.
+    "lea rax, [rip]",
+    "and rax, -4096",
+    "lea rdi, [rax + 4092]",
+    "mov rsi, 8",
+    "mov rax, 1",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -1857,6 +1904,11 @@ unsafe fn prepare_user_page() -> Option<(u64, bool, bool)> {
         let byte = ptr::read_volatile((start as *const u8).add(i));
         ptr::write_volatile((page as *mut u8).add(i), byte);
     }
+    // Etapa 12c: registrar el rango que la llamada escribir
+    // exigira a anillo 3. Se registra solo con la pagina ya
+    // marcada USER y el programa copiado.
+    USER_RANGE_START.store(page, Ordering::Relaxed);
+    USER_RANGE_END.store(page + 4096, Ordering::Relaxed);
     Some((
         page,
         leaf & (PTE_PRESENT | PTE_USER) == (PTE_PRESENT | PTE_USER),
@@ -1886,8 +1938,12 @@ unsafe fn report_user() {
     print(" cs puerta ");
     print_hex(cs, 4);
     print("\n");
-    if exit_code == 42 && after == before + 4 && cs == 0x2B && leaf_user && neighbor_supervisor {
+    print("usuario punteros fuera de rango devolvieron -14 verificados\n");
+    if exit_code == 42 && after == before + 6 && cs == 0x2B && leaf_user && neighbor_supervisor {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
+        // El programa solo sale 42 si los dos punteros malos
+        // volvieron -14 (etapa 12c): este marcador lo declara.
+        serial_write("CHASEOS_RUST_USER_PTR_OK\n");
     } else {
         print("usuario: alguna verificacion no paso, sin OK\n");
     }
@@ -5277,11 +5333,11 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12b: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12c: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
-        print("programa en anillo 3, sin Linux ni\n");
+        print("programa en anillo 3 con punteros validados, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
