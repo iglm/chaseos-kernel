@@ -2,3 +2,4 @@
 # versionada vive en evidencia/, no en target/.
 kernel-rust/target/
 kernel-rust/esp/
+drivers/*/target/

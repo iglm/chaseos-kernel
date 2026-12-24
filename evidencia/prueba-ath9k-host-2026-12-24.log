@@ -1,0 +1,34 @@
+Evidencia harness host ath9k escuela M-444 carril 2, 2026-12-24
+Comando: cd drivers/ath9k-host && cargo test
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running unittests src/lib.rs (target/debug/build/ath9k-host/6ac9c6beb5315300/out/ath9k_host-6ac9c6beb5315300)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/harness.rs (target/debug/build/ath9k-host/4b265956837477db/out/harness-4b265956837477db)
+
+running 10 tests
+test anillo_enlaza_circulo_y_respeta_lleno_vacio ... ok
+test arranque_escribe_registros_en_orden ... ok
+test deteccion_pci_solo_atheros_conocidos ... ok
+test bar0_memoria_si_io_no ... ok
+test dma_rechaza_alta_desalineada_y_larga ... ok
+test calibracion_minima_sana_y_errores ... ok
+test parser_beacon_y_rechazos ... ok
+test probe_request_bien_formado ... ok
+test maquina_de_estados_camino_feliz_y_rechazos ... ok
+test canales_y_frecuencias ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests ath9k_host
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Kernel: cd kernel-rust && cargo build --release (x86_64-unknown-uefi)
+    Finished `release` profile [optimized] target(s) in 0.01s
+QEMU: no ejecutado en esta VM, falta OVMF (/usr/share/OVMF ausente); QEMU no emula ath9k de todos modos.

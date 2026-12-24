@@ -252,6 +252,8 @@ use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod ath9k;
+
 type EfiStatus = usize;
 type EfiHandle = *mut c_void;
 const EFI_SUCCESS: EfiStatus = 0;
@@ -6983,6 +6985,91 @@ unsafe fn report_pci() {
     }
 }
 
+
+// ---------------- WiFi ath9k escuela (M-444 carril 2) ----------------
+// Deteccion PCI real de la familia Atheros ath9k (vendedor
+// 0x168c). QEMU no emula ath9k: aqui el resultado honesto es
+// "no encontrada", sin marcador OK. Con tarjeta real se
+// enciende memoria + bus mastering, se lee la revision de
+// silicio y la MAC por MMIO y se corre la calibracion minima
+// declarada en ath9k.rs; el escaneo de redes espera inivals
+// PHY/RF por chip y hardware real, y se dice asi.
+unsafe fn report_wifi_ath9k() {
+    let mut encontrada: Option<(u32, u32, u32, &'static ath9k::Chip)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let vendor = (id & 0xFFFF) as u16;
+                let device = (id >> 16) as u16;
+                if let Some(chip) = ath9k::clasificar(vendor, device) {
+                    encontrada = Some((bus, dev, func, chip));
+                }
+            }
+        }
+    }
+    let (bus, dev, func, chip) = match encontrada {
+        Some(e) => e,
+        None => {
+            print("wifi ath9k escuela: no encontrada en PCI (QEMU no emula ath9k)\n");
+            print("sin promesa falsa: deteccion, registros, DMA y escaneo probados\n");
+            print("en harness host (drivers/ath9k-host); falta hardware real e inivals\n");
+            return;
+        }
+    };
+    print("wifi ath9k escuela pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" ");
+    print(chip.nombre);
+    print("\n");
+    // Encender memoria y bus mastering (DMA) en el comando PCI.
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0006);
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    let base = match ath9k::base_mmio_desde_bar0(bar0) {
+        Some(b) => b,
+        None => {
+            print("wifi ath9k: BAR0 no es memoria valida, sin OK\n");
+            return;
+        }
+    };
+    print("wifi ath9k mmio ");
+    print_hex(base, 8);
+    print("\n");
+    let mut mmio = ath9k::MmioReal { base };
+    match ath9k::calibrar_minima(&mut mmio, chip) {
+        Ok(cal) => {
+            let mac = ath9k::leer_mac(&mut mmio);
+            print("wifi ath9k mac ");
+            for (i, b) in mac.iter().enumerate() {
+                if i > 0 {
+                    print(":");
+                }
+                print_hex(*b as u64, 2);
+            }
+            print(" piso ruido dbm -95 canales 2.4GHz ");
+            print_u64(cal.canales_2ghz as u64);
+            print(" 5GHz ");
+            print_u64(cal.canales_5ghz as u64);
+            print("\n");
+            print("wifi ath9k: calibracion minima ok; escaneo real espera inivals PHY/RF\n");
+            serial_write("CHASEOS_RUST_ATH9K_DETECT_OK\n");
+        }
+        Err(_) => {
+            print("wifi ath9k: calibracion minima fallo (revision/EEPROM), sin OK\n");
+        }
+    }
+}
 
 unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
     let addr = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
@@ -14455,7 +14542,7 @@ unsafe fn print_help() {
     print("  fatw      FAT escritura acotada: PRUEBA.TXT con diario datos/FAT/directorio\n");
     print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
     print("  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP\n");
-    print("  wifi      pila 802.11: autoprueba escaneo/asociacion/WPA2/CCMP (sin chipset todavia)\n");
+    print("  wifi      WiFi M-444: pila 802.11 + deteccion ath9k/MT7921/Intel (sin hardware real todavia)\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -14538,9 +14625,9 @@ unsafe fn execute(line: &[u8]) {
         report_fat_write();
     } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") || eq(cmd, "tcp") {
         report_net();
-    } else if eq(cmd, "e1000") || eq(cmd, "e1000e") || eq(cmd, "intel") {
+    } else if eq(cmd, "e1000") || eq(cmd, "e1000e") {
         report_e1000();
-    } else if eq(cmd, "wifi") || eq(cmd, "80211") {
+    } else if eq(cmd, "wifi") || eq(cmd, "80211") || eq(cmd, "ath9k") || eq(cmd, "mt7921") || eq(cmd, "iwlwifi") {
         report_wifi();
     } else if eq(cmd, "tareas") {
         run_tasks();

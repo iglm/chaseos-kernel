@@ -1,0 +1,8 @@
+[package]
+name = "ath9k-host"
+version = "0.1.0"
+edition = "2021"
+description = "Harness host del controlador escuela ath9k de ChaseOS (M-444): MMIO simulado, sin tarjeta"
+license = "MIT"
+
+[dependencies]
