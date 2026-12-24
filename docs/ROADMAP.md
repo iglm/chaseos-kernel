@@ -441,9 +441,21 @@ aplique, prueba en hardware real declarada como tal.
    91 teclas, 0 errores, 8 LED código 1, 175 IRQ xHCI
    0 ajenas. Marcador `CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK`.
    Suite: 76 derivados, 75 exigibles, 1 exento ath9k.
-   Límites: lo retenido no se repite en pantalla al apagar
-   (queda en el serial), sin hubs ni ratón HID. Evidencia
+   Límites: lo retenido no se repetía en pantalla al apagar
+   (resuelto en M-459), sin hubs ni ratón HID. Evidencia
    `evidencia/prueba-qemu-m456-usb-hid-scroll-lock-2026-12-24.log`.
+6p. ✅ M-459 repetición de lo retenido al apagar scroll lock
+   (2026-12-24): las líneas retenidas se guardan con colores en
+   un buffer acotado (64×160, exceso contado como no guardado)
+   y al apagar se repiten en la consola GOP en orden; el kernel
+   verifica la fila inferior contra la última línea guardada.
+   En QEMU: 47 líneas repetidas tras `ayuda`, 48 en total,
+   0 no guardadas, verificada sí, 91 teclas, 0 errores, 8 LED
+   código 1, 175 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK`. Suite: 77
+   derivados, 76 exigibles, 1 exento ath9k. Límites: tope de
+   64 líneas por episodio, sin hubs ni ratón HID. Evidencia
+   `evidencia/prueba-qemu-m459-usb-hid-scroll-replay-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -59,6 +59,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-454 | Repetición automática de tecla USB HID mantenida: retardo 500 ms e intervalo 100 ms según ticks APIC, soltar detiene | M-454 |
 | M-455 | Num lock y scroll lock en teclado USB HID: LED combinados con caps en SET_REPORT y teclado numérico (dígitos con num, navegación sin num) | M-455 |
 | M-456 | Efecto de scroll lock en la terminal: congela el desplazamiento de la consola GOP, cuenta las líneas retenidas y el serial sigue completo | M-456 |
+| M-459 | Repetición en pantalla de las líneas retenidas al apagar scroll lock: buffer acotado con colores, repetición en orden verificada por el kernel | M-459 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
@@ -957,11 +958,30 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   errores, 8 LED verificados código 1, 0 errores LED, 12
   repeticiones y 175 interrupciones xHCI con 0 ajenas. Suite:
   76 marcadores derivados, 75 exigibles en QEMU y 1 exento
-  ath9k. Límites honestos: las líneas retenidas no se repiten
-  en pantalla al apagar (quedan en el serial), un solo informe
+  ath9k. Límites honestos: las líneas retenidas no se repetían
+  en pantalla al apagar (resuelto en M-459), un solo informe
   buffered durante comandos largos, sin hubs ni ratón HID,
   memoria DMA retenida hasta apagar. Evidencia
   `evidencia/prueba-qemu-m456-usb-hid-scroll-lock-2026-12-24.log`.
+- **Repetición de lo retenido al apagar scroll lock** (M-459,
+  marcador `CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK`): cada línea
+  que scroll lock retiene se guarda con sus colores en un
+  buffer acotado (64 líneas de 160 columnas; lo que pase del
+  tope se cuenta como no guardado y sigue completo en el
+  serial) y al apagar se repiten en la consola GOP en el orden
+  en que salieron, desplazando la pantalla como si hubiera
+  ocurrido entonces. El kernel se verifica comparando la fila
+  inferior resultante contra la última línea guardada. En
+  QEMU: 47 líneas repetidas al apagar tras `ayuda` y
+  `eco scroll-congelado`, 48 repetidas en total, 0 no guardadas
+  por tope, repetición verificada sí, 91 teclas, 0 errores,
+  8 LED verificados código 1, 175 interrupciones xHCI con
+  0 ajenas. Suite: 77 marcadores derivados, 76 exigibles en
+  QEMU y 1 exento ath9k. Límites honestos: tope de 64 líneas
+  guardadas por episodio, un solo informe buffered durante
+  comandos largos, sin hubs ni ratón HID, memoria DMA retenida
+  hasta apagar, sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m459-usb-hid-scroll-replay-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

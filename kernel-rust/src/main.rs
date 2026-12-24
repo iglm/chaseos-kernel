@@ -574,6 +574,22 @@ static mut SCROLL_LOCK_HELD_LINES: u64 = 0;
 static mut SCROLL_LOCK_SCROLL_AT_ON: u64 = 0;
 static mut SCROLL_LOCK_HELD_AT_ON: u64 = 0;
 static mut SCROLL_LOCK_VERIFIED: bool = false;
+// M-459: repeticion en pantalla de lo retenido. Cada linea que
+// scroll lock retiene (la fila inferior antes de limpiarla) se
+// guarda con sus colores en este buffer acotado; al apagar
+// scroll lock se repiten en orden en la consola GOP, como si
+// hubieran desplazado entonces. Tope declarado: 64 lineas de
+// 160 columnas; lo que pase del tope se cuenta como no
+// guardado (sigue completo en el serial) y no se finge.
+const HELD_MAX_LINES: usize = 64;
+const HELD_MAX_COLS: usize = 160;
+static mut HELD_CH: [u8; HELD_MAX_LINES * HELD_MAX_COLS] = [b' '; HELD_MAX_LINES * HELD_MAX_COLS];
+static mut HELD_FG: [u32; HELD_MAX_LINES * HELD_MAX_COLS] = [0; HELD_MAX_LINES * HELD_MAX_COLS];
+static mut HELD_BG: [u32; HELD_MAX_LINES * HELD_MAX_COLS] = [0; HELD_MAX_LINES * HELD_MAX_COLS];
+static mut HELD_COUNT: usize = 0;
+static mut HELD_NOT_STORED: u64 = 0;
+static mut SCROLL_REPLAYED_LINES: u64 = 0;
+static mut SCROLL_REPLAY_VERIFIED: bool = false;
 // Buffer de texto en RAM: fb_putc solo toca celdas y el
 // framebuffer se redibuja al mostrar el prompt o en reposo.
 // Dibujar/scrollear el GOP en cada linea retrasaba reponer el
@@ -716,6 +732,8 @@ unsafe fn fb_clear() {
     // nuevo. Restaurar el fondo viejo pintaria fantasmas.
     POINTER_VISIBLE = false;
     FB_DIRTY = true;
+    // M-459: pantalla limpia, nada retenido que repetir luego.
+    HELD_COUNT = 0;
 }
 
 // Redibuja el framebuffer desde el buffer de celdas. Se llama
@@ -825,6 +843,24 @@ unsafe fn fb_newline() {
             SCROLL_LOCK_HELD_LINES += 1;
             CURSOR_ROW = rows - 1;
             let last = (rows as usize - 1) * CELL_MAX_COLS;
+            // M-459: guardar la linea retenida (caracteres y
+            // colores) antes de limpiar la fila, para repetirla
+            // en pantalla al apagar scroll lock. Sin cupo se
+            // cuenta como no guardada; el serial ya la tiene.
+            if HELD_COUNT < HELD_MAX_LINES {
+                let cols = core::cmp::min(fb_cols() as usize, HELD_MAX_COLS);
+                let dst = HELD_COUNT * HELD_MAX_COLS;
+                let mut c = 0;
+                while c < cols {
+                    HELD_CH[dst + c] = CELL_CH[last + c];
+                    HELD_FG[dst + c] = CELL_FG[last + c];
+                    HELD_BG[dst + c] = CELL_BG[last + c];
+                    c += 1;
+                }
+                HELD_COUNT += 1;
+            } else {
+                HELD_NOT_STORED += 1;
+            }
             let mut col = 0;
             while col < CELL_MAX_COLS {
                 CELL_CH[last + col] = b' ';
@@ -840,6 +876,63 @@ unsafe fn fb_newline() {
     } else {
         CURSOR_ROW += 1;
     }
+}
+
+// M-459: al apagar scroll lock, repetir en la consola GOP las
+// lineas retenidas, en el orden en que salieron: cada una
+// desplaza la pantalla y ocupa la fila inferior, igual que si
+// el desplazamiento hubiera ocurrido entonces. El kernel se
+// verifica a si mismo comparando la fila inferior resultante
+// contra la ultima linea guardada. Deja una fila inferior
+// limpia para el aviso que sigue y declara el conteo por
+// print (serial y pantalla). Sin lineas guardadas no hace nada.
+unsafe fn scroll_lock_replay() {
+    if HELD_COUNT == 0 || fb_rows() < 2 {
+        HELD_COUNT = 0;
+        return;
+    }
+    let rows = fb_rows() as usize;
+    let cols = core::cmp::min(fb_cols() as usize, HELD_MAX_COLS);
+    let count = HELD_COUNT;
+    let mut line = 0;
+    while line < count {
+        fb_scroll_up();
+        let last = (rows - 1) * CELL_MAX_COLS;
+        let src = line * HELD_MAX_COLS;
+        let mut c = 0;
+        while c < cols {
+            CELL_CH[last + c] = HELD_CH[src + c];
+            CELL_FG[last + c] = HELD_FG[src + c];
+            CELL_BG[last + c] = HELD_BG[src + c];
+            c += 1;
+        }
+        line += 1;
+    }
+    // Verificacion propia: la fila inferior debe ser, caracter
+    // a caracter, la ultima linea retenida guardada.
+    let last = (rows - 1) * CELL_MAX_COLS;
+    let src = (count - 1) * HELD_MAX_COLS;
+    let mut matches = true;
+    let mut c = 0;
+    while c < cols {
+        if CELL_CH[last + c] != HELD_CH[src + c] {
+            matches = false;
+        }
+        c += 1;
+    }
+    if matches && count >= 2 {
+        SCROLL_REPLAY_VERIFIED = true;
+    }
+    SCROLL_REPLAYED_LINES += count as u64;
+    HELD_COUNT = 0;
+    // Fila inferior limpia para el aviso y el prompt siguientes.
+    fb_scroll_up();
+    CURSOR_ROW = (rows - 1) as u32;
+    CURSOR_COL = 0;
+    FB_DIRTY = true;
+    print("usb hid scroll lock: ");
+    print_u64(count as u64);
+    print(" lineas retenidas repetidas en pantalla al apagar\n");
 }
 
 unsafe fn fb_erase_cell(col: u32, row: u32) {
@@ -15068,10 +15161,17 @@ unsafe fn usb_hid_poll() {
                         if USB_HID_SCROLL {
                             SCROLL_LOCK_SCROLL_AT_ON = SCROLL_COUNT;
                             SCROLL_LOCK_HELD_AT_ON = SCROLL_LOCK_HELD_LINES;
-                        } else if SCROLL_LOCK_HELD_LINES >= SCROLL_LOCK_HELD_AT_ON + 2
-                            && SCROLL_COUNT == SCROLL_LOCK_SCROLL_AT_ON
-                        {
-                            SCROLL_LOCK_VERIFIED = true;
+                        } else {
+                            // Primero el congelamiento (M-456),
+                            // medido antes de que la repeticion
+                            // desplace la pantalla.
+                            if SCROLL_LOCK_HELD_LINES >= SCROLL_LOCK_HELD_AT_ON + 2
+                                && SCROLL_COUNT == SCROLL_LOCK_SCROLL_AT_ON
+                            {
+                                SCROLL_LOCK_VERIFIED = true;
+                            }
+                            // M-459: repetir lo retenido.
+                            scroll_lock_replay();
                         }
                     }
                 }
@@ -15319,6 +15419,17 @@ unsafe fn report_usb() {
         print("\n");
         if SCROLL_LOCK_VERIFIED && SCROLL_LOCK_HELD_LINES >= 2 && !USB_HID_SCROLL {
             serial_write("CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK\n");
+        }
+        // M-459: repeticion de lo retenido informada con conteo.
+        print("usb hid scroll lock repeticion: ");
+        print_u64(SCROLL_REPLAYED_LINES);
+        print(" lineas repetidas en pantalla al apagar, no guardadas por tope ");
+        print_u64(HELD_NOT_STORED);
+        print(", verificada ");
+        print(if SCROLL_REPLAY_VERIFIED { "si" } else { "no" });
+        print("\n");
+        if SCROLL_REPLAY_VERIFIED && SCROLL_REPLAYED_LINES >= 2 && !USB_HID_SCROLL {
+            serial_write("CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK\n");
         }
         print("usb hid repeticion automatica: ");
         print_u64(USB_HID_REPEATS);
