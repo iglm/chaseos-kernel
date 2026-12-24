@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 10d (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 11a (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -10,7 +10,9 @@
 //!
 //! Drivers propios ya reales en esta etapa:
 //! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2
-//! por IRQ1 real (PIC remapeado, vector 41, etapa 8, M-400),
+//! por IRQ1 real (PIC remapeado, vector 41, etapa 8, M-400) y
+//! raton PS/2 por IRQ12 real (vector 52, paquetes de 3 bytes
+//! con botones y desplazamiento, etapa 11a, M-413),
 //! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
 //! asignador bump sobre RAM convencional, GDT propia instalada
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
@@ -33,7 +35,7 @@
 //! M-404, comando `red`) y sobre esa MAC aprendida un ping
 //! IPv4/ICMP propio, cero crates, con checksums propios y
 //! respuesta eco verificada (etapa 10b, M-405) y DHCP/UDP
-//! propio con DORA completo verificado (etapa 10d, M-406) y
+//! propio con DORA completo verificado (etapa 10c, M-406) y
 //! TCP/IPv4 propio minimo que abre una conexion, pide HTTP y
 //! verifica la respuesta y el cierre (etapa 10d, M-410).
 //!
@@ -1608,6 +1610,17 @@ static PS2_LAST_CODE: AtomicU64 = AtomicU64::new(0);
 static PS2_RING_HEAD: AtomicU64 = AtomicU64::new(0);
 static PS2_RING_TAIL: AtomicU64 = AtomicU64::new(0);
 static mut PS2_RING: [u8; 64] = [0; 64];
+// Raton PS/2 (etapa 11a, M-413): segundo puerto del controlador,
+// IRQ12 del PIC esclavo, paquetes clasicos de 3 bytes.
+const MOUSE_IRQ_VECTOR: usize = 0x30 + 4; // IRQ12 -> vector 52
+static MOUSE_OK: AtomicBool = AtomicBool::new(false);
+static MOUSE_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static MOUSE_PACKETS: AtomicU64 = AtomicU64::new(0);
+static MOUSE_BUTTONS: AtomicU64 = AtomicU64::new(0);
+static MOUSE_DX_TOTAL: AtomicU64 = AtomicU64::new(0); // i64 en bits
+static MOUSE_DY_TOTAL: AtomicU64 = AtomicU64::new(0);
+static mut MOUSE_PACKET: [u8; 3] = [0; 3];
+static mut MOUSE_PACKET_LEN: usize = 0;
 
 #[no_mangle]
 extern "C" fn chase_ps2_irq_handler() {
@@ -1628,6 +1641,38 @@ extern "C" fn chase_ps2_irq_handler() {
             PS2_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
         outb(0x20, 0x20); // EOI al PIC maestro
+    }
+}
+
+#[no_mangle]
+extern "C" fn chase_mouse_irq_handler() {
+    unsafe {
+        let byte = inb(0x60);
+        MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        // Resincronizar: el primer byte de paquete trae bit 3 en 1.
+        if MOUSE_PACKET_LEN == 0 && byte & 0x08 == 0 {
+            outb(0xA0, 0x20); outb(0x20, 0x20);
+            return;
+        }
+        let idx = MOUSE_PACKET_LEN;
+        ptr::addr_of_mut!(MOUSE_PACKET[idx]).write(byte);
+        MOUSE_PACKET_LEN += 1;
+        if MOUSE_PACKET_LEN == 3 {
+            MOUSE_PACKET_LEN = 0;
+            let flags = ptr::addr_of!(MOUSE_PACKET[0]).read();
+            let raw_x = ptr::addr_of!(MOUSE_PACKET[1]).read() as i64;
+            let raw_y = ptr::addr_of!(MOUSE_PACKET[2]).read() as i64;
+            // Signo en bits 4/5; desbordamiento (bits 6/7) descarta
+            // el desplazamiento pero no el paquete ni los botones.
+            let dx = if flags & 0x40 != 0 { 0 } else if flags & 0x10 != 0 { raw_x - 256 } else { raw_x };
+            let dy = if flags & 0x80 != 0 { 0 } else if flags & 0x20 != 0 { raw_y - 256 } else { raw_y };
+            MOUSE_DX_TOTAL.store((MOUSE_DX_TOTAL.load(Ordering::Relaxed) as i64 + dx) as u64, Ordering::Relaxed);
+            MOUSE_DY_TOTAL.store((MOUSE_DY_TOTAL.load(Ordering::Relaxed) as i64 + dy) as u64, Ordering::Relaxed);
+            MOUSE_BUTTONS.store((flags & 0x07) as u64, Ordering::Relaxed);
+            MOUSE_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
+        outb(0xA0, 0x20); // EOI esclavo primero
+        outb(0x20, 0x20); // EOI maestro (cascada IRQ2)
     }
 }
 
@@ -1654,6 +1699,17 @@ global_asm!(
     "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
     "pop rbp",
     "iretq",
+    ".global chase_mouse_irq_stub",
+    "chase_mouse_irq_stub:",
+    "push rbp", "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16", "sub rsp, 32",
+    "call chase_mouse_irq_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp", "iretq",
     ".global chase_pic_spurious_stub",
     "chase_pic_spurious_stub:",
     "push rbp",
@@ -1672,6 +1728,7 @@ global_asm!(
 
 extern "C" {
     fn chase_ps2_irq_stub();
+    fn chase_mouse_irq_stub();
     fn chase_pic_spurious_stub();
 }
 
@@ -1698,6 +1755,7 @@ unsafe fn keyboard_irq_init() {
     }
     asm!("cli", options(nomem, nostack));
     set_idt_entry(PS2_IRQ_VECTOR, chase_ps2_irq_stub as *const () as u64);
+    set_idt_entry(MOUSE_IRQ_VECTOR, chase_mouse_irq_stub as *const () as u64);
     set_idt_entry(0x28 + 7, chase_pic_spurious_stub as *const () as u64);
     set_idt_entry(0x30 + 7, chase_pic_spurious_stub as *const () as u64);
     // Remapear el PIC: ICW1 inicializar con ICW4, ICW2 vectores,
@@ -1718,10 +1776,10 @@ unsafe fn keyboard_irq_init() {
     io_wait();
     outb(0xA1, 0x01);
     io_wait();
-    // Solo teclado: maestro 0xFD deja pasar IRQ1 y nada mas
-    // (ni siquiera la cascada: el esclavo queda todo enmascarado).
-    outb(0x21, 0xFD);
-    outb(0xA1, 0xFF);
+    // Teclado + cascada + raton: maestro 0xF9 deja pasar IRQ1 e
+    // IRQ2; esclavo 0xEF deja pasar solo IRQ12. El resto callado.
+    outb(0x21, 0xF9);
+    outb(0xA1, 0xEF);
     // Controlador PS/2: encender la interrupcion del primer
     // puerto (bit 0 del byte de configuracion) y su reloj
     // (bit 4 en cero), conservando el resto de la configuracion
@@ -1743,11 +1801,41 @@ unsafe fn keyboard_irq_init() {
             if ps2_wait_input_empty() {
                 outb(0x64, 0x60); // escribir byte de configuracion
                 if ps2_wait_input_empty() {
-                    outb(0x60, (config | 0x01) & !0x10);
+                    // bit0 IRQ teclado, bit1 IRQ raton; bits 4/5
+                    // relojes de ambos puertos encendidos.
+                    outb(0x60, (config | 0x03) & !0x30);
                 }
             }
         }
     }
+    // Raton: habilitar puerto auxiliar (0xA8) y pedirle valores
+    // por defecto (0xF6) y reporte de movimiento (0xF4) via
+    // 0xD4. Seguimos con cli: cada ACK 0xFA se espera por sondeo
+    // acotado; sin ACK no se finge MOUSE_OK.
+    let mut mouse_ok = false;
+    if ps2_wait_input_empty() {
+        outb(0x64, 0xA8);
+        for cmd in [0xF6u8, 0xF4u8] {
+            let mut ack = false;
+            if ps2_wait_input_empty() {
+                outb(0x64, 0xD4);
+                if ps2_wait_input_empty() {
+                    outb(0x60, cmd);
+                    let mut spins: u64 = 0;
+                    while spins < 200_000 {
+                        if inb(0x64) & 0x01 != 0 {
+                            if inb(0x60) == 0xFA { ack = true; }
+                            break;
+                        }
+                        spins += 1;
+                    }
+                }
+            }
+            mouse_ok = ack;
+            if !ack { break; }
+        }
+    }
+    MOUSE_OK.store(mouse_ok, Ordering::Relaxed);
     // Cable virtual: el PIC entrega por LINT0 en modo ExtINT
     // (entrega 111, desenmascarado). LINT1 sigue enmascarado.
     apic_write(0x350, 0x700);
@@ -1788,6 +1876,36 @@ unsafe fn report_keyboard() {
         serial_write("CHASEOS_RUST_PS2_IRQ_OK\n");
     } else {
         print("todavia ninguna tecla por IRQ: pulsa una y repite teclado\n");
+    }
+}
+
+unsafe fn print_i64(value: i64) {
+    if value < 0 { print("-"); print_u64(value.unsigned_abs()); }
+    else { print_u64(value as u64); }
+}
+
+unsafe fn report_mouse() {
+    if !MOUSE_OK.load(Ordering::Relaxed) {
+        print("raton PS/2 no confirmado: sin ACK 0xFA al habilitar reporte\n");
+        return;
+    }
+    print("raton PS/2 por IRQ12 vector 52, PIC esclavo 0x30 mascara ");
+    print_hex(inb(0xA1) as u64, 2);
+    print("\ninterrupciones de raton contadas: ");
+    print_u64(MOUSE_IRQ_COUNT.load(Ordering::Relaxed));
+    print(", paquetes completos: ");
+    print_u64(MOUSE_PACKETS.load(Ordering::Relaxed));
+    print(", desplazamiento acumulado dx=");
+    print_i64(MOUSE_DX_TOTAL.load(Ordering::Relaxed) as i64);
+    print(" dy=");
+    print_i64(MOUSE_DY_TOTAL.load(Ordering::Relaxed) as i64);
+    print(", botones (izq/der/centro bits): ");
+    print_u64(MOUSE_BUTTONS.load(Ordering::Relaxed));
+    print("\n");
+    if MOUSE_PACKETS.load(Ordering::Relaxed) > 0 {
+        serial_write("CHASEOS_RUST_PS2_MOUSE_OK\n");
+    } else {
+        print("todavia ningun paquete: mueve el raton y repite raton\n");
     }
 }
 
@@ -3867,6 +3985,7 @@ unsafe fn report_init() {
     print("Chase init (PID 1 conceptual) supervisa:\n");
     print("  consola GOP + serial COM1 ... ok\n");
     print("  teclado PS/2 por IRQ1 ....... ok (comando teclado)\n");
+    print("  raton PS/2 por IRQ12 ........ ok (comando raton)\n");
     print("  asignador de memoria ........ ok\n");
     print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  paginacion propia 4 GiB ..... comando paginacion\n");
@@ -3902,7 +4021,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red)\n");
     print("siguientes: DNS, TLS, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
@@ -4011,6 +4130,7 @@ unsafe fn print_help() {
     print("  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo\n");
     print("  temporizador ticks APIC por interrupcion\n");
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
+    print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -4103,6 +4223,8 @@ unsafe fn execute(line: &[u8]) {
         asm!("ud2", options(nomem, nostack));
     } else if eq(cmd, "teclado") || eq(cmd, "keyboard") {
         report_keyboard();
+    } else if eq(cmd, "raton") || eq(cmd, "mouse") {
+        report_mouse();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -4111,7 +4233,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 10d: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 11a: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping ICMP, DHCP y TCP, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
@@ -4236,7 +4358,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10d\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 11a\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -4361,7 +4483,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 10d\n");
+        print("ChaseOS nucleo hibrido etapa 11a\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

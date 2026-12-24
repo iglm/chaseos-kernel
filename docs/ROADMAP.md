@@ -24,6 +24,13 @@ aplique, prueba en hardware real declarada como tal.
    scancodes, `CHASEOS_RUST_PS2_IRQ_OK` en QEMU con teclas
    inyectadas por monitor (7 interrupciones contadas,
    0 descartadas, 0 espurias).
+   ✅ Ratón PS/2 por IRQ12 (etapa 11a, 2026-12-24, M-413):
+   PIC esclavo 0x30, vector 52, paquetes clásicos de 3 bytes
+   con botones y desplazamiento acumulado, comando `raton`,
+   `CHASEOS_RUST_PS2_MOUSE_OK` en QEMU con movimiento y clic
+   inyectados por monitor (10 interrupciones contadas,
+   3 paquetes completos; evidencia
+   `evidencia/prueba-qemu-etapa11a-2026-12-24.log`).
    Falta: planificador preemptivo sobre esos ticks y modo
    x2APIC declarado sin encender (IOAPIC llega con disco/red).
 4. 🟡 Disco virtio-blk en QEMU: ✅ etapa 9a (2026-12-23, M-402)
