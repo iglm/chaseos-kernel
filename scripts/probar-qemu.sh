@@ -420,7 +420,7 @@ printf 'mouse_move 250 200\n' > "$TMP/mon.in"; sleep 0.5
 printf 'mouse_move 140 0\n' > "$TMP/mon.in"; sleep 1
 printf 'cursor\r' > "$TMP/ser.in"
 sleep 1
-for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat fatw fatw red tareas gdt paginacion teclado raton cursor audio usb syscall rng usuario usuario cargador "cargar PROG.CHX" temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat fatw fatw red tareas gdt paginacion teclado raton cursor audio usb syscall rng usuario usuario cargador "cargar PROG.CHX" temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version; do
   antes=$(grep -c 'chase> ' "$TMP/serial.log" 2>/dev/null || true)
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   # fallo detiene el nucleo con diagnostico: no vuelve el prompt.
@@ -436,6 +436,53 @@ for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat fatw
     done
   fi
 done
+sleep 1
+# Consola GOP completa (M-442 carril 13): todo tecleado por el
+# monitor de QEMU (PS/2 real, IRQ1), no por serial: borrado con
+# retroceso, historial con flechas arriba/abajo ejecutado,
+# insercion en medio con flecha izquierda y comando consola
+# (scroll, colores ANSI y borrado verificados por pixel dentro
+# del kernel). Al final captura de pantalla GOP y fallo #UD.
+python3 - "$TMP/mon.in" "$TMP/serial.log" <<'PYKEYS'
+import sys, time
+path, serial = sys.argv[1], sys.argv[2]
+def prompts():
+    try:
+        return open(serial, 'rb').read().count(b'chase> ')
+    except OSError:
+        return 0
+def wait_prompt(prev, timeout=120):
+    t0 = time.time()
+    while prompts() <= prev:
+        if time.time() - t0 > timeout:
+            raise SystemExit("FALLO: sin prompt tras teclas de consola")
+        time.sleep(0.5)
+KEY = {' ': 'spc', '-': 'minus', '>': 'shift-dot'}
+def send(f, key, delay=0.3):
+    f.write("sendkey %s\n" % key)
+    f.flush()
+    time.sleep(delay)
+def typ(f, text):
+    for ch in text:
+        send(f, KEY.get(ch, ch), 0.18)
+def enter(f):
+    prev = prompts()
+    send(f, 'ret', 0.5)
+    wait_prompt(prev)
+with open(path, 'w') as f:
+    typ(f, 'ecox'); send(f, 'backspace'); typ(f, ' borrado-ok'); enter(f)
+    typ(f, 'eco historial-uno'); enter(f)
+    typ(f, 'eco historial-dos'); enter(f)
+    send(f, 'up', 0.8); send(f, 'up', 0.8); send(f, 'down', 0.8); enter(f)
+    typ(f, 'eco curor'); send(f, 'left', 0.5); send(f, 'left', 0.5)
+    typ(f, 's'); enter(f)
+    typ(f, 'consola'); enter(f)
+print("teclas de consola enviadas por monitor PS/2")
+PYKEYS
+printf 'screendump %s/pantalla.ppm\n' "$TMP" > "$TMP/mon.in"
+sleep 1
+[ -z "${CHASE_SCREENSHOT:-}" ] || cp "$TMP/pantalla.ppm" "$CHASE_SCREENSHOT" 
+printf 'fallo\r' > "$TMP/ser.in"
 # La ultima orden es fallo, que detiene el nucleo con
 # diagnostico: esperar ese marcador (hasta 120 s bajo carga
 # paralela) en vez de matar QEMU a ciegas al segundo.
@@ -581,4 +628,36 @@ for f in range(nfats):
     assert struct.unpack_from("<H", img, fat + 4 * 2)[0] == 0x0000, "cluster viejo 4 no liberado"
 print("anfitrion: PRUEBA.TXT en cluster", cluster, "verificado en la imagen, FAT x%d coherentes, HOLA.TXT intacto" % nfats)
 PYFATW
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor)"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola)"
+for expected in CHASEOS_RUST_CONSOLE_OK "consola ansi colores ok" "consola borrado ok" "consola scroll ok" "consola historial entradas" "arriba si abajo si ejecutado si" "borrado-ok" "historial-uno" "historial-dos" "consola GOP completa verificada"; do
+  grep -q "$expected" "$TMP/serial.log" || {
+    echo "FALLO: no se vio consola: $expected" >&2; exit 1; }
+done
+grep -q "cursor" "$TMP/serial.log" || { echo "FALLO: insercion con flecha izquierda no dio cursor" >&2; exit 1; }
+python3 - "$TMP/serial.log" "$TMP/pantalla.ppm" <<'PYCON'
+import sys
+log = open(sys.argv[1], 'rb').read()
+for seq in (b'\x1b[31mROJO', b'\x1b[32mVERDE', b'\x1b[36mchase> ', b'\x1b[0m'):
+    assert seq in log, ("ANSI ausente en serial", seq)
+print("ANSI en serial: rojo, verde, prompt cian y reinicio presentes")
+# Captura GOP: P6 PPM; contar pixeles por color ANSI visible.
+data = open(sys.argv[2], 'rb').read()
+parts = data.split(None, 4)
+assert parts[0] == b'P6', parts[0]
+w, h, maxv = int(parts[1]), int(parts[2]), int(parts[3])
+px = parts[4]
+assert len(px) >= w * h * 3, (len(px), w, h)
+buckets = {'rojo':0,'verde':0,'amarillo':0,'azul':0,'magenta':0,'cian':0}
+for i in range(0, w*h*3, 3):
+    r, g, b = px[i], px[i+1], px[i+2]
+    if r > 150 and g < 110 and b < 110: buckets['rojo'] += 1
+    elif g > 150 and r < 140 and b < 140: buckets['verde'] += 1
+    elif r > 180 and g > 160 and b < 140: buckets['amarillo'] += 1
+    elif b > 180 and r < 140 and g < 170: buckets['azul'] += 1
+    elif r > 150 and b > 150 and g < 140: buckets['magenta'] += 1
+    elif g > 150 and b > 150 and r < 140: buckets['cian'] += 1
+print("captura GOP %dx%d pixeles por color:" % (w, h), buckets)
+for name, n in buckets.items():
+    assert n > 30, ("color no visible en GOP", name, n)
+print("captura GOP: los 6 colores ANSI visibles en pantalla")
+PYCON

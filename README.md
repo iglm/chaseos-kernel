@@ -838,6 +838,36 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
+- **Consola GOP completa** (M-442 carril 13, marcador
+  `CHASEOS_RUST_CONSOLE_OK`): la pantalla GOP ya no se borra
+  entera al llenarse; desplaza el framebuffer una fila de texto
+  (scroll real con memmove ancho), interpreta colores ANSI
+  básicos SGR (frente 30–37/90–97, fondo 40–47/100–107,
+  negrita y reinicio, además de CSI J/K/H/A/B/C/D/G), borra con
+  retroceso y `ESC[K` verificado releyendo el píxel, y la
+  terminal `chase>` guarda historial de 16 comandos navegable
+  con flechas arriba/abajo (PS/2 extendido `0xE0` y ANSI
+  `ESC[A`/`ESC[B` por serial), con edición de línea: flechas
+  izquierda/derecha, Inicio/Fin, Suprimir, inserción en medio y
+  Ctrl-A/E/K/U/L/C/P/N. El prompt va en cian y el comando
+  `consola` autoprueba scroll, colores y borrado por contador y
+  por píxel; el marcador solo sale cuando además el historial
+  se recorrió con ambas flechas y el comando recuperado se
+  ejecutó. La prueba lo teclea todo por el monitor de QEMU
+  (PS/2 real) y exige los 6 colores ANSI visibles en la captura
+  de pantalla GOP (`evidencia/consola-gop-m442-2026-12-24.png`).
+  El texto vive en un buffer de celdas en RAM y el GOP se
+  redibuja al mostrar el prompt o en reposo: dibujar cada
+  línea en el framebuffer retrasaba reponer el buffer RX de
+  virtio-net y se perdía la respuesta TCP (medido). De paso se
+  corrigió el orden R/B de `fb_color`, que estaba invertido
+  para el formato GOP. Límite honesto: fuente 3×5 propia sin
+  acentos ni Unicode todavía, sin cursor parpadeante ni
+  selección con ratón; el historial vive en RAM y no persiste.
+- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
+  reales por serial y exige respuestas reales. Registro en
+  `evidencia/prueba-qemu-etapa12t-2026-12-24.log` y la consola
+  en `evidencia/prueba-qemu-consola-m442-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).

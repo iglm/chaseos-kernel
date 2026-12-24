@@ -118,6 +118,12 @@
 //! PML4/PDPT/PD/PT, solo su pagina de datos queda USER en su
 //! mapa (las ajenas quedan supervisor) y cada cambio de
 //! contexto carga su CR3, verificado releyendo el registro, y
+//! consola GOP completa (M-442 carril 13): scroll real del
+//! framebuffer, colores ANSI basicos SGR, borrado con
+//! retroceso y ESC[K, historial de 16 comandos con flechas
+//! arriba/abajo en chase> (PS/2 y ANSI por serial), comando
+//! `consola` con autoprueba por pixel y marcador
+//! CHASEOS_RUST_CONSOLE_OK solo con todo demostrado, y
 //! codigo propio por proceso (etapa 12t, M-439): cada hueco
 //! tiene su pagina fisica de codigo RX, mapeada en la misma
 //! direccion virtual en su mapa; el codigo ajeno queda
@@ -523,6 +529,38 @@ static mut FB_STRIDE: u32 = 0;
 static mut FB_FORMAT: u32 = 1;
 static mut CURSOR_COL: u32 = 0;
 static mut CURSOR_ROW: u32 = 0;
+// Consola GOP completa (M-442, carril 13): color vigente, parser
+// ANSI/CSI y contadores verificables de scroll, SGR y borrado.
+const FG_DEFAULT: (u32, u32, u32) = (190, 242, 100);
+const BG_DEFAULT: (u32, u32, u32) = (8, 24, 16);
+static mut FG_RGB: (u32, u32, u32) = FG_DEFAULT;
+static mut BG_RGB: (u32, u32, u32) = BG_DEFAULT;
+static mut ANSI_STATE: u8 = 0; // 0 normal, 1 ESC, 2 CSI
+static mut CSI_PARAMS: [u16; 4] = [0; 4];
+static mut CSI_COUNT: usize = 0;
+static mut CSI_HAS_DIGIT: bool = false;
+static mut SCROLL_COUNT: u64 = 0;
+static mut ANSI_SGR_COUNT: u64 = 0;
+static mut ERASE_COUNT: u64 = 0;
+static mut CONSOLE_ANSI_OK: bool = false;
+static mut CONSOLE_ERASE_OK: bool = false;
+static mut CONSOLE_SCROLL_OK: bool = false;
+static mut CONSOLE_MARKER_SENT: bool = false;
+// Buffer de texto en RAM: fb_putc solo toca celdas y el
+// framebuffer se redibuja al mostrar el prompt o en reposo.
+// Dibujar/scrollear el GOP en cada linea retrasaba reponer el
+// buffer RX de virtio-net y se perdia la respuesta TCP
+// (medido M-442); con celdas el scroll es mover filas en RAM.
+const CELL_MAX_COLS: usize = 320;
+const CELL_MAX_ROWS: usize = 128;
+const CELL_MAX: usize = CELL_MAX_COLS * CELL_MAX_ROWS;
+const fn pack_rgb(c: (u32, u32, u32)) -> u32 {
+    (c.0 << 16) | (c.1 << 8) | c.2
+}
+static mut CELL_CH: [u8; CELL_MAX] = [b' '; CELL_MAX];
+static mut CELL_FG: [u32; CELL_MAX] = [pack_rgb(FG_DEFAULT); CELL_MAX];
+static mut CELL_BG: [u32; CELL_MAX] = [pack_rgb(BG_DEFAULT); CELL_MAX];
+static mut FB_DIRTY: bool = false;
 
 const SCALE: u32 = 3;
 const CELL_W: u32 = 4 * SCALE;
@@ -589,6 +627,7 @@ fn glyph(ch: u8) -> [&'static str; 5] {
     }
 }
 
+#[allow(dead_code)] // primitiva de pixel, base de la consola
 unsafe fn fb_pixel(x: u32, y: u32, color: u32) {
     if FB_BASE == 0 || x >= FB_WIDTH || y >= FB_HEIGHT {
         return;
@@ -598,19 +637,48 @@ unsafe fn fb_pixel(x: u32, y: u32, color: u32) {
 }
 
 unsafe fn fb_color(r: u32, g: u32, b: u32) -> u32 {
+    // GOP formato 0 = bytes R,G,B,X en memoria: el u32 LE es
+    // B<<16|G<<8|R. Formato 1 = bytes B,G,R,X: R<<16|G<<8|B.
+    // Estaba al reves: el rojo se veia azul en captura (M-442).
     if FB_FORMAT == 0 {
-        (r << 16) | (g << 8) | b
-    } else {
         (b << 16) | (g << 8) | r
+    } else {
+        (r << 16) | (g << 8) | b
+    }
+}
+
+unsafe fn fb_read_pixel(x: u32, y: u32) -> u32 {
+    if FB_BASE == 0 || x >= FB_WIDTH || y >= FB_HEIGHT {
+        return 0;
+    }
+    let offset = ((y * FB_STRIDE + x) * 4) as u64;
+    ptr::read_volatile((FB_BASE + offset) as *const u32)
+}
+
+unsafe fn fb_fill_rect(x0: u32, y0: u32, w: u32, h: u32, color: u32) {
+    // Relleno por filas con slice::fill (memset ancho): pixel a
+    // pixel con volatile hacia el scroll inusable en QEMU.
+    if FB_BASE == 0 || x0 >= FB_WIDTH || y0 >= FB_HEIGHT {
+        return;
+    }
+    let w = core::cmp::min(w, FB_WIDTH - x0);
+    let h = core::cmp::min(h, FB_HEIGHT - y0);
+    let base = FB_BASE as *mut u32;
+    let mut dy = 0;
+    while dy < h {
+        let row = base.add(((y0 + dy) * FB_STRIDE + x0) as usize);
+        core::slice::from_raw_parts_mut(row, w as usize).fill(color);
+        dy += 1;
     }
 }
 
 unsafe fn fb_clear() {
-    let bg = fb_color(8, 24, 16);
-    for y in 0..FB_HEIGHT {
-        for x in 0..FB_WIDTH {
-            fb_pixel(x, y, bg);
-        }
+    let mut i = 0;
+    while i < CELL_MAX {
+        CELL_CH[i] = b' ';
+        CELL_FG[i] = pack_rgb(FG_RGB);
+        CELL_BG[i] = pack_rgb(BG_RGB);
+        i += 1;
     }
     CURSOR_COL = 0;
     CURSOR_ROW = 0;
@@ -619,67 +687,340 @@ unsafe fn fb_clear() {
     // el siguiente print()/sondeo lo redibuja guardando fondo
     // nuevo. Restaurar el fondo viejo pintaria fantasmas.
     POINTER_VISIBLE = false;
+    FB_DIRTY = true;
+}
+
+// Redibuja el framebuffer desde el buffer de celdas. Se llama
+// al mostrar el prompt, en reposo de la terminal y antes de
+// verificar pixeles en el comando consola.
+unsafe fn fb_flush() {
+    if FB_BASE == 0 || !FB_DIRTY {
+        return;
+    }
+    FB_DIRTY = false;
+    // M-442 cursor+consola: el redibujo completo pisa los
+    // pixeles del cursor y su fondo guardado ya no vale; se
+    // marca no visible y al final se redibuja sobre el fondo
+    // nuevo. Restaurar el fondo viejo pintaria fantasmas.
+    POINTER_VISIBLE = false;
+    let bg = fb_color(BG_DEFAULT.0, BG_DEFAULT.1, BG_DEFAULT.2);
+    fb_fill_rect(0, 0, FB_WIDTH, FB_HEIGHT, bg);
+    let cols = core::cmp::min(fb_cols() as usize, CELL_MAX_COLS);
+    let rows = core::cmp::min(fb_rows() as usize, CELL_MAX_ROWS);
+    let mut row = 0;
+    while row < rows {
+        let mut col = 0;
+        while col < cols {
+            let idx = row * CELL_MAX_COLS + col;
+            let ch = CELL_CH[idx];
+            let cell_bg = CELL_BG[idx];
+            if cell_bg != pack_rgb(BG_DEFAULT) {
+                let c = fb_color(cell_bg >> 16, (cell_bg >> 8) & 0xFF, cell_bg & 0xFF);
+                fb_fill_rect(col as u32 * CELL_W, row as u32 * CELL_H, CELL_W, CELL_H, c);
+            }
+            if ch != b' ' && ch != 0 {
+                let packed = CELL_FG[idx];
+                let fg = fb_color(packed >> 16, (packed >> 8) & 0xFF, packed & 0xFF);
+                let x0 = col as u32 * CELL_W;
+                let y0 = row as u32 * CELL_H;
+                for (ry, grow) in glyph(ch).iter().enumerate() {
+                    for (rx, px) in grow.bytes().enumerate() {
+                        if px == b'#' {
+                            fb_fill_rect(
+                                x0 + rx as u32 * SCALE,
+                                y0 + ry as u32 * SCALE,
+                                SCALE,
+                                SCALE,
+                                fg,
+                            );
+                        }
+                    }
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    pointer_poll();
+}
+
+fn fb_cols() -> u32 {
+    unsafe { if CELL_W == 0 { 0 } else { FB_WIDTH / CELL_W } }
+}
+fn fb_rows() -> u32 {
+    unsafe { if CELL_H == 0 { 0 } else { FB_HEIGHT / CELL_H } }
+}
+
+// Scroll real (M-442): sube las filas del buffer de celdas y
+// limpia la inferior; el framebuffer se redibuja en fb_flush.
+// Antes, al llenarse, se borraba toda la pantalla.
+unsafe fn fb_scroll_up() {
+    let rows = core::cmp::min(fb_rows() as usize, CELL_MAX_ROWS);
+    if rows < 2 {
+        return;
+    }
+    let mut row = 1;
+    while row < rows {
+        let src = row * CELL_MAX_COLS;
+        let dst = (row - 1) * CELL_MAX_COLS;
+        (*ptr::addr_of_mut!(CELL_CH)).copy_within(src..src + CELL_MAX_COLS, dst);
+        (*ptr::addr_of_mut!(CELL_FG)).copy_within(src..src + CELL_MAX_COLS, dst);
+        (*ptr::addr_of_mut!(CELL_BG)).copy_within(src..src + CELL_MAX_COLS, dst);
+        row += 1;
+    }
+    let last = (rows - 1) * CELL_MAX_COLS;
+    let mut col = 0;
+    while col < CELL_MAX_COLS {
+        CELL_CH[last + col] = b' ';
+        CELL_FG[last + col] = pack_rgb(FG_RGB);
+        CELL_BG[last + col] = pack_rgb(BG_RGB);
+        col += 1;
+    }
+    SCROLL_COUNT += 1;
+    FB_DIRTY = true;
+}
+
+unsafe fn fb_newline() {
+    CURSOR_COL = 0;
+    let rows = fb_rows();
+    if rows == 0 {
+        return;
+    }
+    if CURSOR_ROW + 1 >= rows {
+        fb_scroll_up();
+        CURSOR_ROW = rows - 1;
+    } else {
+        CURSOR_ROW += 1;
+    }
+}
+
+unsafe fn fb_erase_cell(col: u32, row: u32) {
+    if (col as usize) < CELL_MAX_COLS && (row as usize) < CELL_MAX_ROWS {
+        let idx = row as usize * CELL_MAX_COLS + col as usize;
+        CELL_CH[idx] = b' ';
+        CELL_FG[idx] = pack_rgb(FG_RGB);
+        CELL_BG[idx] = pack_rgb(BG_RGB);
+    }
+    ERASE_COUNT += 1;
+    FB_DIRTY = true;
+}
+
+fn ansi_palette(idx: u16) -> (u32, u32, u32) {
+    match idx {
+        0 => (16, 16, 16),
+        1 => (220, 50, 47),
+        2 => (80, 220, 80),
+        3 => (240, 220, 80),
+        4 => (80, 120, 255),
+        5 => (220, 80, 220),
+        6 => (80, 220, 230),
+        7 => (235, 235, 235),
+        8 => (110, 110, 110),
+        9 => (255, 90, 90),
+        10 => (140, 255, 140),
+        11 => (255, 245, 140),
+        12 => (140, 170, 255),
+        13 => (255, 140, 255),
+        14 => (140, 245, 255),
+        _ => (255, 255, 255),
+    }
+}
+
+// SGR basico: 0 reinicia, 1 negrita (aclara), 30-37/90-97
+// frente, 40-47/100-107 fondo, 39/49 color por defecto.
+unsafe fn ansi_sgr() {
+    ANSI_SGR_COUNT += 1;
+    let n = if CSI_COUNT == 0 && !CSI_HAS_DIGIT { 1 } else { CSI_COUNT + 1 };
+    let mut i = 0;
+    while i < n && i < 4 {
+        let code = if CSI_COUNT == 0 && !CSI_HAS_DIGIT { 0 } else { CSI_PARAMS[i] };
+        match code {
+            0 => {
+                FG_RGB = FG_DEFAULT;
+                BG_RGB = BG_DEFAULT;
+            }
+            1 => {
+                FG_RGB = (
+                    core::cmp::min(255, FG_RGB.0 + 60),
+                    core::cmp::min(255, FG_RGB.1 + 60),
+                    core::cmp::min(255, FG_RGB.2 + 60),
+                );
+            }
+            30..=37 => FG_RGB = ansi_palette(code - 30),
+            90..=97 => FG_RGB = ansi_palette(code - 90 + 8),
+            40..=47 => BG_RGB = ansi_palette(code - 40),
+            100..=107 => BG_RGB = ansi_palette(code - 100 + 8),
+            39 => FG_RGB = FG_DEFAULT,
+            49 => BG_RGB = BG_DEFAULT,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+unsafe fn csi_param(idx: usize, default: u16) -> u16 {
+    if idx <= CSI_COUNT && (CSI_HAS_DIGIT || CSI_COUNT > 0) {
+        let v = CSI_PARAMS[idx];
+        if v == 0 { default } else { v }
+    } else {
+        default
+    }
+}
+
+// CSI final: m color, J/K borrado, H/f posicion, A/B/C/D y G
+// movimiento del cursor, todo acotado a la rejilla visible.
+unsafe fn ansi_csi_final(byte: u8) {
+    let cols = fb_cols();
+    let rows = fb_rows();
+    match byte {
+        b'm' => ansi_sgr(),
+        b'J' => {
+            let mode = if CSI_HAS_DIGIT { CSI_PARAMS[0] } else { 0 };
+            if mode == 2 || mode == 3 {
+                let (c, r) = (CURSOR_COL, CURSOR_ROW);
+                fb_clear();
+                CURSOR_COL = c;
+                CURSOR_ROW = r;
+            } else {
+                let mut col = CURSOR_COL;
+                while col < cols {
+                    fb_erase_cell(col, CURSOR_ROW);
+                    col += 1;
+                }
+                let mut row = CURSOR_ROW + 1;
+                while row < rows {
+                    let mut c = 0;
+                    while c < cols {
+                        fb_erase_cell(c, row);
+                        c += 1;
+                    }
+                    row += 1;
+                }
+            }
+        }
+        b'K' => {
+            let mode = if CSI_HAS_DIGIT { CSI_PARAMS[0] } else { 0 };
+            let (from, to) = match mode {
+                1 => (0, CURSOR_COL + 1),
+                2 => (0, cols),
+                _ => (CURSOR_COL, cols),
+            };
+            let mut col = from;
+            while col < to && col < cols {
+                fb_erase_cell(col, CURSOR_ROW);
+                col += 1;
+            }
+        }
+        b'H' | b'f' => {
+            let row = csi_param(0, 1) as u32;
+            let col = csi_param(1, 1) as u32;
+            CURSOR_ROW = core::cmp::min(row.saturating_sub(1), rows.saturating_sub(1));
+            CURSOR_COL = core::cmp::min(col.saturating_sub(1), cols.saturating_sub(1));
+        }
+        b'A' => CURSOR_ROW = CURSOR_ROW.saturating_sub(csi_param(0, 1) as u32),
+        b'B' => {
+            CURSOR_ROW = core::cmp::min(
+                CURSOR_ROW + csi_param(0, 1) as u32,
+                rows.saturating_sub(1),
+            )
+        }
+        b'C' => {
+            CURSOR_COL = core::cmp::min(
+                CURSOR_COL + csi_param(0, 1) as u32,
+                cols.saturating_sub(1),
+            )
+        }
+        b'D' => CURSOR_COL = CURSOR_COL.saturating_sub(csi_param(0, 1) as u32),
+        b'G' => {
+            CURSOR_COL = core::cmp::min(
+                (csi_param(0, 1) as u32).saturating_sub(1),
+                cols.saturating_sub(1),
+            )
+        }
+        _ => {}
+    }
 }
 
 unsafe fn fb_putc(byte: u8) {
     if FB_BASE == 0 {
         return;
     }
-    let cols = FB_WIDTH / CELL_W;
-    let rows = FB_HEIGHT / CELL_H;
-    match byte {
-        b'\n' => {
-            CURSOR_COL = 0;
-            CURSOR_ROW += 1;
+    // Parser ANSI: ESC [ params final; lo demas se consume sin
+    // dibujar. El serial recibe la secuencia cruda tal cual.
+    match ANSI_STATE {
+        1 => {
+            ANSI_STATE = if byte == b'[' { 2 } else { 0 };
+            CSI_PARAMS = [0; 4];
+            CSI_COUNT = 0;
+            CSI_HAS_DIGIT = false;
+            return;
         }
-        b'\r' => CURSOR_COL = 0,
-        0x08 => {
-            if CURSOR_COL > 0 {
-                CURSOR_COL -= 1;
-                let x0 = CURSOR_COL * CELL_W;
-                let y0 = CURSOR_ROW * CELL_H;
-                pointer_hide_if_cell(x0, y0);
-                let bg = fb_color(8, 24, 16);
-                for dy in 0..CELL_H {
-                    for dx in 0..CELL_W {
-                        fb_pixel(x0 + dx, y0 + dy, bg);
+        2 => {
+            match byte {
+                b'0'..=b'9' => {
+                    CSI_HAS_DIGIT = true;
+                    if CSI_COUNT < 4 {
+                        CSI_PARAMS[CSI_COUNT] = CSI_PARAMS[CSI_COUNT]
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0') as u16);
                     }
                 }
+                b';' => {
+                    if CSI_COUNT < 3 {
+                        CSI_COUNT += 1;
+                    }
+                    CSI_HAS_DIGIT = true;
+                }
+                0x40..=0x7e => {
+                    ansi_csi_final(byte);
+                    ANSI_STATE = 0;
+                }
+                _ => ANSI_STATE = 0,
+            }
+            return;
+        }
+        _ => {}
+    }
+    let cols = fb_cols();
+    let rows = fb_rows();
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    match byte {
+        0x1b => ANSI_STATE = 1,
+        b'\n' => fb_newline(),
+        b'\r' => CURSOR_COL = 0,
+        b'\t' => {
+            let next = (CURSOR_COL / 8 + 1) * 8;
+            if next >= cols {
+                fb_newline();
+            } else {
+                CURSOR_COL = next;
+            }
+        }
+        0x08 | 0x7f => {
+            if CURSOR_COL > 0 {
+                CURSOR_COL -= 1;
+                fb_erase_cell(CURSOR_COL, CURSOR_ROW);
             }
         }
         _ => {
             if CURSOR_COL >= cols {
-                CURSOR_COL = 0;
-                CURSOR_ROW += 1;
+                fb_newline();
             }
-            if CURSOR_ROW >= rows {
-                fb_clear();
+            // La celda guarda caracter y colores; el glifo se
+            // dibuja en fb_flush (prompt/reposo).
+            if (CURSOR_COL as usize) < CELL_MAX_COLS
+                && (CURSOR_ROW as usize) < CELL_MAX_ROWS
+            {
+                let idx = CURSOR_ROW as usize * CELL_MAX_COLS + CURSOR_COL as usize;
+                CELL_CH[idx] = byte;
+                CELL_FG[idx] = pack_rgb(FG_RGB);
+                CELL_BG[idx] = pack_rgb(BG_RGB);
             }
-            let fg = fb_color(190, 242, 100);
-            let rows_glyph = glyph(byte);
-            let x0 = CURSOR_COL * CELL_W;
-            let y0 = CURSOR_ROW * CELL_H;
-            pointer_hide_if_cell(x0, y0);
-            for (ry, row) in rows_glyph.iter().enumerate() {
-                for (rx, px) in row.bytes().enumerate() {
-                    if px == b'#' {
-                        for dy in 0..SCALE {
-                            for dx in 0..SCALE {
-                                fb_pixel(
-                                    x0 + rx as u32 * SCALE + dx,
-                                    y0 + ry as u32 * SCALE + dy,
-                                    fg,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            FB_DIRTY = true;
             CURSOR_COL += 1;
         }
-    }
-    if CURSOR_ROW >= FB_HEIGHT / CELL_H {
-        fb_clear();
     }
 }
 
@@ -13801,6 +14142,7 @@ unsafe fn report_drivers() {
 // ---------------- teclado PS/2 ----------------
 
 static mut SHIFT_DOWN: bool = false;
+static mut PS2_EXTENDED: bool = false;
 
 unsafe fn ps2_read_byte() -> Option<u8> {
     // Con IRQ encendida el puerto 0x60 lo lee SOLO el manejador:
@@ -13816,7 +14158,29 @@ unsafe fn ps2_read_byte() -> Option<u8> {
 }
 
 unsafe fn ps2_decode(code: u8) -> Option<u8> {
+    // Prefijo extendido 0xE0: flechas e inicio/fin/suprimir
+    // llegan como 0xE0 + codigo; se traducen a codigos internos
+    // 0x80..0x86 que la terminal entiende (M-442 historial).
+    if code == 0xE0 {
+        PS2_EXTENDED = true;
+        return None;
+    }
+    if PS2_EXTENDED {
+        PS2_EXTENDED = false;
+        return match code {
+            0x48 => Some(0x80), // flecha arriba
+            0x50 => Some(0x81), // flecha abajo
+            0x4B => Some(0x82), // flecha izquierda
+            0x4D => Some(0x83), // flecha derecha
+            0x47 => Some(0x84), // inicio
+            0x4F => Some(0x85), // fin
+            0x53 => Some(0x86), // suprimir
+            0x1C => Some(b'\r'),
+            _ => None,
+        };
+    }
     match code {
+        0x01 => Some(0x1b),
         0x2A | 0x36 => {
             SHIFT_DOWN = true;
             None
@@ -13871,6 +14235,187 @@ unsafe fn ps2_decode(code: u8) -> Option<u8> {
     }
 }
 
+
+// ---------------- historial de comandos (M-442) ----------------
+// Anillo de 16 comandos de hasta 128 bytes. Las flechas arriba
+// y abajo lo recorren en la terminal chase> (PS/2 extendido y
+// secuencias ANSI ESC[A / ESC[B por serial). El marcador de la
+// consola exige historial realmente usado y ejecutado, no solo
+// guardado.
+const HIST_MAX: usize = 16;
+static mut HIST: [[u8; 128]; HIST_MAX] = [[0; 128]; HIST_MAX];
+static mut HIST_LENS: [usize; HIST_MAX] = [0; HIST_MAX];
+static mut HIST_TOTAL: usize = 0;
+static mut HIST_UP_USED: bool = false;
+static mut HIST_DOWN_USED: bool = false;
+static mut HIST_EXECUTED: bool = false;
+
+unsafe fn hist_push(line: &[u8]) {
+    if line.is_empty() {
+        return;
+    }
+    if HIST_TOTAL > 0 {
+        let last = (HIST_TOTAL - 1) % HIST_MAX;
+        if HIST_LENS[last] == line.len() && &HIST[last][..line.len()] == line {
+            return; // sin duplicar el comando anterior
+        }
+    }
+    let slot = HIST_TOTAL % HIST_MAX;
+    let n = core::cmp::min(line.len(), 128);
+    HIST[slot][..n].copy_from_slice(&line[..n]);
+    HIST_LENS[slot] = n;
+    HIST_TOTAL += 1;
+}
+
+fn hist_available() -> usize {
+    unsafe { core::cmp::min(HIST_TOTAL, HIST_MAX) }
+}
+
+// Entrada k contando desde la mas nueva (0 = ultima).
+unsafe fn hist_get(k: usize) -> Option<(&'static [u8], usize)> {
+    if k >= hist_available() {
+        return None;
+    }
+    let slot = (HIST_TOTAL - 1 - k) % HIST_MAX;
+    Some((&HIST[slot], HIST_LENS[slot]))
+}
+
+unsafe fn print_prompt() {
+    print("\x1b[36mchase> \x1b[0m");
+    fb_flush();
+}
+
+// El marcador solo sale cuando scroll, colores ANSI, borrado e
+// historial con flechas quedaron demostrados de verdad.
+unsafe fn console_maybe_marker() {
+    if !CONSOLE_MARKER_SENT
+        && CONSOLE_ANSI_OK
+        && CONSOLE_ERASE_OK
+        && CONSOLE_SCROLL_OK
+        && HIST_UP_USED
+        && HIST_DOWN_USED
+        && HIST_EXECUTED
+    {
+        CONSOLE_MARKER_SENT = true;
+        print("\x1b[32mconsola GOP completa verificada\x1b[0m\n");
+        serial_write("CHASEOS_RUST_CONSOLE_OK\n");
+    }
+}
+
+// Comando `consola`: autoprueba con verificacion por contador y
+// por pixel releido del framebuffer, no por fe.
+unsafe fn report_consola() {
+    let cols = fb_cols();
+    let rows = fb_rows();
+    print("\x1b[0mconsola GOP ");
+    print_u64(cols as u64);
+    print("x");
+    print_u64(rows as u64);
+    print(" celdas, celda ");
+    print_u64(CELL_W as u64);
+    print("x");
+    print_u64(CELL_H as u64);
+    print(" px, scrolls previos ");
+    print_u64(SCROLL_COUNT);
+    print("\n");
+
+    // Colores ANSI basicos: frente 31-36, fondo 41-46, negrita
+    // y reinicio; se exige que el SGR se proceso y que el color
+    // vigente vuelve al defecto tras ESC[0m.
+    let sgr_before = ANSI_SGR_COUNT;
+    print("\x1b[31mROJO \x1b[32mVERDE \x1b[33mAMARILLO \x1b[34mAZUL \x1b[35mMAGENTA \x1b[36mCIAN\x1b[0m\n");
+    print("\x1b[41m fondo-rojo \x1b[42m fondo-verde \x1b[44m fondo-azul \x1b[1;37m negrita \x1b[0m\n");
+    let ansi_ok = ANSI_SGR_COUNT >= sgr_before + 10
+        && FG_RGB == FG_DEFAULT
+        && BG_RGB == BG_DEFAULT;
+    CONSOLE_ANSI_OK = ansi_ok;
+    print(if ansi_ok {
+        "consola ansi colores ok (SGR 30-37/40-47, negrita, reinicio)\n"
+    } else {
+        "consola ansi colores FALLO\n"
+    });
+
+    // Borrado: retroceso borra la celda y ESC[K borra hasta el
+    // fin de linea; ambos se verifican releyendo el pixel.
+    let bg = fb_color(BG_RGB.0, BG_RGB.1, BG_RGB.2);
+    print("borrado: ");
+    let col_xyz = CURSOR_COL;
+    let row_xyz = CURSOR_ROW;
+    print("XYZ");
+    print("\x08\x08\x08");
+    fb_flush();
+    let erase_bs_ok = CURSOR_COL == col_xyz
+        && fb_read_pixel(col_xyz * CELL_W + SCALE, row_xyz * CELL_H + SCALE) == bg;
+    print("ok retroceso; ");
+    let col_k = CURSOR_COL;
+    let row_k = CURSOR_ROW;
+    print("12345");
+    print("\x1b[5D\x1b[K");
+    fb_flush();
+    let erase_k_ok = CURSOR_COL == col_k
+        && fb_read_pixel(col_k * CELL_W + SCALE, row_k * CELL_H + SCALE) == bg;
+    print("ok ESC[K\n");
+    CONSOLE_ERASE_OK = erase_bs_ok && erase_k_ok;
+    print(if CONSOLE_ERASE_OK {
+        "consola borrado ok (retroceso y ESC[K verificados por pixel)\n"
+    } else {
+        "consola borrado FALLO\n"
+    });
+
+    // Scroll: mas lineas que filas; debe desplazar, dejar el
+    // cursor en la ultima fila y conservar texto visible.
+    let scroll_before = SCROLL_COUNT;
+    let mut i = 0u32;
+    while i < rows + 4 {
+        print("consola scroll linea ");
+        print_u64(i as u64);
+        print("\n");
+        i += 1;
+    }
+    fb_flush();
+    let delta = SCROLL_COUNT - scroll_before;
+    let fg = fb_color(FG_RGB.0, FG_RGB.1, FG_RGB.2);
+    let mut visible = false;
+    if rows >= 2 {
+        let y0 = (rows - 2) * CELL_H;
+        let mut y = y0;
+        while y < y0 + CELL_H && !visible {
+            let mut x = 0;
+            while x < cols * CELL_W {
+                if fb_read_pixel(x, y) == fg {
+                    visible = true;
+                    break;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    CONSOLE_SCROLL_OK = delta >= 4 && CURSOR_ROW == rows - 1 && visible;
+    print(if CONSOLE_SCROLL_OK {
+        "consola scroll ok desplazamientos "
+    } else {
+        "consola scroll FALLO desplazamientos "
+    });
+    print_u64(delta);
+    print("\n");
+
+    // Resumen en color, visible tras el scroll (y en captura).
+    print("\x1b[31mROJO \x1b[32mVERDE \x1b[33mAMARILLO \x1b[34mAZUL \x1b[35mMAGENTA \x1b[36mCIAN\x1b[0m\n");
+    print("consola historial entradas ");
+    print_u64(hist_available() as u64);
+    print(" arriba ");
+    print(if HIST_UP_USED { "si" } else { "no" });
+    print(" abajo ");
+    print(if HIST_DOWN_USED { "si" } else { "no" });
+    print(" ejecutado ");
+    print(if HIST_EXECUTED { "si" } else { "no" });
+    print("\n");
+    if !(HIST_UP_USED && HIST_DOWN_USED && HIST_EXECUTED) {
+        print("historial pendiente: flecha arriba/abajo y Enter en chase>\n");
+    }
+}
+
 // ---------------- terminal Chase ----------------
 
 fn eq(a: &[u8], b: &str) -> bool {
@@ -13920,7 +14465,9 @@ unsafe fn print_help() {
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
     print("  quien     para quien existe\n");
-    print("  limpiar   limpia la pantalla\n");
+    print("  consola   consola GOP: scroll, colores ANSI, borrado, historial\n");
+    print("  limpiar   limpia la pantalla (tambien Ctrl-L)\n");
+    print("  flechas   arriba/abajo historial, izquierda/derecha cursor\n");
     print("  reiniciar / apagar\n");
 }
 
@@ -14050,7 +14597,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12u: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12u + consola GOP: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,\n");
         print("USB xHCI con enumeracion por EP0,\n");
@@ -14063,9 +14610,11 @@ unsafe fn execute(line: &[u8]) {
     } else if eq(cmd, "quien") {
         print("Para equipos humildes y personas sin plata para licencias:\n");
         print("de Lucas Mateo Tabares Franco, libre y liviano.\n");
+    } else if eq(cmd, "consola") || eq(cmd, "console") {
+        report_consola();
     } else if eq(cmd, "limpiar") || eq(cmd, "clear") {
+        print("\x1b[2J\x1b[H");
         fb_clear();
-        serial_write("\x1b[2J\x1b[H");
     } else if eq(cmd, "reiniciar") || eq(cmd, "apagar") {
         let runtime = ptr::addr_of!(RUNTIME_SERVICES).read();
         if runtime.is_null() {
@@ -14078,31 +14627,112 @@ unsafe fn execute(line: &[u8]) {
     } else if eq(cmd, "salir") || eq(cmd, "exit") {
         print("esto es el sistema: no hay escritorio al que salir.\n");
     } else {
-        print("comando no conocido: ");
+        print("\x1b[31mcomando no conocido: ");
         print(core::str::from_utf8_unchecked(cmd));
-        print("\nEscribe ayuda.\n");
+        print("\x1b[0m\nEscribe ayuda.\n");
     }
 }
 
+// Terminal chase> con edicion de linea e historial (M-442):
+// flechas arriba/abajo recorren el historial, izquierda/derecha
+// mueven el cursor, Inicio/Fin, Suprimir, retroceso en medio de
+// la linea, Ctrl-A/E/K/U/L/C y Ctrl-P/N. Entran por PS/2
+// (codigos internos 0x80..0x86) y por serial como ANSI ESC[A...
 unsafe fn shell() -> ! {
     let mut line = [0u8; 128];
     let mut len = 0usize;
+    let mut pos = 0usize;
+    let mut draft = [0u8; 128];
+    let mut draft_len = 0usize;
+    let mut nav: Option<usize> = None; // 0 = comando mas nuevo
+    let mut recalled = false;
     let mut last_was_cr = false;
-    print("chase> ");
+    // Parser de secuencias ANSI de entrada por serial.
+    let mut esc_state = 0u8; // 0 normal, 1 ESC, 2 CSI
+    let mut csi_param = 0u16;
+    print_prompt();
     serial_write("CHASEOS_RUST_TERMINAL_OK\n");
+
+    // Redibuja la linea entera y deja el cursor en `pos`.
+    macro_rules! redraw {
+        () => {{
+            print("\r");
+            print_prompt();
+            print(core::str::from_utf8_unchecked(&line[..len]));
+            print("\x1b[K");
+            if pos < len {
+                print("\x1b[");
+                print_u64((len - pos) as u64);
+                print("D");
+            }
+        }};
+    }
+    macro_rules! hist_up {
+        () => {{
+            if hist_available() > 0 {
+                let k = match nav {
+                    None => {
+                        draft[..len].copy_from_slice(&line[..len]);
+                        draft_len = len;
+                        0
+                    }
+                    Some(k) => core::cmp::min(k + 1, hist_available() - 1),
+                };
+                nav = Some(k);
+                if let Some((entry, n)) = hist_get(k) {
+                    line[..n].copy_from_slice(&entry[..n]);
+                    len = n;
+                    pos = n;
+                    recalled = true;
+                    HIST_UP_USED = true;
+                    redraw!();
+                }
+            }
+        }};
+    }
+    macro_rules! hist_down {
+        () => {{
+            match nav {
+                Some(0) => {
+                    nav = None;
+                    line[..draft_len].copy_from_slice(&draft[..draft_len]);
+                    len = draft_len;
+                    pos = len;
+                    recalled = false;
+                    HIST_DOWN_USED = true;
+                    redraw!();
+                }
+                Some(k) => {
+                    nav = Some(k - 1);
+                    if let Some((entry, n)) = hist_get(k - 1) {
+                        line[..n].copy_from_slice(&entry[..n]);
+                        len = n;
+                        pos = n;
+                        recalled = true;
+                        HIST_DOWN_USED = true;
+                        redraw!();
+                    }
+                }
+                None => {}
+            }
+        }};
+    }
+
     loop {
         let byte = match serial_read_byte().or_else(|| ps2_read_byte()) {
             Some(b) => b,
             None => {
-                // M-442: aplicar el desplazamiento del raton
-                // acumulado por IRQ12 antes de dormir; el tick
-                // APIC y la propia IRQ12 despiertan el hlt, asi
-                // el cursor sigue al raton sin girar sondeando.
+                // M-442: redibujar la consola GOP en reposo
+                // (al prompt, para no romper la red durante los
+                // comandos) y aplicar el desplazamiento del
+                // raton acumulado por IRQ12 antes de dormir;
+                // el tick APIC y la propia IRQ12 despiertan el
+                // hlt, asi el cursor sigue al raton sin girar
+                // sondeando. Dormir hasta el siguiente tick en
+                // vez de girar: girando se satura el host en
+                // QEMU y se coalescen ticks. Sin APIC, pause.
+                fb_flush();
                 pointer_poll();
-                // Dormir hasta el siguiente tick APIC en vez de
-                // girar sondeando puertos: girando se satura el
-                // host en QEMU y se coalescen ticks (medido:
-                // ~40 Hz efectivos en vez de 100). Sin APIC, pause.
                 if APIC_OK.load(Ordering::Relaxed) {
                     asm!("hlt", options(nomem, nostack));
                 } else {
@@ -14111,30 +14741,136 @@ unsafe fn shell() -> ! {
                 continue;
             }
         };
+        // Secuencias ANSI por serial: ESC [ A/B/C/D/H/F, ESC[3~
+        if esc_state == 1 {
+            esc_state = if byte == b'[' { 2 } else { 0 };
+            csi_param = 0;
+            continue;
+        }
+        if esc_state == 2 {
+            match byte {
+                b'0'..=b'9' => {
+                    csi_param = csi_param.saturating_mul(10) + (byte - b'0') as u16;
+                    continue;
+                }
+                b'A' => { esc_state = 0; hist_up!(); }
+                b'B' => { esc_state = 0; hist_down!(); }
+                b'C' => {
+                    esc_state = 0;
+                    if pos < len { pos += 1; print("\x1b[C"); }
+                }
+                b'D' => {
+                    esc_state = 0;
+                    if pos > 0 { pos -= 1; print("\x1b[D"); }
+                }
+                b'H' => { esc_state = 0; pos = 0; redraw!(); }
+                b'F' => { esc_state = 0; pos = len; redraw!(); }
+                b'~' => {
+                    esc_state = 0;
+                    match csi_param {
+                        1 | 7 => { pos = 0; redraw!(); }
+                        4 | 8 => { pos = len; redraw!(); }
+                        3 => {
+                            if pos < len {
+                                line.copy_within(pos + 1..len, pos);
+                                len -= 1;
+                                recalled = false;
+                                redraw!();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => esc_state = 0,
+            }
+            continue;
+        }
         if byte == b'\n' && last_was_cr {
             last_was_cr = false;
             continue;
         }
         last_was_cr = byte == b'\r';
         match byte {
+            0x1b => esc_state = 1,
+            0x80 | 0x10 => hist_up!(),   // flecha arriba / Ctrl-P
+            0x81 | 0x0e => hist_down!(), // flecha abajo / Ctrl-N
+            0x82 => {
+                if pos > 0 { pos -= 1; print("\x1b[D"); }
+            }
+            0x83 => {
+                if pos < len { pos += 1; print("\x1b[C"); }
+            }
+            0x84 | 0x01 => { pos = 0; redraw!(); }       // Inicio / Ctrl-A
+            0x85 | 0x05 => { pos = len; redraw!(); }     // Fin / Ctrl-E
+            0x86 => {
+                if pos < len {
+                    line.copy_within(pos + 1..len, pos);
+                    len -= 1;
+                    recalled = false;
+                    redraw!();
+                }
+            }
+            0x0b => { len = pos; redraw!(); }            // Ctrl-K
+            0x15 => { len = 0; pos = 0; nav = None; recalled = false; redraw!(); } // Ctrl-U
+            0x0c => { print("\x1b[2J\x1b[H"); redraw!(); } // Ctrl-L
+            0x03 => {                                    // Ctrl-C
+                print("^C\n");
+                len = 0; pos = 0; nav = None; recalled = false;
+                print_prompt();
+            }
             b'\r' | b'\n' => {
                 print("\n");
+                let was_recalled = recalled && len > 0;
+                hist_push(&line[..len]);
                 execute(&line[..len]);
+                if was_recalled {
+                    HIST_EXECUTED = true;
+                }
                 len = 0;
-                print("chase> ");
+                pos = 0;
+                nav = None;
+                recalled = false;
+                print_prompt();
+                console_maybe_marker();
+                if CONSOLE_MARKER_SENT {
+                    print_prompt();
+                }
             }
             0x08 | 0x7f => {
-                if len > 0 {
+                if pos > 0 {
+                    let at_end = pos == len;
+                    line.copy_within(pos..len, pos - 1);
                     len -= 1;
-                    print("\x08 \x08");
+                    pos -= 1;
+                    recalled = false;
+                    if at_end {
+                        print("\x08 \x08");
+                    } else {
+                        redraw!();
+                    }
                 }
             }
             0x20..=0x7e => {
                 if len < line.len() {
-                    line[len] = byte;
-                    len += 1;
-                    let buf = [byte];
-                    print(core::str::from_utf8_unchecked(&buf));
+                    if pos == len {
+                        line[len] = byte;
+                        len += 1;
+                        pos += 1;
+                        let buf = [byte];
+                        print(core::str::from_utf8_unchecked(&buf));
+                    } else {
+                        line.copy_within(pos..len, pos + 1);
+                        line[pos] = byte;
+                        len += 1;
+                        pos += 1;
+                        redraw!();
+                    }
+                    // Teclear sobre un comando recuperado lo
+                    // convierte en comando nuevo, salvo que siga
+                    // siendo el del historial tal cual.
+                    if recalled {
+                        recalled = false;
+                    }
                 }
             }
             _ => {}
@@ -14348,6 +15084,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         print("ChaseOS nucleo hibrido etapa 11b\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
+        print("Consola GOP: scroll, colores ANSI, historial con flechas.\n");
         report_memory();
         serial_write("CHASEOS_RUST_EXIT_BOOT_OK\n");
         serial_write("CHASEOS_RUST_BOOT_OK\n");
