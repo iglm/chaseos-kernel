@@ -286,12 +286,48 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   ningún acierto de caché generó trama. Límites honestos:
   sin DNAME, sin seguir referencias a otros servidores
   (sin glue; el destino se pregunta al mismo servidor,
-  como un stub resolver contra su recursivo), sin
-  reintentos si una respuesta se pierde y sin WiFi real
-  todavía. La suite deriva 68 marcadores del fuente: 67
+  como un stub resolver contra su recursivo) y sin WiFi
+  real todavía; el reintento ante respuesta perdida que
+  faltaba llegó en M-448. La suite deriva 68 marcadores
+  del fuente: 67 exigibles en QEMU y 1 exento ath9k de
+  hardware real. Evidencia en
+  `evidencia/prueba-qemu-m447-dns-cname-reconsulta-2026-12-24.log`.
+- **Reintento DNS acotado ante respuesta perdida** (M-448,
+  mismo comando `red`, marcador
+  `CHASEOS_RUST_DNS_RETRY_OK`): si en un intento no llega
+  ninguna respuesta que `dns_parse` verifique entera
+  (perdida en la red, servidor caído o solo tramas ajenas
+  o inválidas) dentro de unos 3 segundos según los ticks
+  APIC calibrados (300 ticks a 100 Hz sin calibrar, 3000
+  a 1000 Hz ya calibrado; antes la espera DNS era de 3000
+  ticks ciegos, unos 30 segundos sin calibrar),
+  `dns_query_network` reenvía la misma consulta al mismo
+  servidor DNS, hasta 3 intentos por nombre consultado,
+  también para cada re-consulta CNAME. Cada envío lleva
+  un id DNS nuevo, así una respuesta tardía del intento
+  anterior se descarta por id y no se confunde con la del
+  intento vigente; agotados los intentos la consulta se
+  declara sin respuesta, sin inventar una dirección. En
+  QEMU el respondedor deja caer sin responder la primera
+  consulta de `perdida.example.com` y contesta la segunda
+  con A 93.184.215.16 y TTL 45; el kernel imprime `dns
+  reintento: sin respuesta valida a perdida.example.com
+  (intento 1 de 3), reenviando consulta A al mismo
+  servidor con id nuevo` y `dns reintento:
+  perdida.example.com resuelto A -> 93.184.215.16 ttl s
+  45 respuestas 1 reintentos 1`, guarda el resultado en
+  caché y su segunda consulta sale sin trama UDP. El
+  conteo por la red pasa a A, A tras vencimiento, AAAA,
+  A-CNAME, A-SOLO, A-DESTINO y A-PERDIDA dos veces (la
+  dejada caer y el reintento), que demuestra que hubo
+  exactamente un reintento y que ningún acierto de caché
+  generó trama. Límites honestos: se reintenta contra el
+  mismo servidor, sin segundo servidor DNS de respaldo,
+  sin DNAME, sin glue a otros servidores y sin WiFi real
+  todavía. La suite deriva 69 marcadores del fuente: 68
   exigibles en QEMU y 1 exento ath9k de hardware real.
   Evidencia en
-  `evidencia/prueba-qemu-m447-dns-cname-reconsulta-2026-12-24.log`.
+  `evidencia/prueba-qemu-m448-dns-reintento-2026-12-24.log`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y

@@ -10049,13 +10049,21 @@ unsafe fn net_queue_setup(io: u16, index: u16, write: bool, post: bool) -> Optio
 }
 
 unsafe fn net_wait_used(q: &NetQueue, expected: u16) -> Option<u32> {
-    // Espera acotada por ticks APIC (~3 s a 1000 Hz calibrados,
-    // mas si aun no se calibro) y por vueltas: si la red no
+    net_wait_used_ticks(q, expected, 3000)
+}
+
+// Igual que net_wait_used pero con plazo en ticks declarado
+// por quien llama (M-448: DNS espera ~3 s reales segun la
+// calibracion vigente, 300 ticks a 100 Hz sin calibrar o
+// 3000 a 1000 Hz ya calibrado, en vez de 3000 ticks ciegos
+// que sin calibrar serian ~30 s por intento).
+unsafe fn net_wait_used_ticks(q: &NetQueue, expected: u16, wait_ticks: u64) -> Option<u32> {
+    // Espera acotada por ticks APIC y por vueltas: si la red no
     // responde se declara, no se cuelga el nucleo para siempre.
     // `expected` es el indice del anillo usado que se espera
     // (1 = ARP, 2 = ICMP al republicar el mismo descriptor).
     let used = q.queue.add(q.used_off as usize);
-    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + wait_ticks;
     let mut spins: u64 = 0;
     while ptr::read_volatile(used.add(2) as *const u16) < expected
         && APIC_TICKS.load(Ordering::Relaxed) < deadline
@@ -10772,6 +10780,10 @@ unsafe fn dns_skip_name(msg: *mut u8, msg_len: usize, mut off: usize) -> Option<
 // (tope total de 4 saltos entre respuestas, sin ciclos entre
 // respuestas, TTL efectivo el minimo de todo el camino).
 const DNS_CNAME_MAX_HOPS: u8 = 4;
+// M-448: intentos maximos por consulta DNS (el primero mas
+// dos reintentos) antes de declarar la consulta sin
+// respuesta; cada envio lleva id nuevo.
+const DNS_MAX_ATTEMPTS: u8 = 3;
 const DNS_NAME_MAX: usize = 64;
 
 // Expande un nombre DNS (etiquetas y/o punteros de compresion)
@@ -11360,7 +11372,20 @@ unsafe fn print_ipv6(addr: &[u8; 16]) {
 // Una consulta DNS completa por la red (sin cache): republica
 // RX, envia la trama UDP y espera hasta 8 tramas una respuesta
 // que dns_parse verifique entera. Devuelve (tx usado, parseo)
-// con el parseo extendido con las re-consultas hechas (M-447).
+// con el parseo extendido con las re-consultas hechas (M-447)
+// y los reintentos hechos (M-448).
+//
+// Reintento acotado ante respuesta perdida (M-448): si en un
+// intento no llega ninguna respuesta que dns_parse verifique
+// (perdida en la red, servidor caido o solo tramas ajenas o
+// invalidas) dentro de ~3 s segun los ticks calibrados, la
+// misma consulta se reenvia al mismo servidor, hasta
+// DNS_MAX_ATTEMPTS intentos por nombre consultado (tambien
+// para cada re-consulta CNAME). Cada envio lleva un id DNS
+// nuevo, asi una respuesta tardia del intento anterior se
+// descarta por id en dns_parse y no se confunde con la del
+// intento vigente. Agotados los intentos se devuelve None:
+// se declara sin respuesta, no se inventa una direccion.
 //
 // Re-consulta recursiva acotada (M-447): si la respuesta trae
 // solo la cadena CNAME sin el registro final, se hace una
@@ -11390,7 +11415,7 @@ unsafe fn dns_query_network(
     id: u16,
 ) -> (
     bool,
-    Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8, u8)>,
+    Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8, u8, u8)>,
 ) {
     if qname.is_empty() || qname.len() > DNS_NAME_MAX {
         return (false, None);
@@ -11409,48 +11434,81 @@ unsafe fn dns_query_network(
     let mut hops_total: u8 = 0;
     let mut chain_ttl: u32 = u32::MAX;
     let mut requeries: u8 = 0;
+    let mut retries: u8 = 0;
+    let mut sends: u16 = 0;
     loop {
-        net_repost(rx, io, 0, *rx_idx);
-        let query_id = id.wrapping_add(requeries as u16);
-        let tx_ok = dns_send(
-            tx,
-            io,
-            *tx_idx,
-            mac,
-            gateway_mac,
-            src_ip,
-            dns_ip,
-            &current[..current_len],
-            qtype,
-            query_id,
-        );
-        *tx_idx += 1;
-        if !tx_ok {
-            return (false, None);
-        }
+        // Intentos acotados para este nombre (M-448).
         let mut outcome: Option<DnsParse> = None;
-        for _ in 0..8 {
-            match net_wait_used(rx, *rx_idx) {
-                Some(len) => {
-                    let parsed = dns_parse(
-                        rx.buffer.add(10),
-                        len,
-                        mac,
-                        gateway_mac,
-                        src_ip,
-                        dns_ip,
-                        &current[..current_len],
-                        qtype,
-                        query_id,
-                    );
-                    *rx_idx += 1;
-                    if parsed.is_some() {
-                        outcome = parsed;
-                        break;
+        let mut attempt: u8 = 0;
+        while attempt < DNS_MAX_ATTEMPTS {
+            attempt += 1;
+            net_repost(rx, io, 0, *rx_idx);
+            let query_id = id.wrapping_add(sends);
+            sends += 1;
+            let tx_ok = dns_send(
+                tx,
+                io,
+                *tx_idx,
+                mac,
+                gateway_mac,
+                src_ip,
+                dns_ip,
+                &current[..current_len],
+                qtype,
+                query_id,
+            );
+            *tx_idx += 1;
+            if !tx_ok {
+                return (false, None);
+            }
+            for _ in 0..8 {
+                match net_wait_used_ticks(rx, *rx_idx, dns_ticks_per_second() * 3) {
+                    Some(len) => {
+                        let parsed = dns_parse(
+                            rx.buffer.add(10),
+                            len,
+                            mac,
+                            gateway_mac,
+                            src_ip,
+                            dns_ip,
+                            &current[..current_len],
+                            qtype,
+                            query_id,
+                        );
+                        *rx_idx += 1;
+                        if parsed.is_some() {
+                            outcome = parsed;
+                            break;
+                        }
+                        net_repost(rx, io, 0, *rx_idx);
                     }
-                    net_repost(rx, io, 0, *rx_idx);
+                    None => break,
                 }
-                None => break,
+            }
+            if outcome.is_some() {
+                break;
+            }
+            if attempt < DNS_MAX_ATTEMPTS {
+                retries += 1;
+                print("dns reintento: sin respuesta valida a ");
+                print_dns_wire_name(&current[..current_len]);
+                print(" (intento ");
+                print_u64(attempt as u64);
+                print(" de ");
+                print_u64(DNS_MAX_ATTEMPTS as u64);
+                print("), reenviando consulta ");
+                print(match qtype {
+                    1 => "A",
+                    28 => "AAAA",
+                    _ => "?",
+                });
+                print(" al mismo servidor con id nuevo\n");
+            } else {
+                print("dns reintento: sin respuesta valida a ");
+                print_dns_wire_name(&current[..current_len]);
+                print(" tras ");
+                print_u64(DNS_MAX_ATTEMPTS as u64);
+                print(" intentos, consulta declarada sin respuesta\n");
             }
         }
         match outcome {
@@ -11478,6 +11536,7 @@ unsafe fn dns_query_network(
                         final_name,
                         final_len,
                         requeries,
+                        retries,
                     )),
                 );
             }
@@ -11820,6 +11879,7 @@ unsafe fn report_net() {
     let mut dns_cname_ok = false;
     let mut dns_cname_cache_ok = false;
     let mut dns_cname_requery_ok = false;
+    let mut dns_retry_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -12158,7 +12218,7 @@ unsafe fn report_net() {
                                             print("dns consulta A tx usado ");
                                             print(if dns_tx { "si" } else { "no" });
                                             print("\n");
-                                            if let Some((addr, alen, ttl, answers, _hops, _final, _flen, _req)) =
+                                            if let Some((addr, alen, ttl, answers, _hops, _final, _flen, _req, _ret)) =
                                                 parsed
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12258,7 +12318,7 @@ unsafe fn report_net() {
                                                         &src_ip, &ack.dns, qname, 1,
                                                         DNS_ID + 1,
                                                     );
-                                                    if let Some((addr, alen, ttl, _an, _h, _f, _fl, _req)) =
+                                                    if let Some((addr, alen, ttl, _an, _h, _f, _fl, _req, _ret)) =
                                                         parsed2
                                                     {
                                                         let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12318,6 +12378,7 @@ unsafe fn report_net() {
                                                     _final,
                                                     _flen,
                                                     _req,
+                                                    _ret,
                                                 )) = parsed_aaaa
                                                 {
                                                     print("dns respuesta AAAA: example.com -> ");
@@ -12432,6 +12493,7 @@ unsafe fn report_net() {
                                                     final_name,
                                                     final_len,
                                                     requeries_cname,
+                                                    _ret,
                                                 )) = parsed_cname
                                                 {
                                                     let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12571,6 +12633,7 @@ unsafe fn report_net() {
                                                     final_name,
                                                     final_len,
                                                     requeries,
+                                                    _ret,
                                                 )) = parsed_solo
                                                 {
                                                     let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12641,6 +12704,113 @@ unsafe fn report_net() {
                                             if !dns_cname_requery_ok {
                                                 print("red virtio-net: la re-consulta CNAME no verifico, sin OK M-447\n");
                                             }
+                                            // Reintento acotado ante
+                                            // respuesta perdida
+                                            // (M-448): el respondedor
+                                            // de la prueba deja caer
+                                            // la primera consulta de
+                                            // perdida.example.com sin
+                                            // responder y contesta la
+                                            // segunda con A
+                                            // 93.184.215.16 TTL 45.
+                                            // El marcador solo sale
+                                            // si hubo exactamente 1
+                                            // reintento, sin saltos ni
+                                            // re-consultas CNAME, con
+                                            // la IP y el TTL
+                                            // esperados, y el
+                                            // resultado cacheado se
+                                            // sirve luego sin trama
+                                            // UDP. En un `red`
+                                            // repetido con entrada
+                                            // vigente no se finge el
+                                            // reintento: el marcador
+                                            // no se renueva.
+                                            let perdida_qname: &[u8] =
+                                                b"\x07perdida\x07example\x03com\x00";
+                                            print("dns consulta A perdida.example.com a ");
+                                            print_ip(&ack.dns);
+                                            print(" udp 0x4344->53 reintento\n");
+                                            let (perdida_tx, parsed_perdida) =
+                                                dns_query_network(
+                                                    &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                    &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                    perdida_qname, 1, DNS_ID + 5,
+                                                );
+                                            print("dns consulta A perdida.example.com tx usado ");
+                                            print(if perdida_tx { "si" } else { "no" });
+                                            print("\n");
+                                            if let Some((
+                                                addr,
+                                                alen,
+                                                ttl,
+                                                answers,
+                                                hops,
+                                                _final_name,
+                                                _final_len,
+                                                requeries_p,
+                                                retries_p,
+                                            )) = parsed_perdida
+                                            {
+                                                let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                print("dns reintento: perdida.example.com resuelto A -> ");
+                                                print_ip(&a);
+                                                print(" ttl s ");
+                                                print_u64(ttl as u64);
+                                                print(" respuestas ");
+                                                print_u64(answers as u64);
+                                                print(" reintentos ");
+                                                print_u64(retries_p as u64);
+                                                print(" perdida cacheada\n");
+                                                let mut perdida_ok = retries_p == 1
+                                                    && hops == 0
+                                                    && requeries_p == 0
+                                                    && alen == 4
+                                                    && ttl == 45
+                                                    && a == [93, 184, 215, 16];
+                                                if perdida_ok {
+                                                    if let Some(expiry) = dns_cache_store(
+                                                        perdida_qname, 1, &addr, alen, ttl,
+                                                        APIC_TICKS.load(Ordering::Relaxed),
+                                                    ) {
+                                                        print("dns cache: guardado A perdida.example.com ttl s ");
+                                                        print_u64(ttl as u64);
+                                                        print(" vence tick ");
+                                                        print_u64(expiry);
+                                                        print(" ocupacion ");
+                                                        print_u64(dns_cache_occupancy());
+                                                        print("/8\n");
+                                                        let tx_before_hit = tx_idx;
+                                                        if let Some((caddr, _l, rest, _e, hits)) =
+                                                            dns_cache_lookup(
+                                                                perdida_qname, 1,
+                                                                APIC_TICKS.load(Ordering::Relaxed),
+                                                            )
+                                                        {
+                                                            perdida_ok = caddr == addr
+                                                                && tx_idx == tx_before_hit
+                                                                && rest > 0
+                                                                && rest <= ttl;
+                                                            print("dns cache: segunda consulta A perdida.example.com resuelta desde cache -> ");
+                                                            print_ip(&a);
+                                                            print(" ttl restante s ");
+                                                            print_u64(rest as u64);
+                                                            print(" aciertos ");
+                                                            print_u64(hits as u64);
+                                                            print(" sin trama UDP (tx sin cambio)\n");
+                                                        } else {
+                                                            perdida_ok = false;
+                                                        }
+                                                    } else {
+                                                        perdida_ok = false;
+                                                    }
+                                                }
+                                                dns_retry_ok = perdida_ok;
+                                            }
+                                            if !dns_retry_ok {
+                                                print("red virtio-net: el reintento DNS no verifico, sin OK M-448\n");
+                                            }
+
                                         }
                                         if !dns_ok {
                                             print("red virtio-net: la respuesta DNS no verifico, sin OK de etapa 10e\n");
@@ -12692,6 +12862,9 @@ unsafe fn report_net() {
     }
     if dns_cname_requery_ok {
         serial_write("CHASEOS_RUST_DNS_CNAME_REQUERY_OK\n");
+    }
+    if dns_retry_ok {
+        serial_write("CHASEOS_RUST_DNS_RETRY_OK\n");
     }
 }
 

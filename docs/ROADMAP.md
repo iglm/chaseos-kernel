@@ -329,9 +329,26 @@ aplique, prueba en hardware real declarada como tal.
    A, A tras vencimiento, AAAA, A-CNAME, A-SOLO, A-DESTINO.
    Suite: 68 marcadores derivados, 67 exigibles en QEMU y
    1 exento ath9k de hardware real. Límites honestos: sin
-   DNAME, sin glue a otros servidores, sin reintentos y
-   sin WiFi real todavía. Evidencia
+   DNAME, sin glue a otros servidores y sin WiFi real
+   todavía. Evidencia
    `evidencia/prueba-qemu-m447-dns-cname-reconsulta-2026-12-24.log`.
+6h. ✅ M-448 reintento DNS acotado ante respuesta perdida
+   (2026-12-24): si ningún intento recibe una respuesta
+   que `dns_parse` verifique dentro de ~3 s según ticks
+   calibrados, la consulta se reenvía al mismo servidor
+   con id nuevo, hasta 3 intentos por nombre (también en
+   cada re-consulta CNAME); agotados, se declara sin
+   respuesta. En QEMU la primera consulta de
+   `perdida.example.com` se deja caer y el reintento
+   resuelve A 93.184.215.16 TTL 45, cacheado y servido
+   luego sin trama UDP; marcador
+   `CHASEOS_RUST_DNS_RETRY_OK`, conteo por la red A, A
+   tras vencimiento, AAAA, A-CNAME, A-SOLO, A-DESTINO,
+   A-PERDIDA x2. Suite: 69 marcadores derivados, 68
+   exigibles en QEMU y 1 exento ath9k de hardware real.
+   Límites honestos: mismo servidor, sin DNS de respaldo,
+   sin DNAME, sin glue y sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m448-dns-reintento-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
