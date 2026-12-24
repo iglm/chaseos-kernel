@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12k (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12l (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -71,7 +71,10 @@
 //! (etapa 12j, M-428): la llamada 8 espera a que un pid termine
 //! con plazo, y ceder CPU (etapa 12k, M-429): la llamada 9
 //! cuenta la cesion del proceso y espera al siguiente tick.
-//! hasta un plazo en ticks y devuelve su codigo de salida.
+//! hasta un plazo en ticks y devuelve su codigo de salida, y
+//! cola de listos (etapa 12l, M-430): dos programas de anillo 3
+//! con datos y pilas separados alternan por ceder con cambio de
+//! contexto real (orden ABABAB verificado).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -79,8 +82,8 @@
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), un solo programa de usuario en anillo 3 sin
-//! planificador preemptivo ni procesos separados todavia: el
+//! todavia), planificador cooperativo de dos procesos sin
+//! preempcion por ticks todavia: el
 //! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
 //! no un mapa por proceso; se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
@@ -1667,7 +1670,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C000B (etapa 12, revision 11).
+//   3 version: devuelve 0x000C000C (etapa 12, revision 12).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1680,8 +1683,8 @@ unsafe fn idt_init() {
 //     (etapa 12h, M-425); desde anillo 0 devuelve 0, que es el
 //     nucleo mismo y no un proceso de usuario.
 //   7 estado: rdi = pid a consultar (etapa 12i, M-426);
-//     devuelve (estado << 32) | salida, con estado 1 corriendo
-//     y 2 terminado. Pid 0 devuelve -22 y un pid que no existe
+//     devuelve (estado << 32) | salida, con estado 1 corriendo,
+//     2 terminado y 3 listo en la cola (etapa 12l). Pid 0 devuelve -22 y un pid que no existe
 //     o cuyo hueco ya se reciclo devuelve -3 (no existe ese
 //     proceso), nunca un estado inventado.
 //   8 esperar: rdi = pid, rsi = plazo en ticks (0..=10000,
@@ -1699,10 +1702,10 @@ unsafe fn idt_init() {
 //     el proceso que llama (1 la primera). Desde anillo 0
 //     devuelve 0, porque el nucleo no es un proceso. Sin
 //     temporizador APIC devuelve -38 sin fingir la cesion.
-//     Precursor del planificador: hoy no hay otro proceso
-//     listo, asi que ceder espera un tick con hlt y vuelve
-//     al mismo; cuando haya cola de listos, este es el punto
-//     donde el planificador cambiara de proceso.
+//     Etapa 12l (M-430): si hay otro proceso listo en la
+//     cola, ceder cambia de contexto de verdad al otro y el
+//     que cede queda listo (estado 3); sin otro listo espera
+//     un tick con hlt y vuelve al mismo, como en 12k.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1711,7 +1714,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_000B;
+const SYSCALL_VERSION: u64 = 0x000C_000C;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1743,6 +1746,73 @@ static PROC_CALLS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_
 // Cesiones de CPU por proceso (etapa 12k, M-429).
 static PROC_YIELDS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
 
+// Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
+// con pagina de datos/pila propia cada uno y pila de nucleo
+// propia para su marco de llamada. Ceder guarda el rsp de
+// nucleo del que cede (su marco int 0x80 completo vive ahi),
+// pasa el TSS.rsp0 a la pila del siguiente y el stub restaura
+// el marco del siguiente con iretq: cambio de contexto real,
+// cooperativo, sin preempcion por ticks todavia. El orden de
+// escritura se registra para verificar ABABAB, no se declara.
+static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SCHED_PIDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SCHED_DATA: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SCHED_CODE: AtomicU64 = AtomicU64::new(0);
+static SCHED_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static SCHED_ORDER_LEN: AtomicU64 = AtomicU64::new(0);
+static SCHED_ORDER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+#[no_mangle]
+static mut chase_sched_switch: u64 = 0;
+#[no_mangle]
+static mut chase_sched_save_rsp: u64 = 0;
+#[no_mangle]
+static mut chase_sched_next_rsp: u64 = 0;
+static mut SCHED_SAVED_RSP: [u64; 2] = [0; 2];
+static mut SCHED_KSTACK_TOP: [u64; 2] = [0; 2];
+static mut SCHED_STACKS: [AlignedStack; 2] =
+    [AlignedStack([0; 16 * 1024]), AlignedStack([0; 16 * 1024])];
+
+fn sched_index(pid: u64) -> Option<usize> {
+    if pid != 0 && SCHED_PIDS[0].load(Ordering::Relaxed) == pid {
+        Some(0)
+    } else if pid != 0 && SCHED_PIDS[1].load(Ordering::Relaxed) == pid {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+// Prepara el cambio al otro proceso si esta listo (estado 3):
+// el corriente queda en el estado que pida quien llama (3 al
+// ceder, 2 al salir ya marcado por proc_finish) y el otro pasa
+// a corriendo y corriente. Devuelve true si el stub debe
+// cambiar de marco. Solo lo llama el manejador de int 0x80.
+unsafe fn sched_switch_to_ready(save_current: bool) -> bool {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let cur = match sched_index(pid) {
+        Some(i) => i,
+        None => return false,
+    };
+    let other = 1 - cur;
+    let other_pid = SCHED_PIDS[other].load(Ordering::Relaxed);
+    match proc_info(other_pid) {
+        Some((3, _, _)) => {}
+        _ => return false,
+    }
+    PROC_STATE[proc_slot(other_pid)].store(1, Ordering::Relaxed);
+    CURRENT_PID.store(other_pid, Ordering::Relaxed);
+    chase_sched_save_rsp = if save_current {
+        ptr::addr_of_mut!(SCHED_SAVED_RSP[cur]) as u64
+    } else {
+        0
+    };
+    chase_sched_next_rsp = SCHED_SAVED_RSP[other];
+    (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[other];
+    chase_sched_switch = 1;
+    SCHED_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 fn proc_slot(pid: u64) -> usize {
     ((pid - 1) % PROC_SLOTS as u64) as usize
 }
@@ -1751,14 +1821,25 @@ fn proc_slot(pid: u64) -> usize {
 // Devuelve su pid. Solo lo llama el lanzador, de a uno: sin
 // planificador todavia, nunca hay dos corriendo a la vez.
 fn proc_register() -> u64 {
+    let pid = proc_register_state(1);
+    CURRENT_PID.store(pid, Ordering::Relaxed);
+    pid
+}
+
+// Etapa 12l: registrar en la cola de listos (estado 3) sin
+// hacerlo corriente: correra cuando el planificador lo elija.
+fn proc_register_ready() -> u64 {
+    proc_register_state(3)
+}
+
+fn proc_register_state(state: u64) -> u64 {
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let slot = proc_slot(pid);
     PROC_PID[slot].store(pid, Ordering::Relaxed);
-    PROC_STATE[slot].store(1, Ordering::Relaxed);
+    PROC_STATE[slot].store(state, Ordering::Relaxed);
     PROC_EXIT[slot].store(0, Ordering::Relaxed);
     PROC_CALLS[slot].store(0, Ordering::Relaxed);
     PROC_YIELDS[slot].store(0, Ordering::Relaxed);
-    CURRENT_PID.store(pid, Ordering::Relaxed);
     pid
 }
 
@@ -1808,14 +1889,39 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             // desde su propio rango. La suma se verifica sin
             // desborde: puntero cerca de 2^64 no envuelve.
             if caller_cs & 3 == 3 {
-                let start = USER_RANGE_START.load(Ordering::Relaxed);
-                let end = USER_RANGE_END.load(Ordering::Relaxed);
                 let buffer_end = match arg1.checked_add(arg2) {
                     Some(v) => v,
                     None => return (-14i64) as u64,
                 };
-                if start == 0 || arg1 < start || buffer_end > end {
+                // Etapa 12l: con planificador, cada proceso
+                // solo escribe desde el codigo compartido o su
+                // propia pagina de datos, no la del otro.
+                let in_range = if SCHED_ACTIVE.load(Ordering::Relaxed) {
+                    let pid = CURRENT_PID.load(Ordering::Relaxed);
+                    match sched_index(pid) {
+                        Some(idx) => {
+                            let code = SCHED_CODE.load(Ordering::Relaxed);
+                            let data = SCHED_DATA[idx].load(Ordering::Relaxed);
+                            (arg1 >= code && buffer_end <= code + 4096)
+                                || (arg1 >= data && buffer_end <= data + 4096)
+                        }
+                        None => false,
+                    }
+                } else {
+                    let start = USER_RANGE_START.load(Ordering::Relaxed);
+                    let end = USER_RANGE_END.load(Ordering::Relaxed);
+                    start != 0 && arg1 >= start && buffer_end <= end
+                };
+                if !in_range {
                     return (-14i64) as u64;
+                }
+                if SCHED_ACTIVE.load(Ordering::Relaxed) {
+                    let n = SCHED_ORDER_LEN.load(Ordering::Relaxed);
+                    if n < 16 {
+                        let byte = unsafe { ptr::read_volatile(arg1 as *const u8) };
+                        SCHED_ORDER[n as usize].store(byte as u64, Ordering::Relaxed);
+                        SCHED_ORDER_LEN.store(n + 1, Ordering::Relaxed);
+                    }
                 }
             }
             unsafe {
@@ -1834,7 +1940,29 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
         // 4 salir: rdi = codigo de salida. El retorno lo recoge
         // el stub, que restaura la pila del nucleo guardada por
         // el lanzador y vuelve a el sin regresar a anillo 3.
-        4 => arg1,
+        // Etapa 12l: con planificador y otro listo, salir
+        // cierra la ficha y cambia al otro en vez de volver al
+        // lanzador; el lanzador solo vuelve cuando no queda
+        // ninguno listo.
+        4 => {
+            if caller_cs & 3 == 3 && SCHED_ACTIVE.load(Ordering::Relaxed) {
+                let pid = CURRENT_PID.load(Ordering::Relaxed);
+                // sched_switch_to_ready necesita el pid
+                // corriente para hallar al otro: primero se
+                // prepara el cambio y luego se cierra la ficha
+                // sin tocar CURRENT_PID (ya es el otro).
+                let switched = unsafe { sched_switch_to_ready(false) };
+                if switched {
+                    let slot = proc_slot(pid);
+                    PROC_EXIT[slot].store(arg1, Ordering::Relaxed);
+                    PROC_STATE[slot].store(2, Ordering::Relaxed);
+                } else {
+                    SCHED_ACTIVE.store(false, Ordering::Relaxed);
+                    proc_finish(arg1);
+                }
+            }
+            arg1
+        }
         // 5 dormir (etapa 12f, M-423): espera arg1 ticks del
         // temporizador APIC. La puerta de interrupcion apago
         // IF, asi que sin sti el tick nunca llegaria y esto
@@ -1948,6 +2076,18 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                     PROC_YIELDS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed) + 1
                 } else { 0 }
             } else { 0 };
+            // Etapa 12l: si hay otro listo, ceder es cambiar
+            // de contexto ya, sin esperar tick: el que cede
+            // queda listo (3) y su marco guardado lo reanuda
+            // cuando el otro ceda o salga.
+            if caller_cs & 3 == 3 && SCHED_ACTIVE.load(Ordering::Relaxed) {
+                let pid = CURRENT_PID.load(Ordering::Relaxed);
+                PROC_STATE[proc_slot(pid)].store(3, Ordering::Relaxed);
+                if unsafe { sched_switch_to_ready(true) } {
+                    return yields;
+                }
+                PROC_STATE[proc_slot(pid)].store(1, Ordering::Relaxed);
+            }
             let target = APIC_TICKS.load(Ordering::Relaxed) + 1;
             unsafe {
                 asm!("sti", options(nomem, nostack));
@@ -1981,6 +2121,26 @@ global_asm!(
     "sub rsp, 32",
     "call chase_syscall_handler",
     "mov [rbp - 8], rax",
+    // Cambio de contexto (etapa 12l, M-430): si el manejador
+    // preparo otro proceso listo, se guarda el rsp de este
+    // marco (salvo al salir, save=0) y se restaura el marco
+    // guardado del siguiente, que vuelve a anillo 3 por iretq
+    // con su rax intacto (su retorno de ceder).
+    "cmp qword ptr [rip + chase_sched_switch], 0",
+    "je 3f",
+    "mov qword ptr [rip + chase_sched_switch], 0",
+    "mov rax, [rip + chase_sched_save_rsp]",
+    "test rax, rax",
+    "je 4f",
+    "lea rcx, [rbp - 72]",
+    "mov [rax], rcx",
+    "4:",
+    "mov rsp, [rip + chase_sched_next_rsp]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+    "3:",
     // Salida de usuario (etapa 12b): solo si la llamada es 4 y
     // hay un programa de usuario corriendo; en cualquier otro
     // caso el iretq normal de abajo. rax ya trae el codigo y
@@ -2148,8 +2308,8 @@ unsafe fn report_syscall() {
 // alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
 #[repr(C, align(4096))]
-struct UserPages([u8; 12288]);
-static mut USER_PAGES: UserPages = UserPages([0; 12288]);
+struct UserPages([u8; 20480]);
+static mut USER_PAGES: UserPages = UserPages([0; 20480]);
 static mut USER_PT: PageTable = EMPTY_TABLE;
 
 // Estado del lanzador, leido por el stub de int 0x80 en la
@@ -2175,7 +2335,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c000b",
+    "cmp rax, 0x000c000c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2383,6 +2543,47 @@ global_asm!(
     "chase_user_ud_end:",
 );
 
+
+// Programas del planificador (etapa 12l, M-430): A y B escriben
+// su letra desde su propia pila, ceden dos veces exigiendo 1 y
+// 2, escriben la tercera y salen 41 y 43. Sin estado en
+// registros entre cesiones: todo lo que debe sobrevivir al
+// cambio de contexto es rip/rsp del marco, como debe ser.
+global_asm!(
+    ".global chase_sched_a_start",
+    ".global chase_sched_a_end",
+    ".global chase_sched_b_start",
+    ".global chase_sched_b_end",
+    "chase_sched_a_start:",
+    "push 0x41", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_a_fail", "pop rcx",
+    "mov rax, 9", "int 0x80", "cmp rax, 1", "jne chase_sched_a_fail",
+    "push 0x41", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_a_fail", "pop rcx",
+    "mov rax, 9", "int 0x80", "cmp rax, 2", "jne chase_sched_a_fail",
+    "push 0x41", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_a_fail", "pop rcx",
+    "mov rax, 4", "mov rdi, 41", "int 0x80",
+    "chase_sched_a_fail:",
+    "mov rax, 4", "mov rdi, 99", "int 0x80",
+    "jmp chase_sched_a_fail",
+    "chase_sched_a_end:",
+    "chase_sched_b_start:",
+    "push 0x42", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_b_fail", "pop rcx",
+    "mov rax, 9", "int 0x80", "cmp rax, 1", "jne chase_sched_b_fail",
+    "push 0x42", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_b_fail", "pop rcx",
+    "mov rax, 9", "int 0x80", "cmp rax, 2", "jne chase_sched_b_fail",
+    "push 0x42", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_b_fail", "pop rcx",
+    "mov rax, 4", "mov rdi, 43", "int 0x80",
+    "chase_sched_b_fail:",
+    "mov rax, 4", "mov rdi, 99", "int 0x80",
+    "jmp chase_sched_b_fail",
+    "chase_sched_b_end:",
+);
+
 extern "sysv64" {
     fn chase_enter_user(entry: u64, stack_top: u64) -> u64;
 }
@@ -2393,6 +2594,10 @@ extern "C" {
     static chase_user_fault_end: u8;
     static chase_user_ud_start: u8;
     static chase_user_ud_end: u8;
+    static chase_sched_a_start: u8;
+    static chase_sched_a_end: u8;
+    static chase_sched_b_start: u8;
+    static chase_sched_b_end: u8;
 }
 
 // Enciende EFER.NXE (etapa 12d, M-421) solo si CPUID
@@ -2475,7 +2680,7 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
     // las dos paginas caen siempre en la misma pagina de 2 MiB.
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 8192 > raw + 12288 || page >= 512 * GIB {
+    if page + 12288 > raw + 20480 || page >= 512 * GIB {
         return None;
     }
     if !enable_nxe() {
@@ -2561,6 +2766,16 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
         pte(pt, data_index),
         page + 4096 | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags,
     );
+    // Etapa 12l: la tercera hoja pudo quedar USER como datos
+    // del segundo proceso del planificador; al volver a un
+    // solo programa se cierra a supervisor para que la vecina
+    // vuelva a ser vecina de verdad.
+    if data_index + 1 < 512 {
+        ptr::write_volatile(
+            pte(pt, data_index + 1),
+            page + 8192 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
+        );
+    }
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
     // Y fuera cualquier traduccion vieja de las dos paginas.
     asm!("invlpg [{}]", in(reg) page, options(nostack));
@@ -2583,6 +2798,181 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
         neighbor & PTE_USER == 0,
         wx_ok,
     ))
+}
+
+
+// Paginas del planificador (etapa 12l): codigo RX compartido
+// (A en la base, B a 512 bytes) y una pagina de datos/pila
+// RW+NX por proceso. Mismo partido de la pagina de 2 MiB y
+// mismos permisos W^X que prepare_user_pages, con tres hojas
+// USER en vez de dos. Devuelve la base o None sin prometer.
+unsafe fn prepare_sched_pages() -> Option<u64> {
+    if !PAGING_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let raw = ptr::addr_of!(USER_PAGES) as u64;
+    let page = (raw + 0x1FFF) & !0x1FFF;
+    if page + 12288 > raw + 20480 || page >= 512 * GIB || !enable_nxe() {
+        return None;
+    }
+    let pdpt = ptr::addr_of_mut!(PDPT);
+    let pdpte = ptr::read_volatile(pte(pdpt, (page >> 30) as usize));
+    if pdpte & PTE_PRESENT == 0 {
+        return None;
+    }
+    let pd = (pdpte & !0xFFF) as *mut PageTable;
+    let pde_index = ((page >> 21) & 0x1FF) as usize;
+    let pde = ptr::read_volatile(pte(pd, pde_index));
+    let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((page >> 12) & 0x1FF) as usize;
+    if pde & !0xFFF != pt as u64 {
+        return None; // prepare_user_pages ya partio la pagina
+    }
+    let cache_flags = pde & (PTE_PCD | PTE_PWT);
+    for i in 0..3usize {
+        ptr::write_volatile(
+            pte(pt, code_index + i),
+            page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
+        );
+    }
+    let cr3: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    for i in 0..12288usize {
+        ptr::write_volatile((page as *mut u8).add(i), 0);
+    }
+    for (start, end, offset) in [
+        (
+            ptr::addr_of!(chase_sched_a_start) as u64,
+            ptr::addr_of!(chase_sched_a_end) as u64,
+            0usize,
+        ),
+        (
+            ptr::addr_of!(chase_sched_b_start) as u64,
+            ptr::addr_of!(chase_sched_b_end) as u64,
+            512usize,
+        ),
+    ] {
+        let len = (end - start) as usize;
+        if len == 0 || len > 512 {
+            return None;
+        }
+        for i in 0..len {
+            let byte = ptr::read_volatile((start as *const u8).add(i));
+            ptr::write_volatile((page as *mut u8).add(offset + i), byte);
+        }
+    }
+    ptr::write_volatile(
+        pte(pt, code_index),
+        page | PTE_PRESENT | PTE_USER | cache_flags,
+    );
+    for i in 1..3usize {
+        ptr::write_volatile(
+            pte(pt, code_index + i),
+            page + (i as u64) * 4096
+                | PTE_PRESENT
+                | PTE_WRITABLE
+                | PTE_USER
+                | PTE_NX
+                | cache_flags,
+        );
+    }
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    for i in 0..3u64 {
+        asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
+    }
+    SCHED_CODE.store(page, Ordering::Relaxed);
+    SCHED_DATA[0].store(page + 4096, Ordering::Relaxed);
+    SCHED_DATA[1].store(page + 8192, Ordering::Relaxed);
+    USER_RANGE_START.store(page, Ordering::Relaxed);
+    USER_RANGE_END.store(page + 12288, Ordering::Relaxed);
+    Some(page)
+}
+
+// Cola de listos en accion (etapa 12l): A entra corriendo y B
+// queda listo con su marco inicial ya armado en su pila de
+// nucleo (registros en cero, iretq a su entrada con su pila de
+// usuario). Cada ceder cambia al otro y cada salir pasa al que
+// quede listo; el lanzador solo recupera el control cuando los
+// dos terminaron. Se verifica el orden ABABAB registrado por
+// la llamada escribir, 5 cambios, salidas 41/43, 2 cesiones y
+// 6 llamadas por proceso.
+unsafe fn report_sched() {
+    let page = match prepare_sched_pages() {
+        Some(v) => v,
+        None => {
+            print("usuario planificador: no se pudieron preparar paginas, sin OK\n");
+            return;
+        }
+    };
+    let pid_a = proc_register_ready();
+    let pid_b = proc_register_ready();
+    SCHED_PIDS[0].store(pid_a, Ordering::Relaxed);
+    SCHED_PIDS[1].store(pid_b, Ordering::Relaxed);
+    SCHED_SWITCHES.store(0, Ordering::Relaxed);
+    SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
+    for i in 0..2usize {
+        SCHED_KSTACK_TOP[i] = ptr::addr_of!(SCHED_STACKS[i]) as u64 + 16 * 1024;
+        SCHED_SAVED_RSP[i] = 0;
+    }
+    // Marco inicial de B: [r11..rbp, rip, cs, rflags, rsp, ss]
+    // en orden ascendente, tal como lo restaura el stub.
+    let frame = [
+        0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        page + 512, 0x2B, 0x202, page + 12288, 0x33,
+    ];
+    let saved_b = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
+    for (i, value) in frame.iter().enumerate() {
+        ptr::write_volatile((saved_b as *mut u64).add(i), *value);
+    }
+    SCHED_SAVED_RSP[1] = saved_b;
+    PROC_STATE[proc_slot(pid_a)].store(1, Ordering::Relaxed);
+    CURRENT_PID.store(pid_a, Ordering::Relaxed);
+    SCHED_ACTIVE.store(true, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[0];
+    print("usuario planificador: pid ");
+    print_u64(pid_a);
+    print(" corriendo, pid ");
+    print_u64(pid_b);
+    print(" listo, alternando por ceder\n");
+    let last_exit = chase_enter_user(page, page + 8192);
+    SCHED_ACTIVE.store(false, Ordering::Relaxed);
+    CURRENT_PID.store(0, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 =
+        ptr::addr_of!(KERNEL_ENTRY_STACK) as u64 + 16 * 1024;
+    let order_len = SCHED_ORDER_LEN.load(Ordering::Relaxed);
+    print("usuario planificador orden ");
+    let mut order_ok = order_len == 6;
+    for (i, want) in [b'A', b'B', b'A', b'B', b'A', b'B'].iter().enumerate() {
+        let byte = SCHED_ORDER[i].load(Ordering::Relaxed) as u8;
+        if byte != *want {
+            order_ok = false;
+        }
+        if byte.is_ascii_graphic() {
+            let b = [byte];
+            print(core::str::from_utf8_unchecked(&b));
+        }
+    }
+    let switches = SCHED_SWITCHES.load(Ordering::Relaxed);
+    print(" cambios ");
+    print_u64(switches);
+    print("\n");
+    let mut procs_ok = last_exit == 43;
+    for (pid, want_exit) in [(pid_a, 41u64), (pid_b, 43)] {
+        match proc_info(pid) {
+            Some((2, exit, 6)) if exit == want_exit => {}
+            _ => procs_ok = false,
+        }
+        if PROC_YIELDS[proc_slot(pid)].load(Ordering::Relaxed) != 2 {
+            procs_ok = false;
+        }
+    }
+    print("usuario planificador salidas 41/43 cesiones 2/2 llamadas 6/6\n");
+    if order_ok && switches == 5 && procs_ok {
+        serial_write("CHASEOS_RUST_USER_SCHED_OK\n");
+    } else {
+        print("usuario planificador: alguna verificacion no paso, sin OK\n");
+    }
 }
 
 unsafe fn report_user() {
@@ -2836,6 +3226,8 @@ unsafe fn report_user() {
     } else {
         print("usuario ceder: la llamada 9 no verifico, sin OK\n");
     }
+    // Etapa 12l (M-430): cola de listos con dos procesos.
+    report_sched();
 }
 
 // ---------------- temporizador APIC (etapa 6, M-390) ----------------
@@ -6222,7 +6614,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12k: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12l: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

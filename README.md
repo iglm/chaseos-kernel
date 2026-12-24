@@ -356,14 +356,31 @@ con auxiliares según el equipo.
   1 y luego 2, sale 42 con 20 llamadas y versión
   `0x000C000B`; el núcleo verifica 2 cesiones en su ficha
   y 0 en los que murieron por excepción. Límite honesto:
-  todavía no hay cola de procesos listos, así que ceder
-  espera un tick y vuelve al mismo proceso; es el punto
-  exacto donde el planificador cambiará de proceso cuando
-  exista. Sigue sin Wi-Fi en el kernel propio; ChaseOS
+  en esa etapa ceder esperaba un tick y volvía al mismo
+  proceso; la cola de listos de la etapa 12l ya cambia de
+  proceso de verdad cuando hay otro listo. Sigue sin Wi-Fi en el kernel propio; ChaseOS
   Debian sigue siendo el usable.
+- **Cola de listos, dos procesos alternando** (etapa 12l,
+  M-430, marcador `CHASEOS_RUST_USER_SCHED_OK`): dos programas
+  de anillo 3 con página de datos y pila propias cada uno
+  (código RX compartido, W^X) y pila de núcleo propia por
+  proceso. El segundo nace listo (estado 3) con su marco ya
+  armado; cada llamada `9` (ceder) guarda el marco del que
+  cede, pasa `TSS.rsp0` a la pila del otro y restaura su
+  marco con `iretq`: cambio de contexto real, cooperativo.
+  Escriben su letra desde su propia pila alternando y el
+  núcleo registra el orden por la llamada escribir: `ABABAB`
+  verificado, 5 cambios de contexto, salidas 41 y 43,
+  2 cesiones y 6 llamadas por proceso, versión `0x000C000C`.
+  La llamada escribir con planificador solo acepta el código
+  compartido o la página de datos del propio proceso, no la
+  del otro. Límite honesto: cooperativo de dos procesos, sin
+  preempción por ticks todavía y sin mapa completo por
+  proceso (comparten código y tablas); sigue sin Wi-Fi en el
+  kernel propio y ChaseOS Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12k-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12l-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -395,7 +412,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12k), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12l), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
@@ -403,10 +420,11 @@ Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), puerta syscall `int 0x80` con un primer
 programa en anillo 3 con punteros validados contra su rango,
-páginas W^X, identidad de proceso con pid y tabla y
+páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
-la llamada 8 y cesión de CPU por la llamada 9 (etapa 12k), pero sin
-planificador ni mapa propio por proceso
+la llamada 8, cesión de CPU por la llamada 9 y cola de
+listos cooperativa de dos procesos (etapa 12l), pero sin
+preempción por ticks ni mapa propio completo por proceso
 todavía: el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
