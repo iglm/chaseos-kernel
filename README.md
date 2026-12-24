@@ -419,9 +419,27 @@ con auxiliares según el equipo.
   ni envejecimiento, máximo tres huecos y sin mapa propio por
   proceso; sigue sin Wi-Fi en el kernel propio y ChaseOS
   Debian sigue siendo el usable.
+- **Prioridad propia como llamada** (etapa 12p, M-434,
+  marcador `CHASEOS_RUST_USER_PRIO_SET_OK`): la llamada `10`
+  consulta la prioridad del proceso que llama (argumento 0)
+  o la ajusta entre 1 y 4; más de 4 devuelve `-22` sin tocar
+  la ficha, y desde anillo 0 consultar devuelve `0` y ajustar
+  `-22`, porque el núcleo no es un proceso. La prioridad vive
+  en la ficha del proceso y se sincroniza con su hueco de la
+  ronda, así el quantum ponderado de la etapa 12o usa el
+  valor nuevo desde el siguiente turno. El programa de
+  anillo 3 nace en prioridad 1, se ajusta a 3, se reconsulta
+  en 3 y el ajuste inválido a 5 le devuelve `-22` antes de
+  salir 42 con 24 llamadas, versión `0x000C0010`; la ronda
+  2/1/1 sigue midiendo C 40, D 25 y E 30 ticks de CPU.
+  Límite honesto: cada proceso solo puede tocar su propia
+  prioridad (nadie ajusta la de otro todavía) y sigue sin
+  envejecimiento contra inanición ni mapa propio por
+  proceso; sigue sin Wi-Fi en el kernel propio y ChaseOS
+  Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12o-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12p-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -465,8 +483,9 @@ páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
 listos en ronda de hasta tres procesos con preempción por
-quantum ponderado por prioridad (etapas 12l, 12m, 12n y
-12o), pero sin colas por nivel ni mapa propio
+quantum ponderado por prioridad ajustable por el propio
+proceso con la llamada 10 (etapas 12l, 12m, 12n, 12o y
+12p), pero sin colas por nivel, sin envejecimiento ni mapa propio
 completo por proceso
 todavía: el
 binario Go de Chase aún no corre

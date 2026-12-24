@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12o (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12p (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -86,7 +86,13 @@
 //! tiene prioridad y su quantum es 10 ticks por su prioridad
 //! (C con prioridad 2 corre 20 ticks por turno, D y E con 1
 //! corren 10), con ticks de CPU contados por proceso y
-//! verificados: C acumula mas CPU que D y que E sin ceder.
+//! verificados: C acumula mas CPU que D y que E sin ceder, y
+//! prioridad propia como llamada (etapa 12p, M-434): la
+//! llamada 10 consulta (argumento 0) o ajusta (1..=4) la
+//! prioridad del proceso que llama, guardada en su ficha y
+//! sincronizada con la ronda para que el quantum la use; un
+//! valor fuera de rango devuelve -22 sin tocar nada y desde
+//! anillo 0 la consulta devuelve 0 (el nucleo no tiene).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -1719,6 +1725,11 @@ unsafe fn idt_init() {
 //     cola, ceder cambia de contexto de verdad al otro y el
 //     que cede queda listo (estado 3); sin otro listo espera
 //     un tick con hlt y vuelve al mismo, como en 12k.
+//  10 prioridad: rdi = 0 consulta la prioridad propia o
+//     1..=4 la ajusta y devuelve la nueva (etapa 12p,
+//     M-434); mas de 4 devuelve -22 sin tocar la ficha.
+//     Desde anillo 0 consultar devuelve 0 y ajustar -22,
+//     porque el nucleo no es un proceso con prioridad.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1727,7 +1738,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_000F;
+const SYSCALL_VERSION: u64 = 0x000C_0010;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1758,6 +1769,10 @@ static PROC_EXIT: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_S
 static PROC_CALLS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
 // Cesiones de CPU por proceso (etapa 12k, M-429).
 static PROC_YIELDS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Prioridad propia por proceso (etapa 12p, M-434): 1 normal,
+// hasta 4; la llamada 10 la consulta/ajusta y la ronda la
+// copia a SCHED_PRIO para el quantum ponderado (12o).
+static PROC_PRIO: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
 // con pagina de datos/pila propia cada uno y pila de nucleo
@@ -1896,6 +1911,7 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_EXIT[slot].store(0, Ordering::Relaxed);
     PROC_CALLS[slot].store(0, Ordering::Relaxed);
     PROC_YIELDS[slot].store(0, Ordering::Relaxed);
+    PROC_PRIO[slot].store(1, Ordering::Relaxed);
     pid
 }
 
@@ -2154,6 +2170,32 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             yields
         }
+        // 10 prioridad (etapa 12p, M-434): consultar con 0 o
+        // ajustar 1..=4 la prioridad propia. El ajuste se
+        // guarda en la ficha y, si el proceso esta en la
+        // ronda, tambien en su hueco SCHED_PRIO para que el
+        // proximo quantum ya salga ponderado con lo nuevo.
+        10 => {
+            if arg1 > 4 {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 != 3 {
+                return if arg1 == 0 { 0 } else { (-22i64) as u64 };
+            }
+            let pid = CURRENT_PID.load(Ordering::Relaxed);
+            if pid == 0 {
+                return (-3i64) as u64;
+            }
+            if arg1 == 0 {
+                PROC_PRIO[proc_slot(pid)].load(Ordering::Relaxed)
+            } else {
+                PROC_PRIO[proc_slot(pid)].store(arg1, Ordering::Relaxed);
+                if let Some(idx) = sched_index(pid) {
+                    SCHED_PRIO[idx].store(arg1, Ordering::Relaxed);
+                }
+                arg1
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -2308,6 +2350,16 @@ unsafe fn report_syscall() {
     print_i64(wait_missing as i64);
     print("\n");
     // Etapa 12k (M-429): ceder desde anillo 0 devuelve 0.
+    // Etapa 12p (M-434): prioridad desde anillo 0: consultar
+    // devuelve 0 y ajustar devuelve -22 (el nucleo no tiene).
+    let kernel_prio = syscall(10, 0, 0);
+    print("syscall prioridad desde anillo 0 devolvio ");
+    print_u64(kernel_prio);
+    print("\n");
+    let kernel_prio_set = syscall(10, 2, 0);
+    print("syscall prioridad ajustar desde anillo 0 devolvio ");
+    print_i64(kernel_prio_set as i64);
+    print("\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -2330,7 +2382,9 @@ unsafe fn report_syscall() {
         && wait_zero as i64 == -22
         && wait_missing as i64 == -3
         && kernel_yield == 0
-        && after == before + 13
+        && kernel_prio == 0
+        && kernel_prio_set as i64 == -22
+        && after == before + 15
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -2391,7 +2445,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c000f",
+    "cmp rax, 0x000c0010",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2530,6 +2584,29 @@ global_asm!(
     "mov rax, 9",
     "int 0x80",
     "cmp rax, 2",
+    "jne 3f",
+    // Etapa 12p (M-434): prioridad propia: nace en 1, se
+    // ajusta a 3, la consulta devuelve 3 y ajustar a 5
+    // devuelve -22 sin cambiarla (la salida 42 lo exige).
+    "mov rax, 10",
+    "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, 1",
+    "jne 3f",
+    "mov rax, 10",
+    "mov rdi, 3",
+    "int 0x80",
+    "cmp rax, 3",
+    "jne 3f",
+    "mov rax, 10",
+    "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, 3",
+    "jne 3f",
+    "mov rax, 10",
+    "mov rdi, 5",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -3282,6 +3359,7 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
     for i in 0..SCHED_SLOTS {
         SCHED_PRIO[i].store(prios[i], Ordering::Relaxed);
+        PROC_PRIO[proc_slot(pids[i])].store(prios[i], Ordering::Relaxed);
         SCHED_TICKS[i].store(0, Ordering::Relaxed);
     }
     // Marcos iniciales de D y E: entrada a 512/1024 bytes del
@@ -3422,7 +3500,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 20 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 24 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -3531,12 +3609,12 @@ unsafe fn report_user() {
     }
     // Etapa 12h (M-425): la tabla debe contar los tres
     // procesos con pids crecientes sin reusar, todos
-    // terminados, salidas 42/139/132 y llamadas 20/0/0 (los
+    // terminados, salidas 42/139/132 y llamadas 24/0/0 (los
     // que murieron por excepcion no alcanzaron a llamar).
     print("usuario tabla de procesos (pid estado salida llamadas):\n");
     let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
     for (pid, want_exit, want_calls) in
-        [(pid_normal, 42u64, 20u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+        [(pid_normal, 42u64, 24u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
     {
         match proc_info(pid) {
             Some((state, exit, calls)) => {
@@ -3634,6 +3712,21 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_YIELD_OK\n");
     } else {
         print("usuario ceder: la llamada 9 no verifico, sin OK\n");
+    }
+    // Etapa 12p (M-434): la ficha del programa normal debe
+    // guardar la prioridad 3 que el mismo se ajusto por la
+    // llamada 10 (nacio en 1, consulto, ajusto, reconsulto y
+    // el 5 invalido devolvio -22 o habria salido 99).
+    let prio_normal = PROC_PRIO[proc_slot(pid_normal)].load(Ordering::Relaxed);
+    print("usuario prioridad pid ");
+    print_u64(pid_normal);
+    print(" prioridad ");
+    print_u64(prio_normal);
+    print(" (nacio 1, ajustada a 3 por llamada 10)\n");
+    if prio_normal == 3 && yields_normal == 2 {
+        serial_write("CHASEOS_RUST_USER_PRIO_SET_OK\n");
+    } else {
+        print("usuario prioridad: la llamada 10 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -7082,7 +7175,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12o: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12p: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
