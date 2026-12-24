@@ -187,12 +187,47 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   `0x000f`). En QEMU sin fuente real la captura midió silencio
   (RMS 0) y así se declara, sin fingir voz; el registro de
   volumen de micrófono `0x0E` no lo retiene el codec de QEMU
-  (lee 0, medido) y por eso no entra en la verificación. Sin
-  IRQ de audio todavía (sondeo acotado) y sin HDA/USB audio:
-  eso llega chip por chip, como el Wi-Fi. La prueba usa el
-  backend `none` de QEMU porque el backend `wav` graba la
-  salida pero no ofrece entrada y la captura nunca avanzaba
-  con él (medido).
+  (lee 0, medido) y por eso no entra en la verificación. La
+  prueba usa el backend `none` de QEMU porque el backend
+  `wav` graba la salida pero no ofrece entrada y la captura
+  nunca avanzaba con él (medido). Sin HDA/USB audio todavía:
+  eso llega chip por chip, como el Wi-Fi.
+- **Interrupción propia de audio AC'97** (M-442 carril 5,
+  sobre la etapa 12t, mismo comando `audio`, marcador
+  `CHASEOS_RUST_AC97_IRQ_OK`): la línea IRQ se lee de la
+  config PCI (offset `0x3C`, línea y pin; en la prueba
+  QEMU q35 completa línea 10, pin 1, PCI 0:4.0), se instala
+  puerta en la IDT propia en el vector que el PIC 8259A
+  remapeado asigna a esa línea (vector 50 para la IRQ10
+  del esclavo), se marca la línea en nivel en el ELCR
+  (`0x4D1` bit 2, la INTx PCI es de nivel) y se
+  desenmascara solo esa línea en el PIC
+  (esclavo `0xEF` → `0xEB`, conviviendo con teclado IRQ1 y
+  ratón IRQ12), con el bit *Interrupt Disable* del comando
+  PCI en cero. El DMA de salida y de entrada corre con
+  `IOCE|LVBIE|FEIE` en el CR del canal y descriptor con
+  IOC; el manejador lee los tres canales NABM, guarda el
+  SR antes de limpiar los bits R/WC `0x1C` (sin limpiarlos
+  la línea en nivel dispararía para siempre), cuenta las
+  interrupciones de DMA de salida (BCIS del canal `0x10`)
+  aparte de las de entrada y de las ajenas de línea
+  compartida, y manda EOI esclavo y maestro. El marcador
+  solo sale si el delta de interrupciones de salida de la
+  corrida es ≥ 1 con el DMA verificado; el sondeo acotado
+  de la etapa 11b queda de respaldo declarado si la IRQ no
+  llega (sin PIC remapeado, línea inválida o en conflicto
+  con IRQ0/1/2/12, o el chip no la entrega), y en ese caso
+  el fin de buffer se verifica igual por SR pero sin
+  marcador de IRQ. Sin IOAPIC ni MSI todavía: la ruta es
+  INTx → PIC → LINT0 ExtINT, la misma del PS/2. Evidencia:
+  `evidencia/prueba-qemu-m442-ac97-irq-2026-12-24.log`
+  (corrida completa: línea 10, vector 50, delta de salida
+  1 y de entrada 1, ajenas 0, ambos marcadores AC'97; esa
+  corrida solo falló la expectativa TCP previa «marca si
+  cierre verificado si» bajo carga paralela de carriles,
+  con el resto de marcadores presentes) y
+  `evidencia/prueba-qemu-m442-ac97-irq-minima-2026-12-24.log`
+  (dos corridas `audio` seguidas, delta 1 en cada una).
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -655,8 +690,9 @@ de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
-audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
-audio todavía), USB solo enumeración xHCI de un dispositivo en
+audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y
+sondeo acotado de respaldo (sin IOAPIC/MSI ni HDA/USB audio
+todavía), USB solo enumeración xHCI de un dispositivo en
 el puerto raíz por comando (sin hubs, informes HID, bulk ni
 estado persistente todavía), puerta syscall `int 0x80` con un primer
 programa en anillo 3 con punteros validados contra su rango,

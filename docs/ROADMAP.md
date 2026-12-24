@@ -39,7 +39,18 @@ aplique, prueba en hardware real declarada como tal.
    `CHASEOS_RUST_AC97_OK` en QEMU (fin de buffer `0x000f` en
    ambos sentidos, captura en silencio sin fuente, declarado;
    evidencia `evidencia/prueba-qemu-etapa11b-2026-12-24.log`).
-   Falta: IRQ de audio, HDA/USB audio chip por chip y modo
+   ✅ IRQ propia de audio AC'97 (M-442 carril 5, 2026-12-24,
+   sobre la etapa 12t): línea IRQ de la config PCI (prueba
+   QEMU q35 completa: línea 10, pin 1), puerta IDT vector
+   50, ELCR en nivel, desenmascarado en el PIC esclavo
+   (`0xEB`), DMA con IOCE/LVBIE/FEIE, conteo de interrupciones de salida
+   y de entrada con limpieza R/WC y EOI, marcador
+   `CHASEOS_RUST_AC97_IRQ_OK` solo con delta de salida ≥ 1
+   y sondeo acotado de respaldo declarado sin marcador si
+   la IRQ no llega (evidencia
+   `evidencia/prueba-qemu-m442-ac97-irq-2026-12-24.log`).
+   Falta: HDA/USB audio chip por chip,
+   planificador preemptivo sobre esos ticks y modo
    x2APIC declarado sin encender (IOAPIC llega con disco/red).
    El planificador preemptivo sobre esos ticks ya llegó en las
    etapas 12l a 12n (ver punto 6).

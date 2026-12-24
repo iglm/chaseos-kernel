@@ -40,7 +40,11 @@
 //! verifica la respuesta y el cierre (etapa 10d, M-410) y audio
 //! AC'97 basico propio: codec, volumenes verificados, DMA PCM
 //! de salida con tono de 440 Hz y captura de microfono con
-//! nivel RMS medido (etapa 11b, M-416, comando `audio`) y
+//! nivel RMS medido (etapa 11b, M-416, comando `audio`), con
+//! interrupcion PCI propia del DMA (M-442 carril 5: linea IRQ
+//! leida de la config PCI, puerta en la IDT, desenmascarado en
+//! el PIC 8259A con ELCR en nivel, conteo de fin de buffer de
+//! salida y sondeo acotado de respaldo si la IRQ no llega) y
 //! puerta de llamadas al sistema int 0x80 (etapa 12a, M-418,
 //! comando `syscall`): escribir acotado, ticks APIC y version,
 //! con error claro para numero desconocido o argumento invalido,
@@ -138,10 +142,11 @@
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
-//! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), USB solo enumeracion xHCI de un dispositivo en el
-//! puerto raiz por comando (sin hubs, sin informes HID ni bulk
-//! de almacenamiento y sin estado persistente todavia),
+//! solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y sondeo de
+//! respaldo (sin IOAPIC/MSI todavia y sin HDA ni USB audio),
+//! USB solo enumeracion xHCI de un dispositivo en el puerto
+//! raiz por comando (sin hubs, sin informes HID ni bulk de
+//! almacenamiento y sin estado persistente todavia),
 //! planificador en ronda de hasta tres procesos con
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
@@ -8531,8 +8536,210 @@ unsafe fn report_net() {
 // 16 bits a 48 kHz con tono determinista de 440 Hz por DMA y
 // captura de microfono por DMA con nivel RMS calculado aqui;
 // en QEMU sin fuente real la captura puede ser silencio y se
-// declara el nivel medido, nunca se finge voz. Sin IRQ de
-// audio todavia: sondeo acotado por ticks APIC, declarado.
+// declara el nivel medido, nunca se finge voz.
+//
+// Interrupcion propia de audio (M-442 carril 5, sobre la
+// etapa 12t): la linea IRQ se lee de la config PCI (offset
+// 0x3C: linea en el byte bajo, pin en el siguiente), se
+// instala puerta en la IDT propia en el vector que el PIC
+// remapeado asigna a esa linea (maestro 0x28+IRQ, esclavo
+// 0x30+IRQ-8, como teclado IRQ1 y raton IRQ12), se marca la
+// linea en nivel en el ELCR (0x4D0/0x4D1: la INTx PCI es de
+// nivel, no de flanco) y se desenmascara solo esa linea en
+// el 8259A. El DMA corre con IOCE|LVBIE|FEIE en el CR del
+// canal y el descriptor lleva IOC; al terminar el buffer el
+// chip levanta BCIS/LVBCI en el SR y la INTx. El manejador
+// lee los tres canales (entrada 0x00, salida 0x10, microfono
+// 0x20), guarda el SR de salida/entrada antes de limpiar
+// los bits R/WC (0x1C) --sin limpiarlos la linea en nivel
+// dispararia para siempre--, cuenta las interrupciones de
+// DMA de salida (BCIS del canal 0x10) aparte de las de
+// entrada y de las ajenas (linea compartida sin estado
+// propio) y manda EOI al PIC que corresponda. El sondeo
+// acotado de la etapa 11b queda de respaldo declarado: si
+// la IRQ no llega (sin PIC remapeado, linea invalida o en
+// conflicto con teclado/raton/cascada, o QEMU no la entrega)
+// el DMA igual se verifica por SR y solo falta el marcador
+// de IRQ, nunca se finge. Sin IOAPIC ni MSI todavia: la
+// ruta es INTx -> PIC -> LINT0 ExtINT, la misma del PS/2.
+
+static AC97_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+static AC97_IRQ_LINE: AtomicU64 = AtomicU64::new(0xFF);
+static AC97_IRQ_PIN: AtomicU64 = AtomicU64::new(0);
+static AC97_IRQ_VECTOR: AtomicU64 = AtomicU64::new(0);
+static AC97_NABM: AtomicU64 = AtomicU64::new(0);
+static AC97_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static AC97_IRQ_OUT_COUNT: AtomicU64 = AtomicU64::new(0);
+static AC97_IRQ_IN_COUNT: AtomicU64 = AtomicU64::new(0);
+static AC97_IRQ_OTHER: AtomicU64 = AtomicU64::new(0);
+static AC97_LAST_SR_OUT: AtomicU64 = AtomicU64::new(0);
+static AC97_LAST_SR_IN: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+extern "C" fn chase_ac97_irq_handler() {
+    unsafe {
+        AC97_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        let nabm = AC97_NABM.load(Ordering::Relaxed) as u16;
+        let mut own = false;
+        if nabm != 0 {
+            for box_off in [0x00u16, 0x10, 0x20] {
+                let sr = inw(nabm + box_off + 0x06);
+                let bits = sr & 0x001C; // LVBCI|BCIS|FIFOE, R/WC
+                if bits != 0 {
+                    own = true;
+                    if box_off == 0x10 {
+                        AC97_LAST_SR_OUT.store(sr as u64, Ordering::Relaxed);
+                        if sr & 0x0008 != 0 {
+                            AC97_IRQ_OUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if box_off == 0x00 {
+                        AC97_LAST_SR_IN.store(sr as u64, Ordering::Relaxed);
+                        if sr & 0x0008 != 0 {
+                            AC97_IRQ_IN_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    // Limpiar antes del EOI: la INTx es de
+                    // nivel y sin esto vuelve a entrar ya.
+                    outw(nabm + box_off + 0x06, bits);
+                }
+            }
+            // GSCI (glob_sta bit 0) tambien es R/WC: si el
+            // codec lo levanto, se limpia para soltar la linea.
+            if inl(nabm + 0x30) & 0x1 != 0 {
+                own = true;
+                outl(nabm + 0x30, 0x1);
+            }
+        }
+        if !own {
+            // Linea compartida con otro PCI (virtio) o espuria:
+            // se cuenta aparte y no se toca ningun SR ajeno.
+            AC97_IRQ_OTHER.fetch_add(1, Ordering::Relaxed);
+        }
+        let irq = AC97_IRQ_LINE.load(Ordering::Relaxed);
+        // Espuria IRQ7/IRQ15 (solo si el AC'97 vive en esa
+        // linea y no dejo estado propio): el ISR del PIC
+        // (OCW3 0x0B) dice si la IRQ esta en servicio; si no,
+        // no se manda EOI al PIC de la espuria, como en la
+        // etapa 8, y en la 15 solo se cierra la cascada.
+        if !own && irq == 7 {
+            outb(0x20, 0x0B);
+            if inb(0x20) & 0x80 == 0 {
+                PS2_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        if !own && irq == 15 {
+            outb(0xA0, 0x0B);
+            if inb(0xA0) & 0x80 == 0 {
+                PS2_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+                outb(0x20, 0x20);
+                return;
+            }
+        }
+        if (8..16).contains(&irq) {
+            outb(0xA0, 0x20); // EOI esclavo primero
+            outb(0x20, 0x20); // EOI maestro (cascada IRQ2)
+        } else {
+            outb(0x20, 0x20); // EOI maestro
+        }
+    }
+}
+
+global_asm!(
+    ".global chase_ac97_irq_stub",
+    "chase_ac97_irq_stub:",
+    // Misma disciplina C1 que teclado/raton/APIC: alineacion
+    // de 16 bytes y shadow space Win64 de 32 antes de Rust.
+    "push rbp", "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16", "sub rsp, 32",
+    "call chase_ac97_irq_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp", "iretq",
+);
+
+extern "C" {
+    fn chase_ac97_irq_stub();
+}
+
+// Arma la IRQ PCI del AC'97 en IDT/PIC. Devuelve true solo si
+// la puerta quedo instalada y la linea desenmascarada; en
+// cualquier otro caso el llamador sigue por sondeo declarado.
+unsafe fn ac97_irq_arm(bus: u32, dev: u32, func: u32, nabm: u16) -> bool {
+    // Re-armar desde cero: si esta vez no se puede, el DMA
+    // corre sin IOCE por sondeo aunque una corrida anterior
+    // hubiera armado la linea.
+    AC97_IRQ_ARMED.store(false, Ordering::Relaxed);
+    let irq_reg = pci_read(bus, dev, func, 0x3C);
+    let line = (irq_reg & 0xFF) as u64;
+    let pin = ((irq_reg >> 8) & 0xFF) as u64;
+    AC97_IRQ_LINE.store(line, Ordering::Relaxed);
+    AC97_IRQ_PIN.store(pin, Ordering::Relaxed);
+    AC97_NABM.store(nabm as u64, Ordering::Relaxed);
+    // Sin PIC remapeado con sti (etapa 8) no hay ruta INTx ->
+    // LINT0 ExtINT: no se finge y el sondeo manda.
+    if !PS2_IRQ_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Linea valida del 8259A y sin pisar las ya duenas: IRQ0
+    // PIT, IRQ1 teclado, IRQ2 cascada e IRQ12 raton. IRQ7/15
+    // si pueden ser del AC'97: su puerta de espurias se
+    // reemplaza por esta, que manda EOI como IRQ real.
+    if pin == 0 || pin > 4 || line >= 16 || matches!(line, 0 | 1 | 2 | 12) {
+        return false;
+    }
+    let vector = if line < 8 { 0x28 + line } else { 0x30 + (line - 8) };
+    AC97_IRQ_VECTOR.store(vector, Ordering::Relaxed);
+    asm!("cli", options(nomem, nostack));
+    set_idt_entry(vector as usize, chase_ac97_irq_stub as *const () as u64);
+    // INTx PCI es de nivel: ELCR maestro 0x4D0 / esclavo
+    // 0x4D1, bit de la linea en 1 (los bits de IRQ0/1/2/8/13
+    // son de solo lectura en hardware y se ignoran al escribir).
+    let elcr = if line < 8 { 0x4D0u16 } else { 0x4D1u16 };
+    outb(elcr, inb(elcr) | (1u8 << (line % 8)));
+    // Desenmascarar solo esta linea, conservando teclado,
+    // cascada y raton como los dejo la etapa 8/11a.
+    if line < 8 {
+        outb(0x21, inb(0x21) & !(1u8 << line));
+    } else {
+        outb(0x21, inb(0x21) & !0x04); // cascada IRQ2 abierta
+        outb(0xA1, inb(0xA1) & !(1u8 << (line - 8)));
+    }
+    AC97_IRQ_ARMED.store(true, Ordering::Relaxed);
+    asm!("sti", options(nomem, nostack));
+    true
+}
+
+// Espera acotada a que el contador de IRQ del canal suba:
+// gracia corta para la carrera sondeo/manejador (si el
+// sondeo vio BCIS primero, la IRQ entra enseguida con IF=1).
+// Si no sube, devuelve el delta real (0) y el llamador
+// declara el respaldo por sondeo y limpia el SR a mano.
+unsafe fn ac97_irq_wait_delta(counter: &AtomicU64, before: u64) -> u64 {
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 25;
+    let mut spins: u64 = 0;
+    loop {
+        let now = counter.load(Ordering::Relaxed);
+        if now > before {
+            return now - before;
+        }
+        spins += 1;
+        if spins >= 50_000_000
+            || (APIC_OK.load(Ordering::Relaxed)
+                && APIC_TICKS.load(Ordering::Relaxed) >= deadline)
+        {
+            return counter.load(Ordering::Relaxed).saturating_sub(before);
+        }
+        if APIC_OK.load(Ordering::Relaxed) {
+            asm!("hlt", options(nomem, nostack));
+        } else {
+            asm!("pause", options(nomem, nostack));
+        }
+    }
+}
 
 unsafe fn ac97_wait_codec(nabm: u16) -> bool {
     // GLOB_STA (NABM+0x30) bit 8: codec primario listo.
@@ -8553,10 +8760,29 @@ unsafe fn ac97_wait_codec(nabm: u16) -> bool {
     }
 }
 
-unsafe fn ac97_dma_run(nabm: u16, box_off: u16, bdl: *mut u8) -> (bool, u16) {
+unsafe fn ac97_dma_run(nabm: u16, box_off: u16, bdl: *mut u8) -> (bool, u16, u64) {
     // Caja de canal NABM: +0x00 BDBAR, +0x04 CIV, +0x05 LVI,
-    // +0x06 SR, +0x08 PICB, +0x0B CR. CR: 0x01 correr, 0x02
-    // reiniciar canal. SR: 0x0001 detenido, 0x0008 fin de buffer.
+    // +0x06 SR, +0x08 PICB, +0x0B CR. CR: 0x01 correr (RPBM),
+    // 0x02 reiniciar canal (RR), 0x04 LVBIE, 0x08 FEIE y
+    // 0x10 IOCE. SR: 0x0001 detenido (DCH), 0x0002 CELV,
+    // 0x0004 LVBCI, 0x0008 BCIS (fin de buffer con IOC).
+    // Devuelve (fin verificado, SR reportado, delta de IRQ
+    // del canal): el SR reportado es el que el manejador
+    // guardo antes de limpiar BCIS/LVBCI si la IRQ gano la
+    // carrera, o el leido por sondeo si el sondeo llego
+    // primero; asi el estado 0x000f de la etapa 11b se
+    // sigue viendo sin fingirlo.
+    let counter = if box_off == 0x10 {
+        &AC97_IRQ_OUT_COUNT
+    } else {
+        &AC97_IRQ_IN_COUNT
+    };
+    let last_sr = if box_off == 0x10 {
+        &AC97_LAST_SR_OUT
+    } else {
+        &AC97_LAST_SR_IN
+    };
+    let irq_before = counter.load(Ordering::Relaxed);
     outb(nabm + box_off + 0x0B, 0x02); // reinicio del canal
     let mut spins: u64 = 0;
     while inb(nabm + box_off + 0x0B) & 0x02 != 0 && spins < 10_000_000 {
@@ -8566,16 +8792,37 @@ unsafe fn ac97_dma_run(nabm: u16, box_off: u16, bdl: *mut u8) -> (bool, u16) {
     outl(nabm + box_off, bdl as u32);
     outb(nabm + box_off + 0x05, 0); // LVI: unico descriptor, indice 0
     outw(nabm + box_off + 0x06, 0x001C); // limpiar estado previo
-    outb(nabm + box_off + 0x0B, 0x01); // correr, sin IRQ (IOCIE=0)
+    // Con IRQ armada el canal pide interrupcion al completar
+    // (IOCE), al agotar el ultimo descriptor (LVBIE) y ante
+    // error de FIFO (FEIE); sin armar, corre como en la
+    // etapa 11b y el sondeo de abajo es el unico camino.
+    let cr = if AC97_IRQ_ARMED.load(Ordering::Relaxed) {
+        0x01 | 0x04 | 0x08 | 0x10
+    } else {
+        0x01
+    };
+    outb(nabm + box_off + 0x0B, cr);
     // 4800 cuadros a 48 kHz son 0,1 s: 500 ticks dan 5 s a los
-    // 100 Hz iniciales y 0,5 s tras calibrar a 1000 Hz.
+    // 100 Hz iniciales y 0,5 s tras calibrar a 1000 Hz. El
+    // bucle duerme con hlt: lo despierta el tick APIC y, al
+    // completar el DMA, la propia IRQ de audio. El fin se
+    // acepta por BCIS visto en el SR (sondeo) o por el
+    // contador de IRQ del canal subiendo (manejador), siempre
+    // con el canal detenido (DCH); ninguno de los dos se
+    // finge si el DMA no termino.
     let deadline = APIC_TICKS.load(Ordering::Relaxed) + 500;
     spins = 0;
     loop {
         let sr = inw(nabm + box_off + 0x06);
-        if sr & 0x0008 != 0 && sr & 0x0001 != 0 {
+        let irq_delta = counter.load(Ordering::Relaxed).saturating_sub(irq_before);
+        if sr & 0x0001 != 0 && (sr & 0x0008 != 0 || irq_delta > 0) {
             outb(nabm + box_off + 0x0B, 0x00);
-            return (true, sr);
+            let reported = if irq_delta > 0 {
+                (last_sr.load(Ordering::Relaxed) as u16) | sr
+            } else {
+                sr
+            };
+            return (true, reported, irq_delta);
         }
         spins += 1;
         if spins >= 500_000_000
@@ -8583,7 +8830,7 @@ unsafe fn ac97_dma_run(nabm: u16, box_off: u16, bdl: *mut u8) -> (bool, u16) {
                 && APIC_TICKS.load(Ordering::Relaxed) >= deadline)
         {
             outb(nabm + box_off + 0x0B, 0x00);
-            return (false, sr);
+            return (false, sr, irq_delta);
         }
         if APIC_OK.load(Ordering::Relaxed) {
             asm!("hlt", options(nomem, nostack));
@@ -8639,7 +8886,9 @@ unsafe fn report_audio() {
         }
     };
     let cmd = pci_read(bus, dev, func, 0x04);
-    pci_write(bus, dev, func, 0x04, cmd | 0x0005); // E/S + bus mastering
+    // E/S + bus mastering y bit 10 (Interrupt Disable) en 0:
+    // sin esto la INTx PCI nunca sale del chip (M-442).
+    pci_write(bus, dev, func, 0x04, (cmd | 0x0005) & !0x0400);
     let bar0 = pci_read(bus, dev, func, 0x10);
     let bar1 = pci_read(bus, dev, func, 0x14);
     if bar0 & 1 == 0 || bar1 & 1 == 0 {
@@ -8661,9 +8910,35 @@ unsafe fn report_audio() {
     print(" nabm ");
     print_hex(nabm as u64, 4);
     print("\n");
+    // IRQ PCI propia (M-442 carril 5): armar antes de correr
+    // DMA para que el fin de buffer interrumpa de verdad. Si
+    // no se puede armar se declara y sigue el sondeo 11b.
+    let irq_armed = ac97_irq_arm(bus, dev, func, nabm);
+    print("audio AC97 irq pci linea ");
+    print_u64(AC97_IRQ_LINE.load(Ordering::Relaxed));
+    print(" pin ");
+    print_u64(AC97_IRQ_PIN.load(Ordering::Relaxed));
+    if irq_armed {
+        print(" vector ");
+        print_u64(AC97_IRQ_VECTOR.load(Ordering::Relaxed));
+        print(" pic maestro mascara ");
+        print_hex(inb(0x21) as u64, 2);
+        print(" esclavo mascara ");
+        print_hex(inb(0xA1) as u64, 2);
+        print(" elcr ");
+        print_hex(inb(0x4D0) as u64, 2);
+        print("/");
+        print_hex(inb(0x4D1) as u64, 2);
+        print(" armada si\n");
+    } else {
+        print(" armada no (sin PIC remapeado, linea invalida o en conflicto); sondeo acotado de respaldo\n");
+    }
+    let irq_out_before = AC97_IRQ_OUT_COUNT.load(Ordering::Relaxed);
+    let irq_in_before = AC97_IRQ_IN_COUNT.load(Ordering::Relaxed);
 
-    // Reinicio en frio del enlace AC (GLOB_CNT bit 1, sin IRQ
-    // global: bit 0 queda en 0) y espera acotada del codec.
+    // Reinicio en frio del enlace AC (GLOB_CNT bit 1) y
+    // espera acotada del codec. La IRQ de DMA no se gobierna
+    // aqui: se habilita por canal con IOCE/LVBIE en el CR.
     outl(nabm + 0x2C, 0x0000_0002);
     let mut codec_ok = ac97_wait_codec(nabm);
     if !codec_ok {
@@ -8776,13 +9051,41 @@ unsafe fn report_audio() {
     };
 
     set_bdl(out_buf);
-    let (out_ok, out_sr) = ac97_dma_run(nabm, 0x10, bdl); // PCM salida
+    let (out_ok, out_sr, _) = ac97_dma_run(nabm, 0x10, bdl); // PCM salida
     print("pcm salida dma: 4800 cuadros estereo 16 bits tono 440 Hz estado ");
     print_hex(out_sr as u64, 4);
     print(if out_ok { " fin de buffer si\n" } else { " fin de buffer no\n" });
+    // Conteo de interrupciones de DMA de salida de esta
+    // corrida: si el sondeo vio el fin primero, se da la
+    // gracia acotada a que la IRQ entre; si no entra, se
+    // limpia el SR a mano para soltar la linea en nivel y
+    // se declara el respaldo, sin marcador de IRQ.
+    let irq_out_delta = if irq_armed {
+        ac97_irq_wait_delta(&AC97_IRQ_OUT_COUNT, irq_out_before)
+    } else {
+        0
+    };
+    if irq_armed && irq_out_delta == 0 {
+        outw(nabm + 0x10 + 0x06, 0x001C);
+    }
+    print("pcm salida irq: interrupciones dma salida ");
+    print_u64(AC97_IRQ_OUT_COUNT.load(Ordering::Relaxed));
+    print(" delta ");
+    print_u64(irq_out_delta);
+    print(" total ");
+    print_u64(AC97_IRQ_COUNT.load(Ordering::Relaxed));
+    print("\n");
 
     set_bdl(in_buf);
-    let (in_ok, in_sr) = ac97_dma_run(nabm, 0x00, bdl); // PCM entrada
+    let (in_ok, in_sr, _) = ac97_dma_run(nabm, 0x00, bdl); // PCM entrada
+    let irq_in_delta = if irq_armed {
+        ac97_irq_wait_delta(&AC97_IRQ_IN_COUNT, irq_in_before)
+    } else {
+        0
+    };
+    if irq_armed && irq_in_delta == 0 {
+        outw(nabm + 0x00 + 0x06, 0x001C);
+    }
     let mut sum_sq: u64 = 0;
     let mut peak: u64 = 0;
     let mut nonzero: u64 = 0;
@@ -8807,11 +9110,34 @@ unsafe fn report_audio() {
     print_u64(nonzero);
     print(" (nivel medido; silencio sin fuente es valido)\n");
 
+    print("audio AC97 irq: salida ");
+    print_u64(AC97_IRQ_OUT_COUNT.load(Ordering::Relaxed));
+    print(" delta ");
+    print_u64(irq_out_delta);
+    print(" entrada ");
+    print_u64(AC97_IRQ_IN_COUNT.load(Ordering::Relaxed));
+    print(" delta ");
+    print_u64(irq_in_delta);
+    print(" total ");
+    print_u64(AC97_IRQ_COUNT.load(Ordering::Relaxed));
+    print(" ajenas ");
+    print_u64(AC97_IRQ_OTHER.load(Ordering::Relaxed));
+    print("\n");
     arena_rewind(mark);
     if codec_ok && volumes_ok && rates_ok && out_ok && in_ok {
         serial_write("CHASEOS_RUST_AC97_OK\n");
     } else {
         print("audio AC97: alguna verificacion no paso, sin OK\n");
+    }
+    // Marcador de IRQ solo si la interrupcion de DMA de
+    // salida llego de verdad en esta corrida (delta >= 1 con
+    // la linea armada y el DMA de salida verificado). Si
+    // QEMU o el hardware no la entregan, queda el sondeo de
+    // respaldo declarado arriba y este marcador no sale.
+    if irq_armed && out_ok && irq_out_delta >= 1 {
+        serial_write("CHASEOS_RUST_AC97_IRQ_OK\n");
+    } else {
+        print("audio AC97 irq: sin interrupcion de salida demostrada en esta corrida; fin de buffer verificado por sondeo acotado de respaldo, sin marcador IRQ\n");
     }
 }
 
@@ -9932,7 +10258,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
     print("siguientes: TLS, escritura FAT con diario, informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }

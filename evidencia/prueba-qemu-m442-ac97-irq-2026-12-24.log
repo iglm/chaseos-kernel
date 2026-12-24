@@ -1,0 +1,373 @@
+    Finished `release` profile [optimized] target(s) in 0.61s
+imagen FAT16 de prueba: datos en sector 161 HOLA.TXT 1500 bytes clusters 2->5
+Traceback (most recent call last):
+  File "<stdin>", line 13, in <module>
+TimeoutError: timed out
+qemu-system-x86_64: terminating on signal 15 from pid 139592 (sh)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x3,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+ChaseOS nucleo hibrido etapa 11b
+Rust no_std, cero crates, Chase init.
+paginacion propia instalada cr3=0x000000000d8c6000 ventanas altas=0
+ChaseOS nucleo hibrido etapa 11b
+Sin Linux ni Windows debajo: Rust habla con el hardware,
+Chase es el init. Escribe ayuda y pulsa Enter.
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+chase> CHASEOS_RUST_TERMINAL_OK
+a ayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  disco     disco virtio-blk: lee sector 0 por DMA
+  fat       FAT12/16 solo lectura: raiz y HOLA.TXT
+  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
+  excepcion prueba IDT propia con int3
+  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
+  temporizador ticks APIC por interrupcion
+  teclado   teclado PS/2 por IRQ1 y su contador
+  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones
+  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS
+  syscall   puerta int 0x80: escribir, ticks, version, errores
+  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados
+  calibrar  mide APIC contra RTC y fija 1000 Hz
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  limpiar   limpia la pantalla
+  reiniciar / apagar
+chase> init
+Chase init (PID 1 conceptual) supervisa:
+  consola GOP + serial COM1 ... ok
+  teclado PS/2 por IRQ1 ....... ok (comando teclado)
+  raton PS/2 por IRQ12 ........ ok (comando raton)
+  asignador de memoria ........ ok
+  GDT propia (0x08/0x10) ...... ok
+  paginacion propia 4 GiB ..... comando paginacion
+  IDT propia (int3) ........... ok
+  temporizador APIC (IRQ) ..... ok
+  calibracion APIC vs RTC ..... comando calibrar
+  reloj RTC + escaneo PCI ..... ok
+  disco virtio-blk legacy ..... comando disco
+  FAT12/16 solo lectura ....... comando fat
+  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)
+  audio AC97 .................. comando audio (salida + microfono)
+  syscall int 0x80 ............ comando syscall (escribir/ticks/version)
+  agente Chase en Go .......... espera espacio de usuario
+CHASEOS_RUST_INIT_OK
+chase> memoria
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+chase> asignador
+asignador: 1 MiB reservado, patron verificado byte a byte: OK
+CHASEOS_RUST_ALLOC_OK
+chase> cpu
+CPU fabricante: AuthenticAMD
+chase> pci
+pci 0:0.0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1.0 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2.0 vendedor 0x1af4 dispositivo 0x1000 clase 0x0200 virtio
+pci 0:3.0 vendedor 0x1af4 dispositivo 0x1001 clase 0x0100 virtio
+pci 0:4.0 vendedor 0x8086 dispositivo 0x2415 clase 0x0401 intel
+pci 0:31.0 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+pci 0:31.2 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
+dispositivos PCI encontrados: 8
+CHASEOS_RUST_PCI_OK
+chase> reloj
+reloj RTC: 2026-12-24 14:56:41 UTC (segun CMOS)
+CHASEOS_RUST_RTC_OK
+chase> drivers
+drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA con IRQ PCI (audio)
+siguientes: TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip
+sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico
+chase> disco
+disco virtio-blk legacy pci 0:3.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71006ed4
+sector 0 leido por DMA, usado idx 1 bytes 513 marca "CHASEOS-DISCO-ETAPA9" en desplazamiento 62
+CHASEOS_RUST_VIRTIO_BLK_OK
+chase> fat
+disco virtio-blk legacy pci 0:3.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71006ed4
+fat16 solo lectura: sectores/cluster 2 FAT en sector 1 raiz en sector 129 datos en sector 161 clusters 16303
+  CHASEOS (etiqueta de volumen)
+  HOLA.TXT cluster 2 bytes 1500
+  LEEME.TXT cluster 3 bytes 62
+contenido HOLA.TXT: "CHASEOS-FAT-ETAPA9B hola desde el kernel propio de ChaseOS. primer cluster del archivo, leido po"
+fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters, entradas raiz 2
+CHASEOS_RUST_FAT_OK
+chase> red
+red virtio-net legacy pci 0:2.0 io 0x65e0 mac 52:54:00:12:34:56 colas rx 256 tx 256 host-features 0x79bf8064
+arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx usado bytes 0
+arp respuesta: 10.0.2.2 esta en 52:55:0a:00:02:02, rx usado bytes 74
+icmp echo enviado a 10.0.2.2 desde 10.0.2.15 id 0x4348 secuencia 1, tx usado bytes 0
+icmp echo respuesta de 10.0.2.2, rx usado bytes 84
+dhcp discover broadcast udp 68->67 xid 0x43484350, tx usado si
+dhcp oferta: ip 10.0.2.15 mascara 255.255.255.0 puerta 10.0.2.2 dns 10.0.2.3 servidor 10.0.2.2 arriendo s 86400
+dhcp request broadcast pidiendo la ip ofertada, tx usado si
+dhcp ack: ip 10.0.2.15 confirmada por servidor 10.0.2.2 arriendo s 86400
+tcp syn a 10.0.2.100:80 desde 10.0.2.15 puerto 0x4348 seq 0x43485450, tx usado si
+tcp syn-ack verificado: ack es nuestro seq+1, seq servidor 0x00000001
+tcp ack+get http enviado, bytes 33, tx usado si
+tcp segmento flags 0x10 seq 0x00000002 ack 0x43485472 datos 0
+tcp respuesta http: bytes datos 0 marca no cierre verificado no
+red virtio-net: la conexion TCP no verifico, sin OK de etapa 10d
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53, tx usado si
+dns respuesta: example.com -> 93.184.215.14 ttl s 300 respuestas 1
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+CHASEOS_RUST_DNS_OK
+chase> tareas
+tareas cooperativas, 9 rodajas:
+  rodaja 1: tarea reloj paso 1
+  rodaja 2: tarea memoria paso 1
+  rodaja 3: tarea consola paso 1
+  rodaja 4: tarea reloj paso 2
+  rodaja 5: tarea memoria paso 2
+  rodaja 6: tarea consola paso 2
+  rodaja 7: tarea reloj paso 3
+  rodaja 8: tarea memoria paso 3
+  rodaja 9: tarea consola paso 3
+CHASEOS_RUST_TASKS_OK
+chase> gdt
+gdtr limite 55 base 0x000000000d8a2038
+selectores cs=0x0008 ds=0x0010 ss=0x0010 tr=0x0018
+descriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 IST1 #DF / usuario 0x2b-0x33
+CHASEOS_RUST_GDT_OK
+chase> paginacion
+paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad
+cr3 0x000000000d8c6000 cr0 0x0000000080010033 cr4 0x0000000000000668
+0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)
+framebuffer GOP 0x0000000080000000 bajo 4 GiB, cubierto por identidad, ventanas altas 0
+CHASEOS_RUST_PAGING_OK
+chase> teclado
+teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara 0xf9 esclavo 0x30 mascara 0xef
+interrupciones de teclado contadas: 7, ultimo scancode 0xaa, descartadas por anillo lleno: 0, espurias PIC: 0
+CHASEOS_RUST_PS2_IRQ_OK
+chase> raton
+raton PS/2 por IRQ12 vector 52, PIC esclavo 0x30 mascara 0xef
+interrupciones de raton contadas: 10, paquetes completos: 3, desplazamiento acumulado dx=0 dy=0, botones (izq/der/centro bits): 0
+CHASEOS_RUST_PS2_MOUSE_OK
+chase> audio
+audio AC97 pci 0:4.0 vendedor 8086 dispositivo 0x2415 nam 0x6000 nabm 0x6400
+audio AC97 irq pci linea 10 pin 1 vector 50 pic maestro mascara 0xf9 esclavo mascara 0xeb elcr 0x00/0x04 armada si
+codec listo si glob_sta 0x00000100 id_extendido 0x0809 vendedor_codec 0x8384 0x7600
+volumen maestro 0x0a0a pcm 0x0808 microfono 0x0000 ganancia_grabacion 0x0a0a fuente microfono
+tasas dac 48000 adc 48000 Hz
+pcm salida dma: 4800 cuadros estereo 16 bits tono 440 Hz estado 0x000f fin de buffer si
+pcm salida irq: interrupciones dma salida 1 delta 1 total 1
+microfono captura dma: 4800 cuadros estado 0x000f rms 0 maximo 0 muestras_no_cero 0 (nivel medido; silencio sin fuente es valido)
+audio AC97 irq: salida 1 delta 1 entrada 1 delta 1 total 2 ajenas 0
+CHASEOS_RUST_AC97_OK
+CHASEOS_RUST_AC97_IRQ_OK
+chase> syscall
+syscall int 0x80 vector 128 puerta DPL3, ABI rax=numero rdi/rsi=args
+syscall escribir: hola desde la puerta int 0x80
+syscall escribir devolvio bytes 48 de 48
+syscall ticks APIC 3824
+syscall version 0x000c0014
+syscall desconocida 999 devolvio -38
+syscall escribir longitud invalida devolvio -22
+syscall dormir 20 ticks devolvio 20
+syscall dormir invalido devolvio -22
+syscall pid desde anillo 0 devolvio 0
+syscall estado pid 0 devolvio -22
+syscall estado pid inventado devolvio -3
+syscall esperar pid 0 devolvio -22
+syscall esperar pid inventado devolvio -3
+syscall prioridad desde anillo 0 devolvio 0
+syscall prioridad ajustar desde anillo 0 devolvio -22
+syscall ticks cpu desde anillo 0 devolvio 0
+syscall ceder desde anillo 0 devolvio 0
+syscall llamadas contadas 0 -> 16 (desde anillo 0; anillo 3 en el comando usuario)
+CHASEOS_RUST_SYSCALL_OK
+chase> usuario
+usuario anillo 3: codigo RX pagina 4 KiB 0x000000000d8a4000 datos RW+NX 0x000000000d8a5000 cs=0x002b ss=0x0033, resto supervisor
+usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si
+usuario proceso pid 1 registrado, entrando a anillo 3
+usuario anillo 3: hola por int 0x80
+usuario salio codigo 42 llamadas 172281 cs puerta 0x002b
+usuario punteros fuera de rango devolvieron -14 verificados
+usuario datos RW+NX escritos y releidos desde anillo 3
+usuario dormir 50 ticks verificado desde anillo 3
+CHASEOS_RUST_USER_RING3_OK
+CHASEOS_RUST_USER_PTR_OK
+CHASEOS_RUST_USER_NX_OK
+CHASEOS_RUST_USER_SLEEP_OK
+
+#PF de usuario error 0x0000000000000007 rip 0x000000000d8a400d cr2 0x000000000d8a4000: programa terminado, nucleo sigue
+usuario fallo de pagina recuperado: programa terminado codigo 139 error 0x0007 cr2 0x000000000d8a4000 cs 0x002b
+usuario nucleo vivo tras #PF de usuario: version 0x000c0014
+CHASEOS_RUST_USER_PF_OK
+
+#UD de usuario error 0x0000000000000000 rip 0x000000000d8a4000: programa terminado, nucleo sigue
+usuario instruccion invalida recuperada: programa terminado codigo 132 vector 6 cs 0x002b
+usuario nucleo vivo tras #UD de usuario: version 0x000c0014
+CHASEOS_RUST_USER_UD_OK
+usuario tabla de procesos (pid estado salida llamadas):
+  pid 1 estado 2 salida 42 llamadas 172281
+  pid 2 estado 2 salida 139 llamadas 0
+  pid 3 estado 2 salida 132 llamadas 0
+CHASEOS_RUST_USER_PID_OK
+usuario estado pid 1 empaquetado 0x000000020000002a
+usuario estado pid 2 empaquetado 0x000000020000008b
+usuario estado pid 3 empaquetado 0x0000000200000084
+CHASEOS_RUST_USER_STATE_OK
+usuario esperar pid 1 devolvio salida 42
+usuario esperar pid 2 devolvio salida 139
+usuario esperar pid 3 devolvio salida 132
+CHASEOS_RUST_USER_WAIT_OK
+usuario ceder pid 1 cesiones 2 (otros 0/0)
+CHASEOS_RUST_USER_YIELD_OK
+usuario prioridad pid 1 prioridad 3 (nacio 1, ajustada a 3 por llamada 10)
+CHASEOS_RUST_USER_PRIO_SET_OK
+usuario ticks cpu pid 1 ticks 30 (contados en anillo 3, llamada 11)
+CHASEOS_RUST_USER_CPU_TICKS_OK
+usuario planificador: pid 4 corriendo, pid 5 listo, alternando por ceder
+ABABABusuario planificador orden ABABAB cambios 5
+usuario planificador salidas 41/43 cesiones 2/2 llamadas 6/6
+CHASEOS_RUST_USER_SCHED_OK
+usuario mapa propio cr3 0x000000000d8e3000 / 0x000000000d8e4000 cambios cr3 5
+CHASEOS_RUST_USER_MAP_OK
+usuario codigo propio fisico 0x000000000d8a8000 / 0x000000000d8a9000 misma direccion virtual rx
+CHASEOS_RUST_USER_CODE_OK
+usuario preempcion: pid 6 corriendo, pid 7 listo, quantum 10 ticks sin ceder
+CDCDCDusuario preempcion orden CDCDCD preempciones 6 cambios 7
+usuario preempcion salidas 45/47 cesiones 0/0
+CHASEOS_RUST_USER_PREEMPT_OK
+usuario preempcion3: pids 8/9/10 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+CHASEOS_RUST_USER_PREEMPT3_OK
+usuario preempcion3: pids 11/12/13 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 40 D 25 E 30
+CHASEOS_RUST_USER_PRIO_OK
+usuario preempcion3: pids 14/15/16 en ronda, quantum 10 ticks sin ceder
+CCDECDEDEusuario preempcion3 orden CCDECDEDE preempciones 5 cambios 7
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 39 D 25 E 40
+usuario envejecimiento 4/1/1 espera maxima 49 impulsos 1 ticks cpu C 39 D 25 E 40
+usuario envejecimiento: alguna verificacion no paso, sin OK
+chase> usuario
+usuario anillo 3: codigo RX pagina 4 KiB 0x000000000d8a4000 datos RW+NX 0x000000000d8a5000 cs=0x002b ss=0x0033, resto supervisor
+usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si
+usuario proceso pid 17 registrado, entrando a anillo 3
+usuario anillo 3: hola por int 0x80
+usuario salio codigo 42 llamadas 77479 cs puerta 0x002b
+usuario punteros fuera de rango devolvieron -14 verificados
+usuario datos RW+NX escritos y releidos desde anillo 3
+usuario dormir 50 ticks verificado desde anillo 3
+CHASEOS_RUST_USER_RING3_OK
+CHASEOS_RUST_USER_PTR_OK
+CHASEOS_RUST_USER_NX_OK
+CHASEOS_RUST_USER_SLEEP_OK
+
+#PF de usuario error 0x0000000000000007 rip 0x000000000d8a400d cr2 0x000000000d8a4000: programa terminado, nucleo sigue
+usuario fallo de pagina recuperado: programa terminado codigo 139 error 0x0007 cr2 0x000000000d8a4000 cs 0x002b
+usuario nucleo vivo tras #PF de usuario: version 0x000c0014
+CHASEOS_RUST_USER_PF_OK
+
+#UD de usuario error 0x0000000000000000 rip 0x000000000d8a4000: programa terminado, nucleo sigue
+usuario instruccion invalida recuperada: programa terminado codigo 132 vector 6 cs 0x002b
+usuario nucleo vivo tras #UD de usuario: version 0x000c0014
+CHASEOS_RUST_USER_UD_OK
+usuario tabla de procesos (pid estado salida llamadas):
+  pid 17 estado 2 salida 42 llamadas 77479
+  pid 18 estado 2 salida 139 llamadas 0
+  pid 19 estado 2 salida 132 llamadas 0
+CHASEOS_RUST_USER_PID_OK
+usuario estado pid 17 empaquetado 0x000000020000002a
+usuario estado pid 18 empaquetado 0x000000020000008b
+usuario estado pid 19 empaquetado 0x0000000200000084
+CHASEOS_RUST_USER_STATE_OK
+usuario esperar pid 17 devolvio salida 42
+usuario esperar pid 18 devolvio salida 139
+usuario esperar pid 19 devolvio salida 132
+CHASEOS_RUST_USER_WAIT_OK
+usuario ceder pid 17 cesiones 2 (otros 0/0)
+CHASEOS_RUST_USER_YIELD_OK
+usuario prioridad pid 17 prioridad 3 (nacio 1, ajustada a 3 por llamada 10)
+CHASEOS_RUST_USER_PRIO_SET_OK
+usuario ticks cpu pid 17 ticks 30 (contados en anillo 3, llamada 11)
+CHASEOS_RUST_USER_CPU_TICKS_OK
+usuario planificador: pid 20 corriendo, pid 21 listo, alternando por ceder
+ABABABusuario planificador orden ABABAB cambios 5
+usuario planificador salidas 41/43 cesiones 2/2 llamadas 6/6
+CHASEOS_RUST_USER_SCHED_OK
+usuario mapa propio cr3 0x000000000d8e3000 / 0x000000000d8e4000 cambios cr3 5
+CHASEOS_RUST_USER_MAP_OK
+usuario codigo propio fisico 0x000000000d8a8000 / 0x000000000d8a9000 misma direccion virtual rx
+CHASEOS_RUST_USER_CODE_OK
+usuario preempcion: pid 22 corriendo, pid 23 listo, quantum 10 ticks sin ceder
+CDCDCDusuario preempcion orden CDCDCD preempciones 6 cambios 7
+usuario preempcion salidas 45/47 cesiones 0/0
+CHASEOS_RUST_USER_PREEMPT_OK
+usuario preempcion3: pids 24/25/26 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+CHASEOS_RUST_USER_PREEMPT3_OK
+usuario preempcion3: pids 27/28/29 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 31 D 25 E 30
+usuario prioridades: alguna verificacion no paso, sin OK
+usuario preempcion3: pids 30/31/32 en ronda, quantum 10 ticks sin ceder
+CCDECDEDEusuario preempcion3 orden CCDECDEDE preempciones 5 cambios 7
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 39 D 25 E 40
+usuario envejecimiento 4/1/1 espera maxima 49 impulsos 1 ticks cpu C 39 D 25 E 40
+usuario envejecimiento: alguna verificacion no paso, sin OK
+chase> temporizador
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10285509 Hz estimados 1028550900, cuenta actual 5930668
+ticks APIC: 4791 -> 4794 (delta 3)
+CHASEOS_RUST_APIC_TIMER_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 53 (cuenta actual 10285509, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 545131 aplicada al APIC
+bus APIC estimado: 545 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 570 (cuenta actual 545131, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 310724 aplicada al APIC
+bus APIC estimado: 310 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> excepcion
+idtr limite 4095 base 0x000000000d8c3300 handler 0x000000000d890552
+int3 atendida por IDT propia: contador 0 -> 1
+CHASEOS_RUST_IDT_OK
+chase> eco hola-chaseos-hibrido
+hola-chaseos-hibrido
+chase> version
+ChaseOS nucleo hibrido etapa 12s: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97
+con microfono por DMA, puerta syscall int 0x80 y primer
+programa en anillo 3 con punteros validados y NX W^X, sin
+Linux ni Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+chase> fallo
+disparando #UD a proposito...
+
+EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000d896a96
+CHASEOS_RUST_EXCEPTION_OK
+nucleo detenido con diagnostico; reinicia el equipo.
+FALLO: no se vio: marca si cierre verificado si
