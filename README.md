@@ -702,6 +702,39 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   respuestas reales, incluido el reporte del AP y el marcador
   SMP. Registro en
   `evidencia/prueba-qemu-etapa12t-smp-2026-12-24.log` (la prueba
+- **Entropía del kernel** (etapa 12u, M-442, comando `rng`,
+  marcador `CHASEOS_RUST_RNG_OK`): servicio interno de
+  aleatorio para ASLR y uso general con tres fuentes fuertes
+  —virtio-rng legacy PCI `1AF4:1005` por DMA (cola 0, un
+  descriptor de escritura, sondeo acotado), RDSEED y RDRAND
+  solo si CPUID los anuncia (hoja 7 EBX bit 18, hoja 1 ECX
+  bit 30, reintentos acotados con CF verificado)— más mezcla
+  débil siempre presente de ticks APIC, TSC y RTC crudo. El
+  estado xoshiro256** de 256 bits se re-siembra absorbiendo
+  material fresco en **cada** entrega, así dos llamadas
+  seguidas difieren mientras una fuente fuerte responda. La
+  llamada `12` llena 1..=256 bytes con la misma validación de
+  rango de anillo 3 que escribir (`-22` longitud/nulo, `-14`
+  fuera de rango) y el servicio interno ofrece `rng_u64`,
+  `rng_below` sin sesgo de modulo y `rng_aslr_offset` alineado
+  a página, listo para cuando el cargador admita bases
+  distintas (hoy la base de usuario es fija, declarado). En
+  QEMU la prueba presenta virtio-rng alimentado de
+  `/dev/urandom` del anfitrión y CPU con `+rdrand,+rdseed`:
+  dos llamadas de 32 bytes distintas, límites `-22`
+  verificados y contadores de bytes DMA y éxitos de CPU en el
+  registro, versión `0x000C0015`. Límites honestos de calidad:
+  xoshiro256** no es un DRBG auditado tipo NIST, no hay
+  estimación formal de entropía ni resiembra por teclado/ratón
+  todavía, y sin fuente fuerte (hardware sin virtio-rng ni
+  RDRAND/RDSEED) la mezcla ticks/RTC es predecible: el servicio
+  sigue para uso general pero el marcador no se declara. Para
+  claves de larga vida hará falta un DRBG auditado sobre esta
+  misma siembra; sigue sin Wi-Fi en el kernel propio y ChaseOS
+  Debian sigue siendo el usable.
+- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
+  reales por serial y exige respuestas reales. Registro en
+  `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -744,7 +777,10 @@ ni USB HID en este kernel, así que la prueba seria hoy es QEMU.
 Paginación identidad con mapa propio por proceso en la ronda
 (etapa 12t: datos y código físico ajenos supervisor en cada
 mapa, código propio RX en la misma dirección virtual; sin
-ASLR ni espacios virtuales distintos todavía), disco
+ASLR aplicado ni espacios virtuales distintos todavía, aunque
+el servicio de entropía para ASLR ya existe desde la etapa
+12u con virtio-rng/RDRAND/RDSEED y mezcla ticks/RTC, sin ser
+un DRBG auditado), disco
 virtio-blk legacy en QEMU con FAT12/16 de lectura y una
 escritura acotada con diario simple (M-442: `PRUEBA.TXT` fijo
 de un clúster en la raíz; sin FAT general) más NVMe y
@@ -768,7 +804,7 @@ quantum ponderado por prioridad efectiva con envejecimiento
 por espera, ajustable por el propio proceso con la llamada
 10, con ticks de CPU propios consultables por la llamada 11 y
 mapa propio por proceso con CR3 al cambiar de contexto
-(etapas 12l a 12t), pero sin colas por nivel todavía; SMP
+(etapas 12l a 12u), pero sin colas por nivel todavía; SMP
 (M-442) arranca los AP por MADT e INIT/SIPI y los deja
 aparcados en `hlt` (hasta 8 núcleos xAPIC, sin x2APIC ni
 planificación en los AP todavía): el

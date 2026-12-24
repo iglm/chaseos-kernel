@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12t (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12u (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -149,6 +149,13 @@
 //! segunda consulta A resuelta sin trama UDP, vencimiento real
 //! y reconsulta por red, y registro AAAA parseado siguiendo el
 //! puntero de compresion, todo en el comando `red`.
+//! entropia del nucleo (etapa 12u, M-442, comando `rng`):
+//! virtio-rng legacy por DMA, RDSEED/RDRAND solo si CPUID los
+//! anuncia y mezcla de ticks/TSC/RTC, re-sembrando un estado
+//! xoshiro256** en cada entrega; servicio interno para ASLR
+//! (desplazamiento alineado a pagina) y llamada 12 acotada
+//! (1..=256 bytes, puntero de anillo 3 validado como en
+//! escribir), con bytes distintos entre llamadas verificados.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -169,8 +176,12 @@
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
 //! mapa por proceso ya tiene codigo y datos propios, pero
-//! comparte las tablas del nucleo en identidad (sin ASLR ni
-//! espacios virtuales distintos todavia); SMP arranca hasta
+//! comparte las tablas del nucleo en identidad (sin ASLR
+//! aplicado ni espacios virtuales distintos todavia; el
+//! servicio de entropia para ASLR ya existe, etapa 12u, pero
+//! xoshiro256** no es un DRBG auditado y sin fuente fuerte
+//! -virtio-rng o RDRAND/RDSEED- la mezcla de ticks/RTC es
+//! predecible y asi se declara sin marcador); SMP arranca hasta
 //! 7 AP (8 nucleos) en modo xAPIC con tablas ACPI bajo 4 GiB
 //! y los deja aparcados en hlt: todavia no planifica trabajo
 //! en ellos ni usa x2APIC; se recuperan los fallos propios del
@@ -1827,6 +1838,13 @@ unsafe fn idt_init() {
 //     M-434); mas de 4 devuelve -22 sin tocar la ficha.
 //     Desde anillo 0 consultar devuelve 0 y ajustar -22,
 //     porque el nucleo no es un proceso con prioridad.
+//  11 ticks CPU propios del proceso (etapa 12r, M-436).
+//  12 aleatorio: rdi = puntero, rsi = longitud (1..=256,
+//     etapa 12u, M-442); llena el buffer con bytes del
+//     servicio de entropia y devuelve la longitud. Nulo o
+//     longitud fuera de rango devuelve -22 sin tocar
+//     memoria; desde anillo 3 el buffer entero debe quedar
+//     en su rango o devuelve -14, igual que escribir.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1835,7 +1853,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0014;
+const SYSCALL_VERSION: u64 = 0x000C_0015;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -2115,6 +2133,34 @@ fn proc_info(pid: u64) -> Option<(u64, u64, u64)> {
     ))
 }
 
+// Validacion de buffer de anillo 3 (etapas 12c/12l), compartida
+// por escribir (1) y aleatorio (12, etapa 12u): el buffer entero
+// debe quedar dentro del codigo compartido o la pagina de datos
+// propia con planificador, o dentro del rango registrado sin el.
+// La suma se verifica sin desborde.
+fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
+    let buffer_end = match arg1.checked_add(arg2) {
+        Some(v) => v,
+        None => return false,
+    };
+    if SCHED_ACTIVE.load(Ordering::Relaxed) {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        match sched_index(pid) {
+            Some(idx) => {
+                let code = SCHED_CODE.load(Ordering::Relaxed);
+                let data = SCHED_DATA[idx].load(Ordering::Relaxed);
+                (arg1 >= code && buffer_end <= code + 4096)
+                    || (arg1 >= data && buffer_end <= data + 4096)
+            }
+            None => false,
+        }
+    } else {
+        let start = USER_RANGE_START.load(Ordering::Relaxed);
+        let end = USER_RANGE_END.load(Ordering::Relaxed);
+        start != 0 && arg1 >= start && buffer_end <= end
+    }
+}
+
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2136,30 +2182,7 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             // desde su propio rango. La suma se verifica sin
             // desborde: puntero cerca de 2^64 no envuelve.
             if caller_cs & 3 == 3 {
-                let buffer_end = match arg1.checked_add(arg2) {
-                    Some(v) => v,
-                    None => return (-14i64) as u64,
-                };
-                // Etapa 12l: con planificador, cada proceso
-                // solo escribe desde el codigo compartido o su
-                // propia pagina de datos, no la del otro.
-                let in_range = if SCHED_ACTIVE.load(Ordering::Relaxed) {
-                    let pid = CURRENT_PID.load(Ordering::Relaxed);
-                    match sched_index(pid) {
-                        Some(idx) => {
-                            let code = SCHED_CODE.load(Ordering::Relaxed);
-                            let data = SCHED_DATA[idx].load(Ordering::Relaxed);
-                            (arg1 >= code && buffer_end <= code + 4096)
-                                || (arg1 >= data && buffer_end <= data + 4096)
-                        }
-                        None => false,
-                    }
-                } else {
-                    let start = USER_RANGE_START.load(Ordering::Relaxed);
-                    let end = USER_RANGE_END.load(Ordering::Relaxed);
-                    start != 0 && arg1 >= start && buffer_end <= end
-                };
-                if !in_range {
+                if !user_buffer_ok(arg1, arg2) {
                     return (-14i64) as u64;
                 }
                 if SCHED_ACTIVE.load(Ordering::Relaxed) {
@@ -2386,6 +2409,21 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                     PROC_CPU_TICKS[proc_slot(pid)].load(Ordering::Relaxed)
                 }
             }
+        }
+        // 12 aleatorio (etapa 12u, M-442): llenar 1..=256 bytes
+        // del servicio de entropia. Mismos limites y misma
+        // validacion de rango que escribir: un programa no
+        // puede pedirle al nucleo que escriba aleatorio sobre
+        // memoria ajena ni del nucleo.
+        12 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > RNG_SYSCALL_MAX {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            unsafe { rng_fill(arg1 as *mut u8, arg2 as usize) };
+            arg2
         }
         _ => (-38i64) as u64,
     }
@@ -2642,7 +2680,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0014",
+    "cmp rax, 0x000c0015",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5620,6 +5658,572 @@ unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
     let addr = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
     outl(0xCF8, addr);
     outl(0xCFC, value);
+}
+
+
+// ---------------- entropia y aleatorio (etapa 12u, M-442) ----------------
+// Servicio interno de aleatorio para ASLR y uso general, mas la
+// llamada 12 acotada. Fuentes, en orden de fuerza:
+//   1. virtio-rng legacy PCI (1AF4:1005, cola 0, un descriptor
+//      de escritura por peticion, sondeo acotado del anillo
+//      usado): el hipervisor o el hardware llena el buffer por
+//      DMA. En QEMU la prueba lo alimenta de /dev/urandom del
+//      anfitrion con un objeto rng-random declarado.
+//   2. RDSEED y RDRAND solo si CPUID los anuncia (hoja 7 EBX
+//      bit 18 y hoja 1 ECX bit 30), con reintentos acotados y
+//      CF verificado en cada intento: sin anuncio no se ejecuta
+//      la instruccion, porque seria #UD.
+//   3. Mezcla debil siempre presente: ticks APIC, TSC y los
+//      registros crudos del RTC. Sola NO es entropia
+//      criptografica (es predecible para quien observe el
+//      arranque) y asi se declara: si ninguna fuente fuerte
+//      responde, el servicio sigue dando numeros para uso
+//      general pero el comando `rng` no declara marcador.
+// El estado es xoshiro256** de 256 bits sembrado y re-sembrado
+// en CADA entrega: antes de generar se absorbe material fresco
+// de todas las fuentes disponibles con una avalancha tipo
+// SplitMix64, asi dos llamadas seguidas difieren aunque el
+// estado anterior se conociera, mientras una fuente fuerte
+// responda. Limites honestos: xoshiro no es un CSPRNG con
+// prueba formal ni hay estimacion de entropia tipo NIST, no
+// hay resiembra por interrupciones de teclado/raton todavia, y
+// en hardware real sin virtio-rng la fuerza depende de que la
+// CPU traiga RDRAND/RDSEED. Para claves de larga vida hara
+// falta un DRBG auditado sobre esta misma siembra; para ASLR,
+// identificadores y uso general esta mezcla alcanza y sobra.
+// Todo vive en estaticos propios, sin arena: una llamada desde
+// anillo 3 no puede quedar pisada por el rebobinado de arena
+// de otro comando. Un solo nucleo hoy: candado de giro simple,
+// y el manejador de int 0x80 corre con IF apagado.
+
+const RNG_SRC_VIRTIO: u64 = 1;
+const RNG_SRC_RDRAND: u64 = 2;
+const RNG_SRC_RDSEED: u64 = 4;
+const RNG_SRC_WEAK: u64 = 8;
+const RNG_VIRTIO_BYTES: usize = 64;
+const RNG_SYSCALL_MAX: u64 = 256;
+
+static RNG_LOCK: AtomicBool = AtomicBool::new(false);
+static RNG_READY: AtomicBool = AtomicBool::new(false);
+static RNG_SOURCES: AtomicU64 = AtomicU64::new(0);
+static RNG_VIRTIO_IO: AtomicU64 = AtomicU64::new(0);
+static RNG_VIRTIO_PCI: AtomicU64 = AtomicU64::new(0); // bus<<16|dev<<8|func
+static RNG_VIRTIO_QSIZE: AtomicU64 = AtomicU64::new(0);
+static RNG_VIRTIO_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static RNG_RDRAND_OK: AtomicU64 = AtomicU64::new(0);
+static RNG_RDSEED_OK: AtomicU64 = AtomicU64::new(0);
+static RNG_RESEEDS: AtomicU64 = AtomicU64::new(0);
+static RNG_OUTPUTS: AtomicU64 = AtomicU64::new(0);
+static mut RNG_STATE: [u64; 4] = [0; 4];
+static mut RNG_AVAIL_IDX: u16 = 0;
+static mut RNG_USED_SEEN: u16 = 0;
+static mut RNG_DESC_BYTES: u64 = 0;
+static mut RNG_USED_OFF: u64 = 0;
+
+#[repr(C, align(4096))]
+struct RngQueue([u8; 8192]);
+static mut RNG_QUEUE: RngQueue = RngQueue([0; 8192]);
+static mut RNG_BUF: [u8; RNG_VIRTIO_BYTES] = [0; RNG_VIRTIO_BYTES];
+
+fn rng_mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+unsafe fn rng_absorb(value: u64, salt: u64) {
+    let state = ptr::addr_of_mut!(RNG_STATE);
+    for i in 0..4 {
+        let mixed = rng_mix64(
+            value
+                ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((*state)[i]).rotate_left(23 + i as u32 * 7),
+        );
+        (*state)[i] ^= mixed;
+    }
+    // Calentar: que el material recien absorbido se difunda por
+    // todo el estado antes de entregar el primer byte.
+    for _ in 0..8 {
+        rng_next_locked();
+    }
+}
+
+unsafe fn rng_next_locked() -> u64 {
+    let s = ptr::addr_of_mut!(RNG_STATE);
+    let result = ((*s)[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
+    let t = (*s)[1] << 17;
+    (*s)[2] ^= (*s)[0];
+    (*s)[3] ^= (*s)[1];
+    (*s)[1] ^= (*s)[2];
+    (*s)[0] ^= (*s)[3];
+    (*s)[2] ^= t;
+    (*s)[3] = (*s)[3].rotate_left(45);
+    result
+}
+
+unsafe fn cpuid_regs(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "mov {ebx:e}, ebx",
+        "pop rbx",
+        inout("eax") leaf => eax,
+        inlateout("ecx") subleaf => ecx,
+        ebx = out(reg) ebx,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    (eax, ebx, ecx, edx)
+}
+
+fn rng_cpu_features() -> (bool, bool) {
+    unsafe {
+        let (max_leaf, _, _, _) = cpuid_regs(0, 0);
+        let mut rdrand = false;
+        let mut rdseed = false;
+        if max_leaf >= 1 {
+            let (_, _, ecx, _) = cpuid_regs(1, 0);
+            rdrand = ecx & (1 << 30) != 0;
+        }
+        if max_leaf >= 7 {
+            let (_, ebx, _, _) = cpuid_regs(7, 0);
+            rdseed = ebx & (1 << 18) != 0;
+        }
+        (rdrand, rdseed)
+    }
+}
+
+unsafe fn rng_rdrand() -> Option<u64> {
+    // Guia de Intel: reintentar unas 10 veces si CF=0.
+    for _ in 0..10 {
+        let value: u64;
+        let ok: u8;
+        asm!(
+            "rdrand {value}",
+            "setc {ok}",
+            value = out(reg) value,
+            ok = out(reg_byte) ok,
+            options(nomem, nostack),
+        );
+        if ok != 0 {
+            return Some(value);
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+    None
+}
+
+unsafe fn rng_rdseed() -> Option<u64> {
+    // RDSEED puede fallar mas seguido bajo contencion: tope
+    // mayor pero acotado, nunca un bucle infinito en el nucleo.
+    for _ in 0..100 {
+        let value: u64;
+        let ok: u8;
+        asm!(
+            "rdseed {value}",
+            "setc {ok}",
+            value = out(reg) value,
+            ok = out(reg_byte) ok,
+            options(nomem, nostack),
+        );
+        if ok != 0 {
+            return Some(value);
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+    None
+}
+
+unsafe fn rng_rdtsc() -> u64 {
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdtsc",
+        out("eax") low,
+        out("edx") high,
+        options(nomem, nostack),
+    );
+    ((high as u64) << 32) | low as u64
+}
+
+// Abre virtio-rng legacy si existe. Silencioso a proposito:
+// puede correr dentro de la llamada 12 de un programa y ahi no
+// se imprime nada; el comando `rng` cuenta lo que quedo.
+unsafe fn rng_virtio_open() -> bool {
+    if RNG_VIRTIO_IO.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    let mut found: Option<(u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                if id & 0xFFFF == 0x1AF4 && (id >> 16) & 0xFFFF == 0x1005 {
+                    found = Some((bus, dev, func));
+                }
+            }
+        }
+    }
+    let (bus, dev, func) = match found {
+        Some(v) => v,
+        None => return false,
+    };
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0005); // E/S + DMA
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    if bar0 & 0x1 == 0 {
+        return false; // BAR de memoria: transporte moderno, despues
+    }
+    let io = (bar0 & !0x3) as u16;
+    outb(io + 0x12, 0x00);
+    outb(io + 0x12, 0x01); // ACKNOWLEDGE
+    outb(io + 0x12, 0x03); // + DRIVER
+    let _host_features = inl(io);
+    outl(io + 0x04, 0); // sin rasgos opcionales
+    outw(io + 0x0E, 0); // cola 0, la unica de virtio-rng
+    let qsize = inw(io + 0x0C) as u64;
+    // La cola estatica de 8192 bytes cubre hasta 128 entradas
+    // con el anillo usado alineado a pagina; mas que eso se
+    // declara no soportado en vez de desbordar memoria.
+    if qsize == 0 || qsize > 128 {
+        return false;
+    }
+    let desc_bytes = 16 * qsize;
+    let avail_bytes = 6 + 2 * qsize;
+    let used_off = (desc_bytes + avail_bytes + 4095) & !4095;
+    let queue = ptr::addr_of_mut!(RNG_QUEUE.0) as *mut u8;
+    ptr::write_bytes(queue, 0, 8192);
+    // Anillo disponible sin IRQ (bit 0): sondeo acotado.
+    ptr::write_volatile(queue.add(desc_bytes as usize) as *mut u16, 1);
+    RNG_DESC_BYTES = desc_bytes;
+    RNG_USED_OFF = used_off;
+    RNG_AVAIL_IDX = 0;
+    RNG_USED_SEEN = 0;
+    outl(io + 0x08, (queue as u64 >> 12) as u32);
+    outb(io + 0x12, 0x07); // ACK | DRIVER | DRIVER_OK
+    RNG_VIRTIO_PCI.store(
+        ((bus as u64) << 16) | ((dev as u64) << 8) | func as u64,
+        Ordering::Relaxed,
+    );
+    RNG_VIRTIO_QSIZE.store(qsize, Ordering::Relaxed);
+    RNG_VIRTIO_IO.store(io as u64, Ordering::Relaxed);
+    true
+}
+
+// Una peticion virtio-rng: el dispositivo llena RNG_BUF por DMA
+// y el anillo usado dice cuantos bytes de verdad escribio.
+unsafe fn rng_virtio_fill() -> Option<usize> {
+    let io = RNG_VIRTIO_IO.load(Ordering::Relaxed) as u16;
+    if io == 0 {
+        return None;
+    }
+    let qsize = RNG_VIRTIO_QSIZE.load(Ordering::Relaxed);
+    let queue = ptr::addr_of_mut!(RNG_QUEUE.0) as *mut u8;
+    let buf = ptr::addr_of_mut!(RNG_BUF) as *mut u8;
+    // Centinela: si el dispositivo no escribiera, se nota.
+    ptr::write_bytes(buf, 0xA5, RNG_VIRTIO_BYTES);
+    // Descriptor 0 unico: buffer entero, solo escritura (2).
+    ptr::write_volatile(queue as *mut u64, buf as u64);
+    ptr::write_volatile(queue.add(8) as *mut u32, RNG_VIRTIO_BYTES as u32);
+    ptr::write_volatile(queue.add(12) as *mut u16, 2);
+    ptr::write_volatile(queue.add(14) as *mut u16, 0);
+    let avail = queue.add(RNG_DESC_BYTES as usize);
+    let slot = (RNG_AVAIL_IDX as u64 % qsize) as usize;
+    ptr::write_volatile(avail.add(4 + 2 * slot) as *mut u16, 0);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    RNG_AVAIL_IDX = RNG_AVAIL_IDX.wrapping_add(1);
+    ptr::write_volatile(avail.add(2) as *mut u16, RNG_AVAIL_IDX);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    outw(io + 0x10, 0); // notify cola 0
+    let used = queue.add(RNG_USED_OFF as usize);
+    let mut spins: u64 = 0;
+    while ptr::read_volatile(used.add(2) as *const u16) == RNG_USED_SEEN
+        && spins < 50_000_000
+    {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    let used_idx = ptr::read_volatile(used.add(2) as *const u16);
+    if used_idx == RNG_USED_SEEN {
+        return None; // no respondio: sin inventar entropia
+    }
+    let entry = (RNG_USED_SEEN as u64 % qsize) as usize;
+    let len = ptr::read_volatile(used.add(4 + 8 * entry + 4) as *const u32) as usize;
+    RNG_USED_SEEN = used_idx;
+    if len == 0 || len > RNG_VIRTIO_BYTES {
+        return None;
+    }
+    RNG_VIRTIO_BYTES_TOTAL.fetch_add(len as u64, Ordering::Relaxed);
+    Some(len)
+}
+
+// Absorbe material fresco de todas las fuentes y devuelve la
+// mascara de las que de verdad aportaron en esta ronda.
+unsafe fn rng_reseed_locked() -> u64 {
+    let mut mask = 0u64;
+    if rng_virtio_open() {
+        if let Some(len) = rng_virtio_fill() {
+            let buf = ptr::addr_of!(RNG_BUF);
+            let mut i = 0usize;
+            while i < len {
+                let mut word = 0u64;
+                for j in 0..8 {
+                    if i + j < len {
+                        word |= ((*buf)[i + j] as u64) << (j * 8);
+                    }
+                }
+                rng_absorb(word, 0xA11CE + i as u64);
+                i += 8;
+            }
+            // Borrar el material crudo tras absorberlo.
+            ptr::write_bytes(ptr::addr_of_mut!(RNG_BUF) as *mut u8, 0, RNG_VIRTIO_BYTES);
+            mask |= RNG_SRC_VIRTIO;
+        }
+    }
+    let (has_rdrand, has_rdseed) = rng_cpu_features();
+    if has_rdseed {
+        for k in 0..4u64 {
+            if let Some(v) = rng_rdseed() {
+                rng_absorb(v, 0x5EED + k);
+                RNG_RDSEED_OK.fetch_add(1, Ordering::Relaxed);
+                mask |= RNG_SRC_RDSEED;
+            }
+        }
+    }
+    if has_rdrand {
+        for k in 0..4u64 {
+            if let Some(v) = rng_rdrand() {
+                rng_absorb(v, 0x12D12A + k);
+                RNG_RDRAND_OK.fetch_add(1, Ordering::Relaxed);
+                mask |= RNG_SRC_RDRAND;
+            }
+        }
+    }
+    // Mezcla debil siempre: ticks, TSC y RTC crudo empaquetado.
+    // El RTC puede leerse a medio actualizar; para mezclar da
+    // igual, no es la hora oficial de nadie.
+    let rtc = (cmos_read(0x00) as u64)
+        | ((cmos_read(0x02) as u64) << 8)
+        | ((cmos_read(0x04) as u64) << 16)
+        | ((cmos_read(0x07) as u64) << 24)
+        | ((cmos_read(0x08) as u64) << 32)
+        | ((cmos_read(0x09) as u64) << 40);
+    rng_absorb(APIC_TICKS.load(Ordering::Relaxed), 0x71C5);
+    rng_absorb(rng_rdtsc(), 0x75C);
+    rng_absorb(rtc, 0x27C);
+    mask |= RNG_SRC_WEAK;
+    RNG_SOURCES.fetch_or(mask, Ordering::Relaxed);
+    RNG_RESEEDS.fetch_add(1, Ordering::Relaxed);
+    mask
+}
+
+unsafe fn rng_lock() {
+    while RNG_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn rng_unlock() {
+    RNG_LOCK.store(false, Ordering::Release);
+}
+
+// Nucleo del servicio: re-siembra con material fresco y llena
+// el buffer. Devuelve la mascara de fuentes de esta entrega.
+unsafe fn rng_fill(out: *mut u8, len: usize) -> u64 {
+    rng_lock();
+    if !RNG_READY.load(Ordering::Relaxed) {
+        // Constantes nada-bajo-la-manga (digitos de pi en hex)
+        // como estado inicial antes de la primera siembra.
+        let state = ptr::addr_of_mut!(RNG_STATE);
+        (*state)[0] = 0x243F_6A88_85A3_08D3;
+        (*state)[1] = 0x1319_8A2E_0370_7344;
+        (*state)[2] = 0xA409_3822_299F_31D0;
+        (*state)[3] = 0x082E_FA98_EC4E_6C89;
+        RNG_READY.store(true, Ordering::Relaxed);
+    }
+    let mask = rng_reseed_locked();
+    let mut i = 0usize;
+    while i < len {
+        let word = rng_next_locked();
+        for j in 0..8 {
+            if i + j < len {
+                ptr::write_volatile(out.add(i + j), (word >> (j * 8)) as u8);
+            }
+        }
+        i += 8;
+    }
+    RNG_OUTPUTS.fetch_add(len as u64, Ordering::Relaxed);
+    rng_unlock();
+    mask
+}
+
+// Servicio interno para el nucleo (ASLR y uso general).
+unsafe fn rng_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    rng_fill(buf.as_mut_ptr(), 8);
+    u64::from_le_bytes(buf)
+}
+
+// Aleatorio acotado sin sesgo de modulo: rechazo de la cola
+// incompleta, como manda la estadistica y no la pereza.
+unsafe fn rng_below(bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0;
+    }
+    let zone = u64::MAX - (u64::MAX % bound) - 1;
+    loop {
+        let v = rng_u64();
+        if v <= zone {
+            return v % bound;
+        }
+    }
+}
+
+// Desplazamiento ASLR alineado a pagina dentro de `pages`
+// paginas: listo para que el cargador de programas lo sume a
+// la base cuando el mapa por proceso admita bases distintas
+// (hoy la base es fija, declarado en el comando `rng`).
+unsafe fn rng_aslr_offset(pages: u64) -> u64 {
+    rng_below(pages) * 4096
+}
+
+unsafe fn print_hex_bytes(buf: &[u8]) {
+    // Hex continuo sin prefijo por byte: 64 caracteres para 32
+    // bytes, legible y comparable entre llamadas a simple vista.
+    for &b in buf {
+        for nibble in [b >> 4, b & 0xF] {
+            let ch = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+            let c = [ch];
+            print(core::str::from_utf8_unchecked(&c));
+        }
+    }
+}
+
+unsafe fn report_rng() {
+    print("entropia del nucleo: virtio-rng + RDSEED/RDRAND si CPUID anuncia + ticks/TSC/RTC\n");
+    let strong_before = RNG_VIRTIO_BYTES_TOTAL.load(Ordering::Relaxed)
+        + RNG_RDRAND_OK.load(Ordering::Relaxed)
+        + RNG_RDSEED_OK.load(Ordering::Relaxed);
+    // Dos llamadas reales por la puerta int 0x80 (llamada 12),
+    // como las haria un programa: bytes distintos o no hay OK.
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    let got1 = syscall(12, first.as_mut_ptr() as u64, 32);
+    let got2 = syscall(12, second.as_mut_ptr() as u64, 32);
+    print("rng llamada 1 (32 bytes): ");
+    print_hex_bytes(&first);
+    print("\n");
+    print("rng llamada 2 (32 bytes): ");
+    print_hex_bytes(&second);
+    print("\n");
+    let distinct = first != second;
+    let nonzero = first.iter().any(|&b| b != 0) && second.iter().any(|&b| b != 0);
+    print("rng bytes distintos entre llamadas: ");
+    print(if distinct { "si" } else { "no" });
+    print(", devueltos ");
+    print_u64(got1);
+    print(" y ");
+    print_u64(got2);
+    print("\n");
+    // Limites de la llamada: longitud 0 o mayor de 256 y
+    // puntero nulo devuelven -22 sin tocar memoria.
+    let bad_zero = syscall(12, first.as_mut_ptr() as u64, 0);
+    let bad_big = syscall(12, first.as_mut_ptr() as u64, RNG_SYSCALL_MAX + 1);
+    let bad_null = syscall(12, 0, 16);
+    print("rng limites: longitud 0 devolvio ");
+    print_i64(bad_zero as i64);
+    print(", 257 devolvio ");
+    print_i64(bad_big as i64);
+    print(", nulo devolvio ");
+    print_i64(bad_null as i64);
+    print("\n");
+    // Servicio interno y desplazamiento ASLR de ejemplo.
+    let internal1 = rng_u64();
+    let internal2 = rng_u64();
+    print("rng interno u64: ");
+    print_hex(internal1, 16);
+    print(" y ");
+    print_hex(internal2, 16);
+    print("\n");
+    let offset = rng_aslr_offset(256);
+    print("rng desplazamiento ASLR ejemplo (256 paginas): ");
+    print_u64(offset);
+    print(" bytes, alineado a pagina: ");
+    print(if offset % 4096 == 0 { "si" } else { "no" });
+    print(" (servicio listo; la base de usuario aun es fija)\n");
+    // Fuentes que de verdad aportaron, con contadores.
+    let (has_rdrand, has_rdseed) = rng_cpu_features();
+    let io = RNG_VIRTIO_IO.load(Ordering::Relaxed);
+    if io != 0 {
+        let pci = RNG_VIRTIO_PCI.load(Ordering::Relaxed);
+        print("rng fuente virtio-rng legacy pci ");
+        print_u64(pci >> 16);
+        print(":");
+        print_u64((pci >> 8) & 0xFF);
+        print(".");
+        print_u64(pci & 0xFF);
+        print(" io ");
+        print_hex(io, 4);
+        print(" cola ");
+        print_u64(RNG_VIRTIO_QSIZE.load(Ordering::Relaxed));
+        print(" bytes DMA totales ");
+        print_u64(RNG_VIRTIO_BYTES_TOTAL.load(Ordering::Relaxed));
+        print("\n");
+    } else {
+        print("rng fuente virtio-rng: no encontrado en PCI\n");
+    }
+    print("rng fuente CPU: RDRAND ");
+    print(if has_rdrand { "anunciado" } else { "no anunciado" });
+    print(" exitos ");
+    print_u64(RNG_RDRAND_OK.load(Ordering::Relaxed));
+    print(", RDSEED ");
+    print(if has_rdseed { "anunciado" } else { "no anunciado" });
+    print(" exitos ");
+    print_u64(RNG_RDSEED_OK.load(Ordering::Relaxed));
+    print("\n");
+    print("rng mezcla debil ticks/TSC/RTC siempre; resiembras ");
+    print_u64(RNG_RESEEDS.load(Ordering::Relaxed));
+    print(" bytes entregados ");
+    print_u64(RNG_OUTPUTS.load(Ordering::Relaxed));
+    print("\n");
+    let strong_after = RNG_VIRTIO_BYTES_TOTAL.load(Ordering::Relaxed)
+        + RNG_RDRAND_OK.load(Ordering::Relaxed)
+        + RNG_RDSEED_OK.load(Ordering::Relaxed);
+    let strong = strong_after > strong_before;
+    if !strong {
+        print("rng calidad: SIN fuente fuerte en esta corrida, solo mezcla debil predecible; sin OK\n");
+    } else {
+        print("rng calidad: fuente fuerte presente y re-siembra en cada entrega\n");
+    }
+    if got1 == 32
+        && got2 == 32
+        && distinct
+        && nonzero
+        && bad_zero as i64 == -22
+        && bad_big as i64 == -22
+        && bad_null as i64 == -22
+        && internal1 != internal2
+        && offset % 4096 == 0
+        && offset < 256 * 4096
+        && strong
+    {
+        serial_write("CHASEOS_RUST_RNG_OK\n");
+    } else {
+        print("rng: alguna verificacion no paso, sin OK\n");
+    }
 }
 
 // ---------------- disco virtio-blk legacy (etapas 9a/9b) ----------------
@@ -11779,6 +12383,7 @@ unsafe fn report_init() {
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
     print("  usb xhci .................... comando usb (enumeracion EP0)\n");
     print("  syscall int 0x80 ............ comando syscall (escribir/ticks/version)\n");
+    print("  entropia virtio-rng/CPU ..... comando rng (llamada 12)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -11804,7 +12409,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng)\n");
     print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
@@ -11921,6 +12526,7 @@ unsafe fn print_help() {
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: PCI, anillos, ranura y enumeracion EP0\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
+    print("  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  smp       nucleos MADT y AP arrancados por INIT/SIPI\n");
@@ -12031,6 +12637,8 @@ unsafe fn execute(line: &[u8]) {
         report_usb();
     } else if eq(cmd, "syscall") || eq(cmd, "llamadas") {
         report_syscall();
+    } else if eq(cmd, "rng") || eq(cmd, "aleatorio") || eq(cmd, "entropia") {
+        report_rng();
     } else if eq(cmd, "usuario") || eq(cmd, "anillo3") {
         report_user();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
@@ -12043,7 +12651,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12s: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12u: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,\n");
         print("USB xHCI con enumeracion por EP0,\n");
