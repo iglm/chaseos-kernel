@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 4 (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 5 (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -11,7 +11,8 @@
 //! Drivers propios ya reales en esta etapa:
 //! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2,
 //! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
-//! asignador bump sobre RAM convencional, IDT propia probada con
+//! asignador bump sobre RAM convencional, GDT propia instalada
+//! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
 //! int3, y tareas cooperativas (sin preempcion todavia).
 //!
 //! Limites honestos: sin paginacion propia, sin disco/red/Wi-Fi,
@@ -491,6 +492,84 @@ unsafe fn test_allocator() {
     }
 }
 
+
+// ---------------- GDT propia (etapa 5, M-389) ----------------
+// Tres descriptores planos de anillo 0: nulo, codigo de 64 bits
+// (selector 0x08) y datos (selector 0x10). Se instala con lgdt
+// tras ExitBootServices y ANTES de la IDT, para que la puerta de
+// int3 use ya nuestro selector de codigo y no el del firmware.
+// Sin paginacion propia todavia: la de UEFI sigue activa y se
+// declara como limite honesto, no se disimula.
+
+#[repr(C, packed)]
+struct GdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+static mut GDT: [u64; 3] = [
+    0x0000_0000_0000_0000, // nulo, obligatorio
+    0x00AF_9A00_0000_FFFF, // codigo: presente, anillo 0, 64 bits (L=1)
+    0x00CF_9200_0000_FFFF, // datos: presente, anillo 0, lectura/escritura
+];
+
+global_asm!(
+    ".global chase_gdt_reload",
+    "chase_gdt_reload:",
+    "lgdt [rdi]",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "pop rax",
+    "push 0x08",
+    "push rax",
+    "retfq",
+);
+
+extern "sysv64" {
+    fn chase_gdt_reload(pointer: *const GdtPointer);
+}
+
+unsafe fn gdt_init() {
+    let pointer = GdtPointer {
+        limit: (core::mem::size_of::<[u64; 3]>() - 1) as u16,
+        base: ptr::addr_of!(GDT) as u64,
+    };
+    chase_gdt_reload(&pointer);
+}
+
+unsafe fn report_gdt() {
+    let mut gdtr = [0u8; 10];
+    asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack));
+    let limit = u16::from_le_bytes([gdtr[0], gdtr[1]]);
+    let base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap());
+    let cs: u16;
+    let ds: u16;
+    let ss: u16;
+    asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+    asm!("mov {0:x}, ds", out(reg) ds, options(nomem, nostack, preserves_flags));
+    asm!("mov {0:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
+    print("gdtr limite ");
+    print_u64(limit as u64);
+    print(" base ");
+    print_hex(base, 16);
+    print("\nselectores cs=");
+    print_hex(cs as u64, 4);
+    print(" ds=");
+    print_hex(ds as u64, 4);
+    print(" ss=");
+    print_hex(ss as u64, 4);
+    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 (planos, anillo 0)\n");
+    if limit == 23 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 {
+        serial_write("CHASEOS_RUST_GDT_OK\n");
+    } else {
+        print("GDT: FALLO de verificacion\n");
+    }
+}
+
 // ---------------- IDT propia, probada con int3 ----------------
 
 #[derive(Clone, Copy)]
@@ -689,6 +768,7 @@ unsafe fn report_init() {
     print("  consola GOP + serial COM1 ... ok\n");
     print("  teclado PS/2 ................ ok\n");
     print("  asignador de memoria ........ ok\n");
+    print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  IDT propia (int3) ........... ok\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
@@ -716,7 +796,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT\n");
     print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
     print("sin promesa falsa: Wi-Fi e impresoras llegan chip por chip\n");
 }
@@ -807,6 +887,7 @@ unsafe fn print_help() {
     print("  reloj     fecha y hora RTC\n");
     print("  drivers   drivers propios y siguientes\n");
     print("  tareas    planificador cooperativo\n");
+    print("  gdt       GDT propia y selectores vivos\n");
     print("  excepcion prueba IDT propia con int3\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -860,6 +941,8 @@ unsafe fn execute(line: &[u8]) {
         report_drivers();
     } else if eq(cmd, "tareas") {
         run_tasks();
+    } else if eq(cmd, "gdt") {
+        report_gdt();
     } else if eq(cmd, "excepcion") {
         let before = ptr::addr_of!(INT3_COUNT).read();
         let mut idtr = [0u8; 10];
@@ -885,7 +968,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 4: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 5: Rust no_std, cero crates,\n");
         print("sin Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -1078,9 +1161,10 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         };
         ARENA_USED = 0;
 
+        gdt_init();
         idt_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 4\n");
+        print("ChaseOS nucleo hibrido etapa 5\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();
