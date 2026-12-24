@@ -60,9 +60,10 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-455 | Num lock y scroll lock en teclado USB HID: LED combinados con caps en SET_REPORT y teclado numérico (dígitos con num, navegación sin num) | M-455 |
 | M-456 | Efecto de scroll lock en la terminal: congela el desplazamiento de la consola GOP, cuenta las líneas retenidas y el serial sigue completo | M-456 |
 | M-459 | Repetición en pantalla de las líneas retenidas al apagar scroll lock: buffer acotado con colores, repetición en orden verificada por el kernel | M-459 |
+| M-462 | Ratón HID USB como segundo dispositivo/puerto xHCI: enumeración boot (proto 2), endpoint de interrupción propio e informes persistentes dx/dy/botones demultiplexados del teclado | M-462 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
-escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
+escritura NVMe/AHCI, TLS, USB bulk y hubs, gráfico
 liviano, IRQ de disco/red, planificación en los AP y Wi-Fi chip
 por chip. El
 detalle etapa por etapa, con medidas y límites, sigue abajo y en
@@ -982,6 +983,31 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   comandos largos, sin hubs ni ratón HID, memoria DMA retenida
   hasta apagar, sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m459-usb-hid-scroll-replay-2026-12-24.log`.
+- **Ratón HID USB persistente** (M-462, marcador
+  `CHASEOS_RUST_USB_MOUSE_OK`): tras verificar el teclado, el
+  comando `usb` busca un segundo dispositivo en otro puerto
+  raíz y, si es ratón boot (clase 3, proto 2), lo enumera
+  sobre el mismo controlador con ranura, EP0, contextos y
+  endpoint de interrupción propios; si no hay segundo
+  dispositivo o no es ratón boot, lo declara y el teclado
+  sigue. Los informes boot (botones, dx, dy firmados) se
+  demultiplexan por la dirección del TRB pendiente, tanto en
+  el sondeo de la terminal como en la espera del SET_REPORT
+  de luces, y se acumulan sin tocar todavía el cursor GOP.
+  En QEMU: puerto 6, ranura 2, endpoint 0x81 DCI 3, 4
+  informes, dx total 30, dy total 30, botones vistos 1,
+  0 errores, con el teclado entregando 85 teclas, 0 errores,
+  8 LED código 1 y 179 interrupciones xHCI con 0 ajenas.
+  Suite: 78 marcadores derivados, 77 exigibles en QEMU y
+  1 exento ath9k; la corrida de cierre usó el ensanche
+  declarado `CHASEOS_TICKS_MIN=300` por carga del anfitrión
+  (mediciones de calibración de 376–689 ticks/s con todos
+  los marcadores presentes en los intentos previos).
+  Límites honestos: un solo ratón boot en puerto raíz, sin
+  hubs, el ratón aún no mueve el cursor GOP, un solo informe
+  buffered durante comandos largos, memoria DMA retenida
+  hasta apagar, sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m462-usb-mouse-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

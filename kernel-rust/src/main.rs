@@ -14556,6 +14556,30 @@ static mut USB_HID_PORT_GONE: bool = false;
 // el tick de la primera repeticion; un informe donde ya no
 // esta la apaga. El sondeo la emite al vencer el plazo aunque
 // no llegue informe nuevo (la terminal despierta cada tick).
+// M-462: raton HID USB como segundo dispositivo/puerto sobre
+// el mismo controlador y anillo de eventos del teclado. Su
+// informe boot (botones, dx, dy firmados) se demultiplexa por
+// la direccion del TRB pendiente, igual en el sondeo de la
+// terminal que en la espera del SET_REPORT de luces, y se
+// acumula sin tocar todavia el cursor GOP (eso va despues de
+// verificar que los informes llegan de verdad).
+static mut USB_MOUSE_ACTIVE: bool = false;
+static mut USB_MOUSE_PORT: u32 = 0;
+static mut USB_MOUSE_SLOT: u32 = 0;
+static mut USB_MOUSE_DCI: u32 = 0;
+static mut USB_MOUSE_RING: *mut u8 = ptr::null_mut();
+static mut USB_MOUSE_IDX: usize = 0;
+static mut USB_MOUSE_CYCLE: u32 = 1;
+static mut USB_MOUSE_BUF: *mut u8 = ptr::null_mut();
+static mut USB_MOUSE_REPORT_LEN: u32 = 4;
+static mut USB_MOUSE_PENDING: bool = false;
+static mut USB_MOUSE_PENDING_TRB: u64 = 0;
+static mut USB_MOUSE_REPORTS: u64 = 0;
+static mut USB_MOUSE_DX_TOTAL: i64 = 0;
+static mut USB_MOUSE_DY_TOTAL: i64 = 0;
+static mut USB_MOUSE_BUTTONS: u8 = 0;
+static mut USB_MOUSE_BUTTONS_SEEN: u8 = 0;
+static mut USB_MOUSE_ERRORS: u64 = 0;
 static mut USB_HID_REPEAT_CODE: u8 = 0;
 static mut USB_HID_REPEAT_MODIFIERS: u8 = 0;
 static mut USB_HID_REPEAT_NEXT_TICK: u64 = 0;
@@ -14816,6 +14840,55 @@ unsafe fn usb_hid_enqueue() {
     xhci_w32(USB_HID_DOORBELL + (USB_HID_SLOT as u64) * 4, USB_HID_DCI);
 }
 
+unsafe fn usb_mouse_enqueue() {
+    if USB_MOUSE_IDX >= 63 {
+        xhci_trb_write(
+            USB_MOUSE_RING,
+            63,
+            USB_MOUSE_RING as u64,
+            0,
+            (6 << 10) | (1 << 1) | USB_MOUSE_CYCLE,
+        );
+        USB_MOUSE_IDX = 0;
+        USB_MOUSE_CYCLE ^= 1;
+    }
+    ptr::write_bytes(USB_MOUSE_BUF, 0, 64);
+    USB_MOUSE_PENDING_TRB = USB_MOUSE_RING as u64 + (USB_MOUSE_IDX as u64) * 16;
+    xhci_trb_write(
+        USB_MOUSE_RING,
+        USB_MOUSE_IDX,
+        USB_MOUSE_BUF as u64,
+        USB_MOUSE_REPORT_LEN,
+        (1 << 10) | (1 << 5) | USB_MOUSE_CYCLE,
+    );
+    USB_MOUSE_IDX += 1;
+    USB_MOUSE_PENDING = true;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    xhci_w32(USB_HID_DOORBELL + (USB_MOUSE_SLOT as u64) * 4, USB_MOUSE_DCI);
+}
+
+// Consume un informe boot de raton ya completado y encola el
+// siguiente. Un informe malo se cuenta y apaga solo el raton
+// (declarado en el segundo `usb`), sin tumbar el teclado.
+unsafe fn usb_mouse_handle(code: u32, residual: u32) {
+    USB_MOUSE_PENDING = false;
+    let got = USB_MOUSE_REPORT_LEN.saturating_sub(residual);
+    if (code != 1 && code != 13) || got < 3 {
+        USB_MOUSE_ERRORS += 1;
+        USB_MOUSE_ACTIVE = false;
+        return;
+    }
+    let buttons = ptr::read_volatile(USB_MOUSE_BUF) & 0x07;
+    let dx = ptr::read_volatile(USB_MOUSE_BUF.add(1)) as i8 as i64;
+    let dy = ptr::read_volatile(USB_MOUSE_BUF.add(2)) as i8 as i64;
+    USB_MOUSE_BUTTONS = buttons;
+    USB_MOUSE_BUTTONS_SEEN |= buttons;
+    USB_MOUSE_DX_TOTAL += dx;
+    USB_MOUSE_DY_TOTAL += dy;
+    USB_MOUSE_REPORTS += 1;
+    usb_mouse_enqueue();
+}
+
 unsafe fn usb_hid_translate(code: u8, modifiers: u8) -> Option<u8> {
     let shift = modifiers & 0x22 != 0; // shift izquierdo/derecho
     let ctrl = modifiers & 0x11 != 0; // ctrl izquierdo/derecho
@@ -14993,6 +15066,16 @@ unsafe fn usb_hid_set_led() {
             USB_HID_PORT_GONE = true;
             continue;
         }
+        if kind == 32
+            && USB_MOUSE_ACTIVE
+            && USB_MOUSE_PENDING
+            && param == USB_MOUSE_PENDING_TRB
+        {
+            // M-462: un informe de raton puede completar
+            // mientras se espera el estado del SET_REPORT.
+            usb_mouse_handle(code, status & 0x00FF_FFFF);
+            continue;
+        }
         if kind == 32 && param == status_addr {
             if code == 1 {
                 USB_HID_LED_OK += 1;
@@ -15105,6 +15188,17 @@ unsafe fn usb_hid_poll() {
             print(", teclado USB apagado; repite usb para re-enumerar\n");
             print_prompt();
             return;
+        }
+        if kind == 32
+            && USB_MOUSE_ACTIVE
+            && USB_MOUSE_PENDING
+            && param == USB_MOUSE_PENDING_TRB
+        {
+            usb_mouse_handle(code, status & 0x00FF_FFFF);
+            if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+                xhci_w32(USB_HID_RUNTIME + 0x20, 0b10);
+            }
+            continue;
         }
         if kind != 32 || !USB_HID_PENDING || param != USB_HID_PENDING_TRB {
             USB_HID_ERRORS += 1;
@@ -15371,6 +15465,395 @@ unsafe fn xhci_relocate_bar(
     Some(chosen)
 }
 
+// M-462: enumera el raton HID boot (clase 3, proto 2) que este
+// en otro puerto raiz distinto al del teclado, sobre el mismo
+// controlador: comparte anillos de comandos/eventos, pero tiene
+// ranura, EP0, contextos y anillo de interrupcion propios. Al
+// verificar deja un TRB de informe encolado y el estado
+// persistente armado; el sondeo de la terminal lo demultiplexa
+// por la direccion del TRB. Sin segundo dispositivo, o si no es
+// raton boot, se declara y devuelve false sin tumbar el teclado
+// (su ranura/EP0 se restauran siempre al salir).
+#[allow(clippy::too_many_arguments)]
+unsafe fn usb_mouse_enumerate(
+    xhci: &mut Xhci,
+    op: u64,
+    max_ports: u32,
+    first_port: u32,
+    ctx_size: u64,
+    dcbaa: *mut u8,
+    slots_en: u32,
+    buffer: *mut u8,
+    ep0_ring: *mut u8,
+    hid_ring: *mut u8,
+    hid_buf: *mut u8,
+    dev_ctx: *mut u8,
+    input_ctx: *mut u8,
+) -> bool {
+    // Guardar el estado del teclado para restaurarlo al salir.
+    let saved_slot = xhci.slot;
+    let saved_ep0_ring = xhci.ep0_ring;
+    let saved_ep0_idx = xhci.ep0_idx;
+    let saved_ep0_cycle = xhci.ep0_cycle;
+    let restore = |xhci: &mut Xhci| {
+        xhci.slot = saved_slot;
+        xhci.ep0_ring = saved_ep0_ring;
+        xhci.ep0_idx = saved_ep0_idx;
+        xhci.ep0_cycle = saved_ep0_cycle;
+    };
+
+    // Segundo puerto conectado, distinto al del teclado.
+    let mut port: u32 = 0;
+    for p in 1..=max_ports {
+        if p == first_port {
+            continue;
+        }
+        let portsc = xhci_r32(op + 0x400 + ((p as u64) - 1) * 0x10);
+        if portsc & 1 != 0 {
+            port = p;
+            break;
+        }
+    }
+    if port == 0 {
+        print("usb raton: sin segundo dispositivo en otro puerto, solo teclado\\n");
+        return false;
+    }
+    let port_addr = op + 0x400 + ((port as u64) - 1) * 0x10;
+    let mut portsc = xhci_r32(port_addr);
+    if portsc & (1 << 9) == 0 {
+        xhci_w32(port_addr, portsc | (1 << 9));
+        let _ = xhci_wait_reg(port_addr, 1 << 9, 1 << 9);
+        portsc = xhci_r32(port_addr);
+    }
+    xhci_w32(port_addr, (portsc & (1 << 9)) | (1 << 4));
+    let mut reset_ok = xhci_wait_reg(port_addr, (1 << 21) | (1 << 1), (1 << 21) | (1 << 1));
+    portsc = xhci_r32(port_addr);
+    if !reset_ok && portsc & 1 != 0 && portsc & (1 << 1) == 0 {
+        xhci_w32(port_addr, (portsc & (1 << 9)) | (1u32 << 31));
+        reset_ok = xhci_wait_reg(port_addr, 1 << 1, 1 << 1);
+        portsc = xhci_r32(port_addr);
+    }
+    xhci_w32(port_addr, (portsc & (1 << 9)) | 0x00FE_0000);
+    portsc = xhci_r32(port_addr);
+    let speed = (portsc >> 10) & 0xF;
+    print("usb raton puerto ");
+    print_u64(port as u64);
+    print(" velocidad ");
+    print(match speed {
+        1 => "FS",
+        2 => "LS",
+        3 => "HS",
+        4 => "SS",
+        _ => "desconocida",
+    });
+    print(" habilitado ");
+    print(if portsc & 3 == 3 { "si" } else { "no" });
+    print("\\n");
+    if !reset_ok || portsc & 3 != 3 || speed == 0 || speed > 5 {
+        print("usb raton: reset no habilito el segundo dispositivo, solo teclado\\n");
+        return false;
+    }
+
+    let (code, slot) = match xhci.command(0, 9 << 10) {
+        Some(v) => v,
+        None => {
+            print("usb raton enable slot: sin evento, solo teclado\\n");
+            return false;
+        }
+    };
+    if code != 1 || slot == 0 || slot > slots_en || slot == saved_slot {
+        print("usb raton enable slot no verifico, solo teclado\\n");
+        return false;
+    }
+    xhci.slot = slot;
+    xhci.ep0_ring = ep0_ring;
+    xhci.ep0_idx = 0;
+    xhci.ep0_cycle = 1;
+    ptr::write_volatile(dcbaa.add((slot as usize) * 8) as *mut u64, dev_ctx as u64);
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    let initial_mps: u32 = match speed {
+        3 => 64,
+        4 | 5 => 512,
+        _ => 8,
+    };
+    ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+    ptr::write_volatile(input_ctx as *mut u32, 0);
+    ptr::write_volatile(input_ctx.add(4) as *mut u32, 0b11);
+    let slot_ctx = input_ctx.add(ctx_size as usize);
+    ptr::write_volatile(slot_ctx as *mut u32, (1 << 27) | (speed << 20));
+    ptr::write_volatile(slot_ctx.add(4) as *mut u32, port << 16);
+    let ep0_ctx = input_ctx.add((2 * ctx_size) as usize);
+    ptr::write_volatile(ep0_ctx.add(4) as *mut u32, (3 << 1) | (4 << 3) | (initial_mps << 16));
+    ptr::write_volatile(ep0_ctx.add(8) as *mut u64, (ep0_ring as u64) | 1);
+    ptr::write_volatile(ep0_ctx.add(16) as *mut u32, 8);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let (code, cmd_slot) = match xhci.command(input_ctx as u64, (11 << 10) | (slot << 24)) {
+        Some(v) => v,
+        None => {
+            print("usb raton address device: sin evento, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    let dev_slot_dw3 = ptr::read_volatile(dev_ctx.add(12) as *const u32);
+    let address = dev_slot_dw3 & 0xFF;
+    let slot_state = dev_slot_dw3 >> 27;
+    if code != 1 || cmd_slot != slot || address == 0 || slot_state != 2 {
+        print("usb raton address device no verifico, solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+
+    let byte = |i: usize| ptr::read_volatile(buffer.add(i));
+    let word = |i: usize| (byte(i) as u32) | ((byte(i + 1) as u32) << 8);
+    ptr::write_bytes(buffer, 0, 512);
+    let setup = [0x80, 6, 0, 1, 0, 0, 18, 0];
+    let (code, residual) = match xhci.control_transfer(setup, buffer, 18, true, true) {
+        Some(v) => v,
+        None => {
+            print("usb raton descriptor dispositivo: sin evento, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    if (code != 1 && code != 13)
+        || 18u32.saturating_sub(residual) < 18
+        || byte(0) != 18
+        || byte(1) != 1
+        || word(8) == 0
+        || word(10) == 0
+        || byte(17) == 0
+    {
+        print("usb raton descriptor dispositivo no verifico, solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+    let vendor = word(8);
+    let product = word(10);
+    let real_mps: u32 = if speed >= 4 {
+        1u32 << core::cmp::min(byte(7) as u32, 10)
+    } else {
+        byte(7) as u32
+    };
+    if real_mps != 0 && real_mps != initial_mps {
+        ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+        ptr::write_volatile(input_ctx.add(4) as *mut u32, 0b10);
+        let dev_ep0 = dev_ctx.add(ctx_size as usize);
+        let in_ep0 = input_ctx.add((2 * ctx_size) as usize);
+        for i in 0..(ctx_size as usize / 4) {
+            let v = ptr::read_volatile(dev_ep0.add(i * 4) as *const u32);
+            ptr::write_volatile(in_ep0.add(i * 4) as *mut u32, v);
+        }
+        let dw1 = ptr::read_volatile(in_ep0.add(4) as *const u32);
+        ptr::write_volatile(in_ep0.add(4) as *mut u32, (dw1 & 0x0000_FFFF) | (real_mps << 16));
+        core::sync::atomic::fence(Ordering::SeqCst);
+        match xhci.command(input_ctx as u64, (13 << 10) | (slot << 24)) {
+            Some((1, _)) => {}
+            _ => {
+                print("usb raton evaluate context no verifico, solo teclado\\n");
+                restore(xhci);
+                return false;
+            }
+        }
+    }
+
+    ptr::write_bytes(buffer, 0, 512);
+    let setup = [0x80, 6, 0, 2, 0, 0, 9, 0];
+    let (code, residual) = match xhci.control_transfer(setup, buffer, 9, true, true) {
+        Some(v) => v,
+        None => {
+            print("usb raton descriptor configuracion: sin evento, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    let total = word(2);
+    if (code != 1 && code != 13)
+        || 9u32.saturating_sub(residual) < 9
+        || byte(0) != 9
+        || byte(1) != 2
+        || total < 9
+        || total > 512
+        || byte(4) == 0
+    {
+        print("usb raton descriptor configuracion corto no verifico, solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+    let config_value = byte(5);
+    ptr::write_bytes(buffer, 0, 512);
+    let setup = [0x80, 6, 0, 2, 0, 0, (total & 0xFF) as u8, (total >> 8) as u8];
+    let (code, residual) = match xhci.control_transfer(setup, buffer, total as u16, true, true) {
+        Some(v) => v,
+        None => {
+            print("usb raton descriptor configuracion entero: sin evento, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    if (code != 1 && code != 13) || total.saturating_sub(residual) < total {
+        print("usb raton descriptor configuracion entero no verifico, solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+    let mut off: usize = 0;
+    let mut iface: Option<(u8, u8, u8)> = None;
+    let mut iface_num: u8 = 0;
+    let mut hid_ep: Option<(u8, u16, u8)> = None;
+    while off + 2 <= total as usize {
+        let len = byte(off) as usize;
+        let kind = byte(off + 1);
+        if len < 2 || off + len > total as usize {
+            break;
+        }
+        if kind == 4 && len >= 9 && byte(off + 3) == 0 && iface.is_none() {
+            iface = Some((byte(off + 5), byte(off + 6), byte(off + 7)));
+            iface_num = byte(off + 2);
+        }
+        if kind == 5 && len >= 7 && hid_ep.is_none() {
+            let addr = byte(off + 2);
+            let attr = byte(off + 3);
+            if addr & 0x80 != 0 && attr & 0x03 == 0x03 {
+                hid_ep = Some((addr, word(off + 4) as u16, byte(off + 6)));
+            }
+        }
+        off += len;
+    }
+    let (iface_class, _iface_sub, iface_proto) = match iface {
+        Some(v) => v,
+        None => {
+            print("usb raton configuracion sin interfaz legible, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    print("usb raton descriptor configuracion total ");
+    print_u64(total as u64);
+    print(" interfaz0 clase ");
+    print_u64(iface_class as u64);
+    print(" proto ");
+    print_u64(iface_proto as u64);
+    print(" vendedor ");
+    print_hex(vendor as u64, 4);
+    print(" producto ");
+    print_hex(product as u64, 4);
+    print("\\n");
+    if iface_class != 3 || iface_proto != 2 {
+        print("usb segundo dispositivo no es raton boot (proto 2), solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+    let setup = [0x00, 9, config_value, 0, 0, 0, 0, 0];
+    match xhci.control_transfer(setup, buffer, 0, false, false) {
+        Some((1, _)) => {}
+        _ => {
+            print("usb raton set configuration no verifico, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    }
+    let (ep_addr, ep_mps, ep_interval) = match hid_ep {
+        Some(v) => v,
+        None => {
+            print("usb raton sin endpoint de interrupcion IN, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    };
+    let ep_num = (ep_addr & 0x0F) as u32;
+    let dci = ep_num * 2 + 1;
+    if ep_num == 0 || ep_mps < 3 || ep_mps > 64 || ep_interval == 0 {
+        print("usb raton endpoint invalido, solo teclado\\n");
+        restore(xhci);
+        return false;
+    }
+    let period_us: u32 = if speed >= 3 {
+        125u32 << core::cmp::min(ep_interval.saturating_sub(1), 15) as u32
+    } else {
+        ep_interval as u32 * 1000
+    };
+    let mut xhci_interval: u32 = 0;
+    while xhci_interval < 15 && 125u32 << xhci_interval < period_us {
+        xhci_interval += 1;
+    }
+    print("usb raton endpoint interrupcion IN ");
+    print_hex(ep_addr as u64, 2);
+    print(" dci ");
+    print_u64(dci as u64);
+    print(" paquete ");
+    print_u64(ep_mps as u64);
+    print(" intervalo xhci ");
+    print_u64(xhci_interval as u64);
+    print("\\n");
+    ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+    ptr::write_volatile(input_ctx as *mut u32, 0);
+    ptr::write_volatile(input_ctx.add(4) as *mut u32, (1u32 << 0) | (1u32 << dci));
+    let in_slot = input_ctx.add(ctx_size as usize);
+    for i in 0..(ctx_size as usize / 4) {
+        let v = ptr::read_volatile(dev_ctx.add(i * 4) as *const u32);
+        ptr::write_volatile(in_slot.add(i * 4) as *mut u32, v);
+    }
+    let slot_dw0 = ptr::read_volatile(in_slot as *const u32);
+    ptr::write_volatile(in_slot as *mut u32, (slot_dw0 & 0x07FF_FFFF) | (dci << 27));
+    let ep_ctx = input_ctx.add(((dci + 1) as u64 * ctx_size) as usize);
+    ptr::write_volatile(ep_ctx as *mut u32, xhci_interval << 16);
+    ptr::write_volatile(ep_ctx.add(4) as *mut u32, (3 << 1) | (7 << 3) | ((ep_mps as u32) << 16));
+    ptr::write_volatile(ep_ctx.add(8) as *mut u64, (hid_ring as u64) | 1);
+    ptr::write_volatile(ep_ctx.add(16) as *mut u32, (ep_mps as u32) | ((ep_mps as u32) << 16));
+    core::sync::atomic::fence(Ordering::SeqCst);
+    match xhci.command(input_ctx as u64, (12 << 10) | (slot << 24)) {
+        Some((1, s)) if s == slot => {}
+        _ => {
+            print("usb raton configure endpoint no verifico, solo teclado\\n");
+            restore(xhci);
+            return false;
+        }
+    }
+    for (req, nombre) in [(0x0Au8, "set_idle"), (0x0Bu8, "set_protocol boot")] {
+        let setup = [0x21, req, 0, 0, iface_num, 0, 0, 0];
+        match xhci.control_transfer(setup, buffer, 0, false, false) {
+            Some((1, _)) => {}
+            _ => {
+                print("usb raton ");
+                print(nombre);
+                print(" no verifico, solo teclado\\n");
+                restore(xhci);
+                return false;
+            }
+        }
+    }
+    // Estado persistente: primer informe encolado de una. El
+    // timbre compartido se anota aqui porque el guardado del
+    // teclado todavia no ocurrio en este punto del comando.
+    USB_HID_DOORBELL = xhci.doorbell;
+    USB_MOUSE_PORT = port;
+    USB_MOUSE_SLOT = slot;
+    USB_MOUSE_DCI = dci;
+    USB_MOUSE_RING = hid_ring;
+    USB_MOUSE_IDX = 0;
+    USB_MOUSE_CYCLE = 1;
+    USB_MOUSE_BUF = hid_buf;
+    USB_MOUSE_REPORT_LEN = core::cmp::min(ep_mps as u32, 8);
+    USB_MOUSE_REPORTS = 0;
+    USB_MOUSE_DX_TOTAL = 0;
+    USB_MOUSE_DY_TOTAL = 0;
+    USB_MOUSE_BUTTONS = 0;
+    USB_MOUSE_BUTTONS_SEEN = 0;
+    USB_MOUSE_ERRORS = 0;
+    USB_MOUSE_ACTIVE = true;
+    usb_mouse_enqueue();
+    print("usb raton hid persistente: puerto ");
+    print_u64(port as u64);
+    print(" ranura ");
+    print_u64(slot as u64);
+    print(" direccion ");
+    print_u64(address as u64);
+    print(", informe boot encolado (mueve el raton y repite usb)\\n");
+    restore(xhci);
+    true
+}
+
 unsafe fn report_usb() {
     // M-451: con el teclado USB ya vivo en la terminal, repetir
     // `usb` informa estado; re-enumerar encima pisaria el estado
@@ -15430,6 +15913,32 @@ unsafe fn report_usb() {
         print("\n");
         if SCROLL_REPLAY_VERIFIED && SCROLL_REPLAYED_LINES >= 2 && !USB_HID_SCROLL {
             serial_write("CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK\n");
+        }
+        // M-462: estado del raton USB persistente.
+        if USB_MOUSE_ACTIVE || USB_MOUSE_REPORTS > 0 {
+            print("usb raton hid persistente: puerto ");
+            print_u64(USB_MOUSE_PORT as u64);
+            print(" ranura ");
+            print_u64(USB_MOUSE_SLOT as u64);
+            print(", informes ");
+            print_u64(USB_MOUSE_REPORTS);
+            print(", dx total ");
+            print_i64(USB_MOUSE_DX_TOTAL);
+            print(", dy total ");
+            print_i64(USB_MOUSE_DY_TOTAL);
+            print(", botones vistos ");
+            print_u64(USB_MOUSE_BUTTONS_SEEN as u64);
+            print(", errores ");
+            print_u64(USB_MOUSE_ERRORS);
+            print("\n");
+            if USB_MOUSE_REPORTS >= 2
+                && (USB_MOUSE_DX_TOTAL != 0 || USB_MOUSE_DY_TOTAL != 0)
+                && USB_MOUSE_ERRORS == 0
+            {
+                serial_write("CHASEOS_RUST_USB_MOUSE_OK\n");
+            }
+        } else {
+            print("usb raton hid: sin segundo dispositivo raton boot enumerado\n");
         }
         print("usb hid repeticion automatica: ");
         print_u64(USB_HID_REPEATS);
@@ -15668,6 +16177,12 @@ unsafe fn report_usb() {
         // M-449: anillo y bufer del endpoint de interrupcion HID.
         let hid_ring = arena_alloc(64 * 16, 64);
         let hid_buf = arena_alloc(64, 64);
+        // M-462: DMA propio del segundo dispositivo (raton).
+        let mouse_ep0_ring = arena_alloc(64 * 16, 64);
+        let mouse_ring = arena_alloc(64 * 16, 64);
+        let mouse_buf = arena_alloc(64, 64);
+        let mouse_dev_ctx = arena_alloc(32 * ctx_size, 64);
+        let mouse_input_ctx = arena_alloc(33 * ctx_size, 64);
         let dev_ctx = arena_alloc(32 * ctx_size, 64);
         let input_ctx = arena_alloc(33 * ctx_size, 64);
         let buffer = arena_alloc(512, 64);
@@ -15679,6 +16194,11 @@ unsafe fn report_usb() {
             && !ep0_ring.is_null()
             && !hid_ring.is_null()
             && !hid_buf.is_null()
+            && !mouse_ep0_ring.is_null()
+            && !mouse_ring.is_null()
+            && !mouse_buf.is_null()
+            && !mouse_dev_ctx.is_null()
+            && !mouse_input_ctx.is_null()
             && !dev_ctx.is_null()
             && !input_ctx.is_null()
             && !buffer.is_null();
@@ -15717,6 +16237,11 @@ unsafe fn report_usb() {
         ptr::write_bytes(ep0_ring, 0, 64 * 16);
         ptr::write_bytes(hid_ring, 0, 64 * 16);
         ptr::write_bytes(hid_buf, 0, 64);
+        ptr::write_bytes(mouse_ep0_ring, 0, 64 * 16);
+        ptr::write_bytes(mouse_ring, 0, 64 * 16);
+        ptr::write_bytes(mouse_buf, 0, 64);
+        ptr::write_bytes(mouse_dev_ctx, 0, (32 * ctx_size) as usize);
+        ptr::write_bytes(mouse_input_ctx, 0, (33 * ctx_size) as usize);
         ptr::write_bytes(dev_ctx, 0, (32 * ctx_size) as usize);
         ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
         ptr::write_bytes(buffer, 0, 512);
@@ -15727,6 +16252,8 @@ unsafe fn report_usb() {
         xhci_trb_write(cmd_ring, 63, cmd_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
         xhci_trb_write(ep0_ring, 63, ep0_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
         xhci_trb_write(hid_ring, 63, hid_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+        xhci_trb_write(mouse_ep0_ring, 63, mouse_ep0_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+        xhci_trb_write(mouse_ring, 63, mouse_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
         // ERST: un segmento, el anillo de eventos entero.
         ptr::write_volatile(erst as *mut u64, evt_ring as u64);
         ptr::write_volatile(erst.add(8) as *mut u32, 64);
@@ -16325,6 +16852,25 @@ unsafe fn report_usb() {
         print(" modificadores ");
         print_hex(modificadores as u64, 2);
         print(" (informe real por interrupcion)\n");
+        // M-462: segundo dispositivo (raton boot) en otro
+        // puerto raiz, sobre el mismo controlador/anillos de
+        // comandos y eventos. Su fallo no tumba el teclado:
+        // se declara y el teclado sigue persistente.
+        let _mouse_ok = usb_mouse_enumerate(
+            &mut xhci,
+            op,
+            max_ports,
+            port,
+            ctx_size,
+            dcbaa,
+            slots_en,
+            buffer,
+            mouse_ep0_ring,
+            mouse_ring,
+            mouse_buf,
+            mouse_dev_ctx,
+            mouse_input_ctx,
+        );
         // M-451: el estado queda vivo para la terminal. Se guarda
         // todo lo que el sondeo necesita (anillos, indices, ciclos,
         // ranura, DCI) y el informe actual como "anterior" para

@@ -456,6 +456,19 @@ aplique, prueba en hardware real declarada como tal.
    derivados, 76 exigibles, 1 exento ath9k. Límites: tope de
    64 líneas por episodio, sin hubs ni ratón HID. Evidencia
    `evidencia/prueba-qemu-m459-usb-hid-scroll-replay-2026-12-24.log`.
+6q. ✅ M-462 ratón HID USB segundo dispositivo/puerto
+   (2026-12-24): enumeración boot proto 2 sobre el mismo
+   xHCI (ranura/EP0/contextos/endpoint propios), informes
+   persistentes demultiplexados por TRB en sondeo y en la
+   espera del SET_REPORT; sin segundo dispositivo se declara
+   y el teclado sigue. En QEMU: puerto 6, ranura 2, 4
+   informes, dx 30, dy 30, botones vistos 1, 0 errores,
+   85 teclas, 179 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_MOUSE_OK`. Suite: 78 derivados, 77
+   exigibles, 1 exento ath9k (cierre con ensanche declarado
+   de calibración por carga). Límites: sin hubs, el ratón
+   aún no mueve el cursor GOP. Evidencia
+   `evidencia/prueba-qemu-m462-usb-mouse-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
