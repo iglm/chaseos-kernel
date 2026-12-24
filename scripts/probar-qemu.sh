@@ -64,6 +64,13 @@ done
 # LEEME.TXT en el 3. La marca de la etapa 9a vive en el area de
 # codigo de arranque (desplazamiento 62). El kernel solo declara
 # OK si todo vuelve por DMA real y el contenido verifica.
+# Etapa 12u (M-442): la misma imagen lleva el programa CHX1
+# PROG.CHX en los clusters 12 -> 15 (no contiguos y cruzando un
+# cluster, para probar que el cargador sigue la cadena), un
+# MALO.CHX con magic falso y un GRANDE.CHX con codigo
+# sobredimensionado: los dos deben rechazarse limpios. Van en
+# clusters altos (10/11/12->15) para dejar libres el 4 y el 6
+# que la escritura FAT acotada (fatw) crea y reescribe.
 python3 - "$TMP/disco.img" <<'PY'
 import struct, sys
 img = bytearray(16 * 1024 * 1024)
@@ -102,9 +109,59 @@ while len(hola) < 1500:
     hola += b"fin del archivo de prueba etapa 9b. "
 hola = bytes(hola[:1500])
 leeme = b"ChaseOS kernel etapa 9b: FAT16 solo lectura sobre virtio-blk.\n"
+# Programa CHX1 de la etapa 12u, ensamblado a mano aqui mismo
+# (sin nasm en la maquina ni en CI; verificado con objdump al
+# crearlo): entrada declarada en 16, con ud2 en el 0 para que
+# ignorar la entrada mate el programa con 132. Escribe el
+# mensaje de su segmento de datos por int 0x80, verifica la
+# version y su pid, comprueba el magic de datos+64, escribe y
+# relee datos+72 y sale 77; cualquier fallo sale 99.
+msg = b"cargador: programa desde FAT en anillo 3\n"
+code = bytearray(b"\x0f\x0b" * 8)
+fixups = []
+def emit(*bs):
+    code.extend(bs)
+def jne_fail():
+    emit(0x75, 0)
+    fixups.append(len(code) - 1)
+emit(0x48, 0x8d, 0x05, 0, 0, 0, 0)        # lea rax,[rip]
+emit(0x48, 0x25, 0x00, 0xf0, 0xff, 0xff)  # and rax,-4096
+emit(0x48, 0x8d, 0xb8, 0x00, 0x10, 0, 0)  # lea rdi,[rax+4096] datos
+emit(0xbe); code.extend(struct.pack("<I", len(msg)))  # mov esi,len
+emit(0xb8, 1, 0, 0, 0, 0xcd, 0x80)        # escribir
+emit(0x48, 0x39, 0xf0); jne_fail()        # cmp rax,rsi
+emit(0xb8, 3, 0, 0, 0, 0xcd, 0x80)        # version
+emit(0x3d, 0x15, 0x00, 0x0c, 0x00); jne_fail()  # version 0x000c0015
+emit(0xb8, 6, 0, 0, 0, 0xcd, 0x80)        # pid
+emit(0x48, 0x85, 0xc0)                    # test rax,rax
+emit(0x74, 0); fixups.append(len(code) - 1)  # je fail
+emit(0x48, 0x8d, 0x0d, 0, 0, 0, 0)        # lea rcx,[rip]
+emit(0x48, 0x81, 0xe1, 0x00, 0xf0, 0xff, 0xff)  # and rcx,-4096
+emit(0x48, 0x8b, 0x91, 0x40, 0x10, 0, 0)  # mov rdx,[rcx+4160]
+emit(0x49, 0xb8); code.extend(struct.pack("<Q", 0x43484153454f5332))
+emit(0x4c, 0x39, 0xc2); jne_fail()        # cmp rdx,r8
+emit(0x4c, 0x89, 0x81, 0x48, 0x10, 0, 0)  # mov [rcx+4168],r8
+emit(0x4c, 0x39, 0x81, 0x48, 0x10, 0, 0); jne_fail()
+emit(0xb8, 4, 0, 0, 0, 0xbf, 77, 0, 0, 0, 0xcd, 0x80)  # salir 77
+fail = len(code)
+emit(0xb8, 4, 0, 0, 0, 0xbf, 99, 0, 0, 0, 0xcd, 0x80)  # salir 99
+emit(0xeb, (fail - (len(code) + 2)) & 0xff)  # jmp fail
+for pos in fixups:
+    code[pos] = (fail - (pos + 1)) & 0xff
+datos = bytearray(1080)
+datos[0:len(msg)] = msg
+struct.pack_into("<Q", datos, 64, 0x43484153454f5332)
+def chx1(magic, entrada, tam_codigo, tam_datos, cuerpo):
+    return struct.pack("<4sIIIIIII", magic, 1, 32, entrada,
+                       tam_codigo, tam_datos, 0, 0) + cuerpo
+prog = chx1(b"CHX1", 16, len(code), len(datos), bytes(code) + bytes(datos))
+malo = chx1(b"XXXX", 0, 16, 0, b"\x0f\x0b" * 8)
+grande = chx1(b"CHX1", 0, 8192, 0, b"\x0f\x0b" * 8)
 for f in range(nfats):
     base = (reservados + f * spf) * bps
-    for cluster, valor in ((0, 0xFFF8), (1, 0xFFFF), (2, 5), (3, 0xFFFF), (5, 0xFFFF)):
+    for cluster, valor in ((0, 0xFFF8), (1, 0xFFFF), (2, 5), (3, 0xFFFF),
+                           (5, 0xFFFF), (10, 0xFFFF), (12, 15), (15, 0xFFFF),
+                           (11, 0xFFFF)):
         struct.pack_into("<H", img, base + cluster * 2, valor)
 raiz = raiz_start * bps
 def entrada(off, nombre, attr, cluster, size):
@@ -115,13 +172,20 @@ def entrada(off, nombre, attr, cluster, size):
 entrada(raiz, b"CHASEOS    ", 0x08, 0, 0)
 entrada(raiz + 32, b"HOLA    TXT", 0x20, 2, len(hola))
 entrada(raiz + 64, b"LEEME   TXT", 0x20, 3, len(leeme))
+entrada(raiz + 96, b"PROG    CHX", 0x20, 12, len(prog))
+entrada(raiz + 128, b"MALO    CHX", 0x20, 10, len(malo))
+entrada(raiz + 160, b"GRANDE  CHX", 0x20, 11, len(grande))
 def sector_cluster(c):
     return (datos_start + (c - 2) * spc) * bps
 img[sector_cluster(2):sector_cluster(2) + 1024] = hola[:1024]
 img[sector_cluster(5):sector_cluster(5) + 476] = hola[1024:]
 img[sector_cluster(3):sector_cluster(3) + len(leeme)] = leeme
+img[sector_cluster(12):sector_cluster(12) + 1024] = prog[:1024]
+img[sector_cluster(15):sector_cluster(15) + len(prog) - 1024] = prog[1024:]
+img[sector_cluster(10):sector_cluster(10) + len(malo)] = malo
+img[sector_cluster(11):sector_cluster(11) + len(grande)] = grande
 open(sys.argv[1], "wb").write(img)
-print("imagen FAT16 de prueba: datos en sector", datos_start, "HOLA.TXT", len(hola), "bytes clusters 2->5")
+print("imagen FAT16 de prueba: datos en sector", datos_start, "HOLA.TXT", len(hola), "bytes clusters 2->5, PROG.CHX", len(prog), "bytes clusters 12->15")
 PY
 # Etapa 10d (M-410): servidor HTTP local determinista para el
 # cliente TCP del kernel. QEMU reenvia con guestfwd el destino
@@ -317,7 +381,7 @@ printf 'mouse_button 1\n' > "$TMP/mon.in"
 sleep 1
 printf 'mouse_button 0\n' > "$TMP/mon.in"
 sleep 1
-for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat fatw fatw red tareas gdt paginacion teclado raton audio usb syscall rng usuario usuario temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat fatw fatw red tareas gdt paginacion teclado raton audio usb syscall rng usuario usuario cargador "cargar PROG.CHX" temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
   antes=$(grep -c 'chase> ' "$TMP/serial.log" 2>/dev/null || true)
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   # fallo detiene el nucleo con diagnostico: no vuelve el prompt.
@@ -362,7 +426,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 55" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "fatw: escritura acotada fat16 PRUEBA.TXT" "fatw: diario datos->FAT->directorio, cluster nuevo 4, cluster viejo 0" "fatw: fase 1 datos escritos y releidos" "fatw: fase 2 FAT marcadas y releidas" "fatw: fase 3 directorio comprometido" "fatw: PRUEBA.TXT creado cluster 4" "fatw: diario datos->FAT->directorio, cluster nuevo 6, cluster viejo 4" "fatw: fase 4 cluster viejo liberado" "fatw: PRUEBA.TXT reescrito cluster 6" "releido y verificado, HOLA.TXT intacto si" CHASEOS_RUST_FAT_WRITE_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "dns consulta A example.com a 10.0.2.3" "dns respuesta: example.com -> 93.184.215.14" "ttl s" CHASEOS_RUST_DNS_OK "dns cache: sin entrada vigente A example.com" "dns cache: guardado A example.com ttl s 2" "dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14" "sin trama UDP (tx sin cambio)" "dns cache: esperando vencimiento por ticks APIC" "dns cache: entrada A vencida por ticks" "dns respuesta tras vencimiento: example.com -> 93.184.215.14" "dns consulta AAAA example.com a 10.0.2.3" "dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001" "nombre comprimido verificado" "dns cache: segunda consulta AAAA example.com resuelta desde cache" CHASEOS_RUST_DNS_CACHE_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "audio AC97 irq pci linea" "armada si" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "pcm salida irq: interrupciones dma salida" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "audio AC97 irq: salida" CHASEOS_RUST_AC97_IRQ_OK "usb xhci pci" "clase 0x0c0330" "xhci capacidad: version" "xhci operacion: usbcmd" "habilitado si" "xhci enable slot codigo 1" "xhci address device codigo 1" "usb descriptor dispositivo codigo 1" "usb descriptor configuracion total" "interfaz0 clase 3" "usb enumerado:" "set_configuration 1 codigo 1" CHASEOS_RUST_XHCI_OK "syscall int 0x80 vector 128" "syscall escribir: hola desde la puerta int 0x80" "syscall escribir devolvio bytes" "syscall ticks APIC" "syscall version 0x000c0015" "syscall version 0x000c0014" "syscall desconocida 999 devolvio -38" "syscall escribir longitud invalida devolvio -22" "syscall dormir 20 ticks devolvio" "syscall dormir invalido devolvio -22" "syscall pid desde anillo 0 devolvio 0" "syscall estado pid 0 devolvio -22" "syscall estado pid inventado devolvio -3" "syscall esperar pid 0 devolvio -22" "syscall esperar pid inventado devolvio -3" "syscall prioridad desde anillo 0 devolvio 0" "syscall prioridad ajustar desde anillo 0 devolvio -22" "syscall ticks cpu desde anillo 0 devolvio 0" "syscall ceder desde anillo 0 devolvio 0" CHASEOS_RUST_SYSCALL_OK "rng llamada 1 (32 bytes):" "rng llamada 2 (32 bytes):" "rng bytes distintos entre llamadas: si" "rng limites: longitud 0 devolvio -22, 257 devolvio -22, nulo devolvio -22" "rng fuente virtio-rng legacy pci" "bytes DMA totales" "rng fuente CPU: RDRAND anunciado" "RDSEED anunciado" "rng calidad: fuente fuerte presente" CHASEOS_RUST_RNG_OK "usuario anillo 3: codigo RX pagina 4 KiB" "datos RW+NX" "usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si" "usuario datos RW+NX escritos y releidos desde anillo 3" CHASEOS_RUST_USER_NX_OK "usuario anillo 3: hola por int 0x80" "usuario proceso pid" "usuario salio codigo 42" "llamadas " "cs puerta 0x002b" CHASEOS_RUST_USER_RING3_OK "usuario punteros fuera de rango devolvieron -14 verificados" CHASEOS_RUST_USER_PTR_OK "usuario dormir 50 ticks verificado desde anillo 3" CHASEOS_RUST_USER_SLEEP_OK "#PF de usuario error" "programa terminado, nucleo sigue" "usuario fallo de pagina recuperado: programa terminado codigo 139" "usuario nucleo vivo tras #PF de usuario: version 0x000c0015" "usuario nucleo vivo tras #PF de usuario: version 0x000c0014" CHASEOS_RUST_USER_PF_OK "#UD de usuario" "usuario instruccion invalida recuperada: programa terminado codigo 132" "vector 6" "usuario nucleo vivo tras #UD de usuario: version 0x000c0015" "usuario nucleo vivo tras #UD de usuario: version 0x000c0014" CHASEOS_RUST_USER_UD_OK "usuario tabla de procesos" "estado 2 salida 42 llamadas " "estado 2 salida 139 llamadas 0" "estado 2 salida 132 llamadas 0" CHASEOS_RUST_USER_PID_OK "usuario estado pid" CHASEOS_RUST_USER_STATE_OK "usuario esperar pid" "devolvio salida 42" "devolvio salida 139" "devolvio salida 132" CHASEOS_RUST_USER_WAIT_OK "usuario ceder pid" "cesiones 2" CHASEOS_RUST_USER_YIELD_OK "usuario prioridad pid" "prioridad 3 (nacio 1, ajustada a 3 por llamada 10)" CHASEOS_RUST_USER_PRIO_SET_OK "usuario ticks cpu pid" "contados en anillo 3, llamada 11" CHASEOS_RUST_USER_CPU_TICKS_OK "usuario planificador orden ABABAB" "cambios 5" "salidas 41/43" CHASEOS_RUST_USER_SCHED_OK "usuario mapa propio cr3" "cambios cr3" CHASEOS_RUST_USER_MAP_OK "usuario codigo propio fisico" "direccion virtual aslr rx" "misma direccion virtual rx" CHASEOS_RUST_USER_CODE_OK "usuario aslr bases codigo/datos" "entropia rng del nucleo + rdtsc+rtc+ticks" "usuario aslr A codigo" CHASEOS_RUST_ASLR_OK "usuario preempcion orden CDCDCD" "preempciones" "salidas 45/47 cesiones 0/0" CHASEOS_RUST_USER_PREEMPT_OK "usuario preempcion3 orden CDECDECDE" "salidas 45/47/49 cesiones 0/0/0" CHASEOS_RUST_USER_PREEMPT3_OK "usuario ronda ticks cpu C" CHASEOS_RUST_USER_PRIO_OK "usuario envejecimiento 4/1/1 espera maxima" CHASEOS_RUST_USER_AGING_OK "usuario ronda6 orden CDEFGHCDEFGHCDEFGH" "usuario ronda6 salidas 45/47/49/51/53/55 cesiones 0/0/0/0/0/0" CHASEOS_RUST_USER_SCHED6_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6" ; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 55" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "PROG.CHX cluster 12 bytes 1269" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "fatw: escritura acotada fat16 PRUEBA.TXT" "fatw: diario datos->FAT->directorio, cluster nuevo 4, cluster viejo 0" "fatw: fase 1 datos escritos y releidos" "fatw: fase 2 FAT marcadas y releidas" "fatw: fase 3 directorio comprometido" "fatw: PRUEBA.TXT creado cluster 4" "fatw: diario datos->FAT->directorio, cluster nuevo 6, cluster viejo 4" "fatw: fase 4 cluster viejo liberado" "fatw: PRUEBA.TXT reescrito cluster 6" "releido y verificado, HOLA.TXT intacto si" CHASEOS_RUST_FAT_WRITE_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "dns consulta A example.com a 10.0.2.3" "dns respuesta: example.com -> 93.184.215.14" "ttl s" CHASEOS_RUST_DNS_OK "dns cache: sin entrada vigente A example.com" "dns cache: guardado A example.com ttl s 2" "dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14" "sin trama UDP (tx sin cambio)" "dns cache: esperando vencimiento por ticks APIC" "dns cache: entrada A vencida por ticks" "dns respuesta tras vencimiento: example.com -> 93.184.215.14" "dns consulta AAAA example.com a 10.0.2.3" "dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001" "nombre comprimido verificado" "dns cache: segunda consulta AAAA example.com resuelta desde cache" CHASEOS_RUST_DNS_CACHE_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "audio AC97 irq pci linea" "armada si" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "pcm salida irq: interrupciones dma salida" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "audio AC97 irq: salida" CHASEOS_RUST_AC97_IRQ_OK "usb xhci pci" "clase 0x0c0330" "xhci capacidad: version" "xhci operacion: usbcmd" "habilitado si" "xhci enable slot codigo 1" "xhci address device codigo 1" "usb descriptor dispositivo codigo 1" "usb descriptor configuracion total" "interfaz0 clase 3" "usb enumerado:" "set_configuration 1 codigo 1" CHASEOS_RUST_XHCI_OK "syscall int 0x80 vector 128" "syscall escribir: hola desde la puerta int 0x80" "syscall escribir devolvio bytes" "syscall ticks APIC" "syscall version 0x000c0015" "syscall version 0x000c0014" "syscall desconocida 999 devolvio -38" "syscall escribir longitud invalida devolvio -22" "syscall dormir 20 ticks devolvio" "syscall dormir invalido devolvio -22" "syscall pid desde anillo 0 devolvio 0" "syscall estado pid 0 devolvio -22" "syscall estado pid inventado devolvio -3" "syscall esperar pid 0 devolvio -22" "syscall esperar pid inventado devolvio -3" "syscall prioridad desde anillo 0 devolvio 0" "syscall prioridad ajustar desde anillo 0 devolvio -22" "syscall ticks cpu desde anillo 0 devolvio 0" "syscall ceder desde anillo 0 devolvio 0" CHASEOS_RUST_SYSCALL_OK "rng llamada 1 (32 bytes):" "rng llamada 2 (32 bytes):" "rng bytes distintos entre llamadas: si" "rng limites: longitud 0 devolvio -22, 257 devolvio -22, nulo devolvio -22" "rng fuente virtio-rng legacy pci" "bytes DMA totales" "rng fuente CPU: RDRAND anunciado" "RDSEED anunciado" "rng calidad: fuente fuerte presente" CHASEOS_RUST_RNG_OK "usuario anillo 3: codigo RX pagina 4 KiB" "datos RW+NX" "usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si" "usuario datos RW+NX escritos y releidos desde anillo 3" CHASEOS_RUST_USER_NX_OK "usuario anillo 3: hola por int 0x80" "usuario proceso pid" "usuario salio codigo 42" "llamadas " "cs puerta 0x002b" CHASEOS_RUST_USER_RING3_OK "usuario punteros fuera de rango devolvieron -14 verificados" CHASEOS_RUST_USER_PTR_OK "usuario dormir 50 ticks verificado desde anillo 3" CHASEOS_RUST_USER_SLEEP_OK "#PF de usuario error" "programa terminado, nucleo sigue" "usuario fallo de pagina recuperado: programa terminado codigo 139" "usuario nucleo vivo tras #PF de usuario: version 0x000c0015" "usuario nucleo vivo tras #PF de usuario: version 0x000c0014" CHASEOS_RUST_USER_PF_OK "#UD de usuario" "usuario instruccion invalida recuperada: programa terminado codigo 132" "vector 6" "usuario nucleo vivo tras #UD de usuario: version 0x000c0015" "usuario nucleo vivo tras #UD de usuario: version 0x000c0014" CHASEOS_RUST_USER_UD_OK "usuario tabla de procesos" "estado 2 salida 42 llamadas " "estado 2 salida 139 llamadas 0" "estado 2 salida 132 llamadas 0" CHASEOS_RUST_USER_PID_OK "usuario estado pid" CHASEOS_RUST_USER_STATE_OK "usuario esperar pid" "devolvio salida 42" "devolvio salida 139" "devolvio salida 132" CHASEOS_RUST_USER_WAIT_OK "usuario ceder pid" "cesiones 2" CHASEOS_RUST_USER_YIELD_OK "usuario prioridad pid" "prioridad 3 (nacio 1, ajustada a 3 por llamada 10)" CHASEOS_RUST_USER_PRIO_SET_OK "usuario ticks cpu pid" "contados en anillo 3, llamada 11" CHASEOS_RUST_USER_CPU_TICKS_OK "usuario planificador orden ABABAB" "cambios 5" "salidas 41/43" CHASEOS_RUST_USER_SCHED_OK "usuario mapa propio cr3" "cambios cr3" CHASEOS_RUST_USER_MAP_OK "usuario codigo propio fisico" "direccion virtual aslr rx" "misma direccion virtual rx" CHASEOS_RUST_USER_CODE_OK "usuario aslr bases codigo/datos" "entropia rng del nucleo + rdtsc+rtc+ticks" "usuario aslr A codigo" CHASEOS_RUST_ASLR_OK "usuario preempcion orden CDCDCD" "preempciones" "salidas 45/47 cesiones 0/0" CHASEOS_RUST_USER_PREEMPT_OK "usuario preempcion3 orden CDECDECDE" "salidas 45/47/49 cesiones 0/0/0" CHASEOS_RUST_USER_PREEMPT3_OK "usuario ronda ticks cpu C" CHASEOS_RUST_USER_PRIO_OK "usuario envejecimiento 4/1/1 espera maxima" CHASEOS_RUST_USER_AGING_OK "cargador: MALO.CHX rechazado limpio: magic no es CHX1, sin ejecutar" "cargador: GRANDE.CHX rechazado limpio: tamano de codigo fuera de rango, sin ejecutar" "cargador: PROG.CHX bytes 1269 codigo 157 datos 1080 entrada 16" "cargador: programa desde FAT en anillo 3" "cargador: PROG.CHX salio codigo 77" "cargador: nucleo vivo tras cargar desde FAT: version 0x000c0014" CHASEOS_RUST_LOADER_OK "usuario ronda6 orden CDEFGHCDEFGHCDEFGH" "usuario ronda6 salidas 45/47/49/51/53/55 cesiones 0/0/0/0/0/0" CHASEOS_RUST_USER_SCHED6_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6" ; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -426,4 +490,4 @@ for f in range(nfats):
     assert struct.unpack_from("<H", img, fat + 4 * 2)[0] == 0x0000, "cluster viejo 4 no liberado"
 print("anfitrion: PRUEBA.TXT en cluster", cluster, "verificado en la imagen, FAT x%d coherentes, HOLA.TXT intacto" % nfats)
 PYFATW
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6)"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador)"

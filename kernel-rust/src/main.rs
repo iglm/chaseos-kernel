@@ -189,6 +189,15 @@
 //! virtual, su pagina de datos/pila RW+NX y su pila de
 //! nucleo; prioridades ponderadas y envejecimiento de las
 //! etapas 12o/12q siguen intactos sobre la ronda ampliada.
+//! cargador minimo de programas desde disco FAT (etapa 12u,
+//! M-442, comandos `cargador` y `cargar <archivo>`): un
+//! binario plano CHX1 de la raiz FAT12/16 (cabecera de 32
+//! bytes con magic, version, entrada y tamanos de codigo y
+//! datos) se valida entero antes de tocar paginas, su codigo
+//! va a la pagina RX de usuario, sus datos a la RW+NX y se
+//! ejecuta en anillo 3 como proceso con pid; un magic malo o
+//! un tamano fuera de rango se rechaza limpio sin ejecutar
+//! nada y el nucleo sigue vivo.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -206,7 +215,12 @@
 //! xoshiro256** no es un DRBG auditado; SMP arranca hasta
 //! 7 AP (8 nucleos) en modo xAPIC con tablas ACPI bajo 4 GiB
 //! y los deja aparcados en hlt: todavia no planifica trabajo
-//! en ellos ni usa x2APIC; se recuperan los fallos propios del
+//! en ellos ni usa x2APIC; el cargador CHX1 corre un programa cargado a la vez, con
+//! codigo de hasta 4 KiB y datos de hasta 3584 bytes (512
+//! quedan de pila), solo desde la raiz 8.3 FAT12/16, sin
+//! ELF, sin relocalizacion y sin argumentos: el binario debe
+//! ser independiente de posicion y conocer la ABI int 0x80;
+//! se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
 //! excepcion del nucleo o de hardware (NMI, doble fallo, chequeo
 //! de maquina) sigue deteniendo todo con diagnostico.
@@ -3289,8 +3303,25 @@ unsafe fn enable_nxe() -> bool {
 // W^X verificado) releyendo la tabla y EFER. Sin paginacion
 // propia o sin NX en la CPU no se entra: no se promete un
 // aislamiento que el hardware no este aplicando.
-// kind: 0 programa normal, 1 fallo de pagina, 2 instruccion invalida.
-unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
+// Etapa 12u (M-442): la misma preparacion sirve para los
+// programas incrustados y para el cargador CHX1, que pasa el
+// codigo y los datos leidos del disco. Codigo de 1 a 4096
+// bytes (la pagina RX entera) y datos de hasta 3584 bytes:
+// los 512 bytes altos de la pagina RW+NX quedan de pila, asi
+// un segmento de datos maximo nunca pisa el marco de entrada.
+// Todo se valida antes de tocar una sola PTE.
+unsafe fn prepare_user_pages_from(
+    code: *const u8,
+    code_len: usize,
+    data: *const u8,
+    data_len: usize,
+) -> Option<(u64, bool, bool, bool)> {
+    if code.is_null() || code_len == 0 || code_len > 4096 || data_len > 3584 {
+        return None;
+    }
+    if data_len > 0 && data.is_null() {
+        return None;
+    }
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
@@ -3346,32 +3377,16 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    let (start, end) = if kind == 1 {
-        (
-            ptr::addr_of!(chase_user_fault_start) as u64,
-            ptr::addr_of!(chase_user_fault_end) as u64,
-        )
-    } else if kind == 2 {
-        (
-            ptr::addr_of!(chase_user_ud_start) as u64,
-            ptr::addr_of!(chase_user_ud_end) as u64,
-        )
-    } else {
-        (
-            ptr::addr_of!(chase_user_program_start) as u64,
-            ptr::addr_of!(chase_user_program_end) as u64,
-        )
-    };
-    let len = (end - start) as usize;
-    if len == 0 || len > 2048 {
-        return None;
-    }
     for i in 0..8192usize {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
-    for i in 0..len {
-        let byte = ptr::read_volatile((start as *const u8).add(i));
+    for i in 0..code_len {
+        let byte = ptr::read_volatile(code.add(i));
         ptr::write_volatile((page as *mut u8).add(i), byte);
+    }
+    for i in 0..data_len {
+        let byte = ptr::read_volatile(data.add(i));
+        ptr::write_volatile((page as *mut u8).add(4096 + i), byte);
     }
     // Permisos finales W^X (etapa 12d): codigo USER RX (sin
     // WRITABLE, sin NX: se ejecuta, no se escribe) y datos
@@ -3425,6 +3440,32 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
     ))
 }
 
+// Programas incrustados de siempre (kind: 0 normal, 1 fallo
+// de pagina, 2 instruccion invalida): sin segmento de datos,
+// su mensaje viaja dentro del codigo como hasta la 12t.
+unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
+    let (start, end) = if kind == 1 {
+        (
+            ptr::addr_of!(chase_user_fault_start) as u64,
+            ptr::addr_of!(chase_user_fault_end) as u64,
+        )
+    } else if kind == 2 {
+        (
+            ptr::addr_of!(chase_user_ud_start) as u64,
+            ptr::addr_of!(chase_user_ud_end) as u64,
+        )
+    } else {
+        (
+            ptr::addr_of!(chase_user_program_start) as u64,
+            ptr::addr_of!(chase_user_program_end) as u64,
+        )
+    };
+    let len = (end - start) as usize;
+    if len == 0 || len > 2048 {
+        return None;
+    }
+    prepare_user_pages_from(start as *const u8, len, ptr::null(), 0)
+}
 
 // Paginas del planificador (etapa 12l, ampliado en 12u):
 // una direccion virtual de codigo RX y, por hueco, una
@@ -8540,6 +8581,386 @@ unsafe fn report_fat_write() {
     }
 }
 
+// ---------------- cargador CHX1 desde FAT (etapa 12u, M-442) ----------------
+// Formato binario plano propio, todo entero little-endian:
+//   desplazamiento 0:  magic de 4 bytes "CHX1"
+//   desplazamiento 4:  version u32, hoy solo 1
+//   desplazamiento 8:  tamano de cabecera u32, hoy solo 32
+//   desplazamiento 12: entrada u32, desplazamiento dentro del codigo
+//   desplazamiento 16: tamano de codigo u32, de 1 a 4096 bytes
+//   desplazamiento 20: tamano de datos u32, de 0 a 3584 bytes
+//   desplazamiento 24: reservado u32, debe ser 0
+//   desplazamiento 28: reservado u32, debe ser 0
+// Tras la cabecera van el codigo y despues los datos, sin
+// huecos: el tamano del archivo debe ser exactamente
+// 32 + codigo + datos. El codigo se copia a la pagina RX de
+// usuario y los datos a la pagina RW+NX (los 512 bytes altos
+// quedan de pila); se entra en anillo 3 por la entrada
+// declarada, como proceso con pid, y solo conoce la ABI
+// int 0x80. Sin ELF, sin relocalizacion y sin argumentos: el
+// binario debe ser independiente de posicion (direccionarse
+// con rip y con su base de pagina, como hace PROG.CHX).
+// Todo se valida antes de tocar paginas o de registrar el
+// proceso: un archivo malo se rechaza limpio con el motivo,
+// no se ejecuta ni un byte suyo y el nucleo sigue en la
+// terminal. Limites honestos: un programa cargado a la vez
+// (reusa el par de paginas de usuario, no entra a la ronda
+// del planificador todavia), solo raiz 8.3 de FAT12/16 de
+// solo lectura sobre virtio-blk, y un programa que no sale
+// nunca sigue ocupando la CPU como cualquier programa de
+// anillo 3 de hoy: sus fallos propios si se recuperan
+// (139/132) porque entra por el mismo lanzador.
+
+const LOADER_HEADER: usize = 32;
+const LOADER_MAX_CODE: usize = 4096;
+const LOADER_MAX_DATA: usize = 3584;
+const LOADER_BUF_SIZE: usize = LOADER_HEADER + LOADER_MAX_CODE + LOADER_MAX_DATA;
+static mut LOADER_BUF: [u8; LOADER_BUF_SIZE] = [0; LOADER_BUF_SIZE];
+
+struct LoaderHeader {
+    entry: usize,
+    code_size: usize,
+    data_size: usize,
+}
+
+// Nombre 8.3 de la terminal ("PROG.CHX", "prog.chx") a los 11
+// bytes de la entrada FAT. Solo letras, digitos, guion y
+// guion bajo; nada de rutas ni de nombres largos todavia.
+fn loader_parse_name(arg: &[u8]) -> Option<[u8; 11]> {
+    let mut name = [b' '; 11];
+    let mut dot: Option<usize> = None;
+    for (i, &b) in arg.iter().enumerate() {
+        if b == b'.' {
+            if dot.is_some() {
+                return None;
+            }
+            dot = Some(i);
+        }
+    }
+    let (base, ext) = match dot {
+        Some(d) => (&arg[..d], &arg[d + 1..]),
+        None => (arg, &[][..]),
+    };
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+    for (i, &b) in base.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return None;
+        }
+        name[i] = b.to_ascii_uppercase();
+    }
+    for (i, &b) in ext.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return None;
+        }
+        name[8 + i] = b.to_ascii_uppercase();
+    }
+    Some(name)
+}
+
+// Lee el archivo entero de la raiz FAT a LOADER_BUF siguiendo
+// la cadena de clusters con guarda anticiclos, igual que el
+// comando `fat` pero devolviendo los bytes en vez de
+// imprimirlos. El disco se cierra en todos los caminos y
+// ningun rechazo deja DMA ni proceso a medias.
+unsafe fn loader_read_fat(name11: &[u8; 11]) -> Result<usize, &'static str> {
+    let mut blk = match virtio_blk_open() {
+        Some(v) => v,
+        None => return Err("disco virtio-blk no disponible"),
+    };
+    let mut buf = [0u8; 512];
+    let result: Result<usize, &'static str> = 'leer: {
+        if !blk.read_sector(0, &mut buf) {
+            break 'leer Err("no se pudo leer el sector 0");
+        }
+        let bytes_sector = le16(&buf, 11) as u64;
+        let sectores_cluster = buf[13] as u64;
+        let reservados = le16(&buf, 14) as u64;
+        let fats = buf[16] as u64;
+        let entradas_raiz = le16(&buf, 17) as u64;
+        let total16 = le16(&buf, 19) as u64;
+        let sectores_fat = le16(&buf, 22) as u64;
+        let total32 = le32(&buf, 32) as u64;
+        let total = if total16 != 0 { total16 } else { total32 };
+        if buf[510] != 0x55 || buf[511] != 0xAA || bytes_sector != 512
+            || sectores_cluster == 0 || sectores_cluster > 128
+            || !sectores_cluster.is_power_of_two()
+            || reservados == 0 || fats == 0 || entradas_raiz == 0
+            || sectores_fat == 0 || total == 0 || total > blk.capacity
+        {
+            break 'leer Err("BPB no valido para FAT12/16 de 512 bytes/sector");
+        }
+        let fat_start = reservados;
+        let raiz_start = reservados + fats * sectores_fat;
+        let raiz_sectores = (entradas_raiz * 32).div_ceil(512);
+        let datos_start = raiz_start + raiz_sectores;
+        if datos_start >= total {
+            break 'leer Err("la zona de datos cae fuera del volumen");
+        }
+        let clusters = (total - datos_start) / sectores_cluster;
+        let fat12 = clusters < 4085;
+        // Directorio raiz 8.3: localizar la entrada exacta.
+        let mut encontrado: Option<(u32, u32)> = None;
+        let mut fin_raiz = false;
+        for s in 0..raiz_sectores {
+            if fin_raiz || encontrado.is_some() {
+                break;
+            }
+            if !blk.read_sector(raiz_start + s, &mut buf) {
+                break 'leer Err("fallo leyendo el directorio raiz");
+            }
+            for e in 0..16usize {
+                let ent = &buf[e * 32..e * 32 + 32];
+                if ent[0] == 0x00 {
+                    fin_raiz = true;
+                    break;
+                }
+                if ent[0] == 0xE5 || ent[11] == 0x0F {
+                    continue; // borrado o nombre largo LFN
+                }
+                if &ent[0..11] == name11 {
+                    if ent[11] & 0x18 != 0 {
+                        break 'leer Err("la entrada no es un archivo (directorio o etiqueta)");
+                    }
+                    encontrado = Some((
+                        le16(&buf, e * 32 + 26) as u32,
+                        le32(&buf, e * 32 + 28),
+                    ));
+                    break;
+                }
+            }
+        }
+        let (primer_cluster, size) = match encontrado {
+            Some(v) => v,
+            None => break 'leer Err("archivo no encontrado en la raiz FAT"),
+        };
+        if size == 0 {
+            break 'leer Err("archivo vacio");
+        }
+        if size as usize > LOADER_BUF_SIZE {
+            break 'leer Err("archivo mas grande que el bufer del cargador");
+        }
+        if primer_cluster < 2 {
+            break 'leer Err("cluster inicial invalido");
+        }
+        // Seguir la cadena copiando solo los bytes del archivo:
+        // el relleno del ultimo cluster no entra al bufer.
+        let destino = ptr::addr_of_mut!(LOADER_BUF) as *mut u8;
+        let mut cluster = primer_cluster;
+        let mut leidos: usize = 0;
+        let mut visitados: u64 = 0;
+        loop {
+            if cluster < 2 || cluster as u64 >= clusters + 2 || visitados > clusters {
+                break 'leer Err("cadena de clusters invalida o ciclica");
+            }
+            visitados += 1;
+            let base = datos_start + (cluster as u64 - 2) * sectores_cluster;
+            for s in 0..sectores_cluster {
+                if leidos >= size as usize {
+                    break;
+                }
+                if !blk.read_sector(base + s, &mut buf) {
+                    break 'leer Err("fallo leyendo datos del archivo");
+                }
+                let tomar = core::cmp::min(512, size as usize - leidos);
+                for i in 0..tomar {
+                    ptr::write_volatile(destino.add(leidos + i), buf[i]);
+                }
+                leidos += tomar;
+            }
+            if leidos >= size as usize {
+                break;
+            }
+            let siguiente = match fat_next(&mut blk, fat_start, cluster, fat12, &mut buf) {
+                Some(v) => v,
+                None => break 'leer Err("fallo leyendo la tabla FAT"),
+            };
+            let fin = if fat12 { siguiente >= 0x0FF8 } else { siguiente >= 0xFFF8 };
+            if fin {
+                break 'leer Err("cadena de clusters mas corta que el archivo");
+            }
+            cluster = siguiente;
+        }
+        if leidos != size as usize {
+            break 'leer Err("archivo leido incompleto");
+        }
+        Ok(size as usize)
+    };
+    blk.close();
+    result
+}
+
+unsafe fn loader_u32(off: usize) -> u32 {
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    u32::from_le_bytes([
+        ptr::read_volatile(base.add(off)),
+        ptr::read_volatile(base.add(off + 1)),
+        ptr::read_volatile(base.add(off + 2)),
+        ptr::read_volatile(base.add(off + 3)),
+    ])
+}
+
+// Validacion completa de la cabecera CHX1 sobre los bytes ya
+// leidos: ningun campo se cree sin comprobarlo contra el
+// tamano real del archivo y contra los limites de las
+// paginas. El orden importa para el diagnostico: primero el
+// magic, despues version y forma, despues tamanos y entrada.
+unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str> {
+    if file_size < LOADER_HEADER {
+        return Err("archivo mas corto que la cabecera CHX1");
+    }
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    let magic = [
+        ptr::read_volatile(base),
+        ptr::read_volatile(base.add(1)),
+        ptr::read_volatile(base.add(2)),
+        ptr::read_volatile(base.add(3)),
+    ];
+    if &magic != b"CHX1" {
+        return Err("magic no es CHX1");
+    }
+    if loader_u32(4) != 1 {
+        return Err("version CHX1 no soportada");
+    }
+    if loader_u32(8) as usize != LOADER_HEADER {
+        return Err("tamano de cabecera CHX1 no es 32");
+    }
+    if loader_u32(24) != 0 || loader_u32(28) != 0 {
+        return Err("campos reservados CHX1 distintos de cero");
+    }
+    let entry = loader_u32(12) as usize;
+    let code_size = loader_u32(16) as usize;
+    let data_size = loader_u32(20) as usize;
+    if code_size == 0 || code_size > LOADER_MAX_CODE {
+        return Err("tamano de codigo fuera de rango");
+    }
+    if data_size > LOADER_MAX_DATA {
+        return Err("tamano de datos fuera de rango");
+    }
+    if entry >= code_size {
+        return Err("entrada fuera del codigo");
+    }
+    if LOADER_HEADER + code_size + data_size != file_size {
+        return Err("tamano de archivo no coincide con la cabecera");
+    }
+    Ok(LoaderHeader { entry, code_size, data_size })
+}
+
+// Carga y ejecuta un CHX1 de la raiz FAT en anillo 3. En
+// rechazo imprime el motivo y devuelve Err sin haber tocado
+// paginas ni registrado proceso; en exito devuelve el codigo
+// de salida del programa, venga de la llamada 4 o de un
+// fallo propio recuperado por el lanzador de siempre.
+unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
+    let name11 = match loader_parse_name(arg) {
+        Some(v) => v,
+        None => {
+            print("cargador: nombre invalido, usa un nombre 8.3 como PROG.CHX, sin ejecutar\n");
+            return Err("nombre 8.3 invalido");
+        }
+    };
+    let file_size = match loader_read_fat(&name11) {
+        Ok(v) => v,
+        Err(motivo) => {
+            print("cargador: ");
+            print(core::str::from_utf8_unchecked(arg));
+            print(" rechazado limpio: ");
+            print(motivo);
+            print(", sin ejecutar\n");
+            return Err(motivo);
+        }
+    };
+    let header = match loader_validate(file_size) {
+        Ok(v) => v,
+        Err(motivo) => {
+            print("cargador: ");
+            print(core::str::from_utf8_unchecked(arg));
+            print(" rechazado limpio: ");
+            print(motivo);
+            print(", sin ejecutar\n");
+            return Err(motivo);
+        }
+    };
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages_from(
+        base.add(LOADER_HEADER),
+        header.code_size,
+        base.add(LOADER_HEADER + header.code_size),
+        header.data_size,
+    ) {
+        Some(v) => v,
+        None => {
+            print("cargador: sin paginacion propia o sin NX en la CPU no se entra a anillo 3, sin ejecutar\n");
+            return Err("paginas de usuario no disponibles");
+        }
+    };
+    if !leaves_user || !neighbor_supervisor || !wx_ok {
+        print("cargador: las paginas W^X no verificaron releyendo PTE, sin ejecutar\n");
+        return Err("paginas W^X no verificaron");
+    }
+    print("cargador: ");
+    print(core::str::from_utf8_unchecked(arg));
+    print(" bytes ");
+    print_u64(file_size as u64);
+    print(" codigo ");
+    print_u64(header.code_size as u64);
+    print(" datos ");
+    print_u64(header.data_size as u64);
+    print(" entrada ");
+    print_u64(header.entry as u64);
+    print(" pagina RX ");
+    print_hex(page, 16);
+    print("\n");
+    let before = SYSCALL_COUNT.load(Ordering::Relaxed);
+    let pid = proc_register();
+    print("cargador: proceso pid ");
+    print_u64(pid);
+    print(" registrado, entrando a anillo 3\n");
+    let exit_code = chase_enter_user(page + header.entry as u64, page + 8192);
+    proc_finish(exit_code);
+    let after = SYSCALL_COUNT.load(Ordering::Relaxed);
+    let cs = LAST_SYSCALL_CS.load(Ordering::Relaxed);
+    print("cargador: ");
+    print(core::str::from_utf8_unchecked(arg));
+    print(" salio codigo ");
+    print_u64(exit_code);
+    print(" llamadas ");
+    print_u64(after - before);
+    print(" cs puerta ");
+    print_hex(cs, 4);
+    print("\n");
+    Ok(exit_code)
+}
+
+// Prueba determinista del cargador (comando `cargador`): dos
+// rechazos limpios con motivo exacto (magic malo en MALO.CHX
+// y codigo sobredimensionado en GRANDE.CHX) y un programa de
+// verdad, PROG.CHX, que escribe desde su segmento de datos,
+// verifica version y pid por int 0x80 y sale 77. Su entrada
+// no es cero a proposito: en el desplazamiento 0 hay ud2, asi
+// que si el cargador ignorara la entrada declarada el
+// programa moriria 132 y no habria marcador. El marcador
+// solo sale si los tres caminos y el nucleo vivo verifican.
+unsafe fn report_loader() {
+    let malo = loader_run(b"MALO.CHX");
+    let grande = loader_run(b"GRANDE.CHX");
+    let prog = loader_run(b"PROG.CHX");
+    let alive_version = syscall(3, 0, 0);
+    print("cargador: nucleo vivo tras cargar desde FAT: version ");
+    print_hex(alive_version, 8);
+    print("\n");
+    let ok = malo == Err("magic no es CHX1")
+        && grande == Err("tamano de codigo fuera de rango")
+        && prog == Ok(77)
+        && alive_version == SYSCALL_VERSION;
+    if ok {
+        serial_write("CHASEOS_RUST_LOADER_OK\n");
+    } else {
+        print("cargador: alguna verificacion no paso, sin OK\n");
+    }
+}
+
 // ---------------- red virtio-net legacy (etapas 10a/10b/10c/10d, M-404/M-405/M-406/M-410) ----------------
 // Mismo transporte legacy PCI que el disco: vendedor 0x1AF4,
 // dispositivo 0x1000, BAR0 de E/S y registros +0x00..+0x13.
@@ -13048,6 +13469,8 @@ unsafe fn print_help() {
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
     print("  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
+    print("  cargador  prueba CHX1 desde FAT: rechazos limpios y PROG.CHX en anillo 3 (sale 77)\n");
+    print("  cargar <archivo>  carga un binario CHX1 de la raiz FAT y lo ejecuta en anillo 3\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  smp       nucleos MADT y AP arrancados por INIT/SIPI\n");
     print("  eco <txt> repite el texto\n");
@@ -13161,6 +13584,16 @@ unsafe fn execute(line: &[u8]) {
         report_rng();
     } else if eq(cmd, "usuario") || eq(cmd, "anillo3") {
         report_user();
+    } else if eq(cmd, "cargador") || eq(cmd, "loader") {
+        report_loader();
+    } else if eq(cmd, "cargar") || eq(cmd, "load") {
+        if arg.is_empty() {
+            print("uso: cargar <archivo 8.3 de la raiz FAT, por ejemplo PROG.CHX>\n");
+        } else {
+            // El resultado ya se imprimio dentro: salida del
+            // programa o rechazo limpio con su motivo.
+            let _ = loader_run(arg);
+        }
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -13177,7 +13610,8 @@ unsafe fn execute(line: &[u8]) {
         print("USB xHCI con enumeracion por EP0,\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
         print("programa en anillo 3 con punteros validados y NX W^X, SMP\n");
-        print("por MADT con INIT/SIPI y AP aparcados en hlt, sin\n");
+        print("por MADT con INIT/SIPI y AP aparcados en hlt, cargador\n");
+        print("CHX1 de programas desde la raiz FAT, sin\n");
         print("Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {

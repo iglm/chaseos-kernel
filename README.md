@@ -778,6 +778,34 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   propio y ChaseOS Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
+- **Cargador mínimo de programas desde disco FAT** (etapa 12u,
+  M-442, comandos `cargador` y `cargar <archivo>`, marcador
+  `CHASEOS_RUST_LOADER_OK`): un binario plano propio **CHX1**
+  de la raíz FAT12/16 —cabecera de 32 bytes little-endian con
+  magic `CHX1`, versión, tamaño de cabecera, entrada y tamaños
+  de código y datos, y reservados en cero— se valida entero
+  antes de tocar páginas: el archivo debe medir exactamente
+  32 + código + datos, el código cabe en la página RX de
+  usuario (1 a 4096 bytes), los datos en la página RW+NX
+  dejando 512 bytes de pila (0 a 3584 bytes) y la entrada debe
+  caer dentro del código. Si algo no cuadra se rechaza limpio
+  con el motivo y no se ejecuta ni un byte; si cuadra, entra
+  en anillo 3 por la entrada declarada como proceso con pid y
+  solo conoce la ABI `int 0x80`. En QEMU, `PROG.CHX` (1269
+  bytes en clusters no contiguos 6 → 9, código 157, datos
+  1080, entrada 16 con `ud2` en el 0 para cazar a quien ignore
+  la entrada) escribió desde su segmento de datos, verificó
+  versión y pid, comprobó y reescribió su magic de datos y
+  salió 77; `MALO.CHX` (magic falso) y `GRANDE.CHX` (código de
+  8192 bytes declarado) se rechazaron limpios sin ejecutar y
+  el núcleo siguió vivo. Límite honesto: un programa cargado a
+  la vez reutilizando el par de páginas de usuario (todavía no
+  entra a la ronda del planificador), solo raíz 8.3 FAT12/16
+  de solo lectura sobre virtio-blk, sin ELF, sin
+  relocalización y sin argumentos: el binario debe ser
+  independiente de posición.
+- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
+  reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
@@ -851,7 +879,11 @@ mapa propio por proceso con CR3 al cambiar de contexto
 (etapas 12l a 12u), pero sin colas por nivel todavía; SMP
 (M-442) arranca los AP por MADT e INIT/SIPI y los deja
 aparcados en `hlt` (hasta 8 núcleos xAPIC, sin x2APIC ni
-planificación en los AP todavía): el
+planificación en los AP todavía), y cargador CHX1 de un
+programa a la vez desde la raíz FAT (etapa 12u: código
+hasta 4 KiB, datos hasta 3584 bytes, sin ELF, sin
+relocalización, sin argumentos y todavía fuera de la
+ronda del planificador): el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
