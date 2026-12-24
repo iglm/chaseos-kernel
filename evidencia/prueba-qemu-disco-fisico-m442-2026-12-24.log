@@ -1,0 +1,61 @@
+Prueba QEMU disco fisico NVMe + SATA/AHCI solo lectura (M-442)
+Comando: sh scripts/probar-disco-fisico.sh
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
+Resultado: rc=0
+
+nvme.img 16 MiB marca CHASEOS-NVME-M442
+ahci.img 16 MiB marca CHASEOS-AHCI-M442
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+chase> CHASEOS_RUST_TERMINAL_OK
+pci
+pci 0:0.0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1.0 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2.0 vendedor 0x1b36 dispositivo 0x0010 clase 0x0108
+pci 0:3.0 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.0 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+pci 0:31.2 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
+dispositivos PCI encontrados: 7
+CHASEOS_RUST_PCI_OK
+chase> nvme
+nvme pci 0:2.0 bar0 0x000000c000000000 version 1.4.0 mqes 2048 dstrd 0
+nvme modelo "QEMU NVMe Ctrl" serie "CHASEM442" namespaces 256
+nvme namespace 1 bloques 32768 bytes por bloque 512 capacidad MiB 16
+nvme bloque 0 leido por DMA, marca "CHASEOS-NVME-M442" en desplazamiento 62
+nvme controladores 1 verificados 1
+CHASEOS_RUST_NVME_OK
+chase> ahci
+ahci pci 0:3.0 abar 0x0000000081011000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00013" sectores 32768 bytes por sector 512 capacidad MiB 16
+ahci sector 0 leido por DMA, bytes 512 marca "CHASEOS-AHCI-M442" en desplazamiento 62
+ahci pci 0:31.2 abar 0x0000000081010000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00001" sectores 1032192 bytes por sector 512 capacidad MiB 504
+ahci sector 0 leido por DMA, bytes 512 marca no encontrada
+ahci: la lectura del sector 0 no verifico o sin marca de prueba
+ahci controladores 2 discos 2 verificados 1
+CHASEOS_RUST_AHCI_OK
+chase> nvme
+nvme pci 0:2.0 bar0 0x000000c000000000 version 1.4.0 mqes 2048 dstrd 0
+nvme modelo "QEMU NVMe Ctrl" serie "CHASEM442" namespaces 256
+nvme namespace 1 bloques 32768 bytes por bloque 512 capacidad MiB 16
+nvme bloque 0 leido por DMA, marca "CHASEOS-NVME-M442" en desplazamiento 62
+nvme controladores 1 verificados 1
+CHASEOS_RUST_NVME_OK
+chase> ahci
+ahci pci 0:3.0 abar 0x0000000081011000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00013" sectores 32768 bytes por sector 512 capacidad MiB 16
+ahci sector 0 leido por DMA, bytes 512 marca "CHASEOS-AHCI-M442" en desplazamiento 62
+ahci pci 0:31.2 abar 0x0000000081010000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00001" sectores 1032192 bytes por sector 512 capacidad MiB 504
+ahci sector 0 leido por DMA, bytes 512 marca no encontrada
+ahci: la lectura del sector 0 no verifico o sin marca de prueba
+ahci controladores 2 discos 2 verificados 1
+CHASEOS_RUST_AHCI_OK
+chase> CHASEOS_RUST_NVME_OK x2 (repetible)
+CHASEOS_RUST_AHCI_OK x2 (repetible)
+PRUEBA QEMU OK: disco fisico NVMe + SATA/AHCI solo lectura (M-442)

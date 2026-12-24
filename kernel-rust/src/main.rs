@@ -4981,7 +4981,7 @@ unsafe fn virtio_blk_open() -> Option<VirtioBlk> {
         Some(v) => v,
         None => {
             print("disco virtio-blk legacy: no encontrado en PCI\n");
-            print("sin promesa falsa: NVMe/AHCI llegan despues; Debian cubre hardware real\n");
+            print("sin promesa falsa: prueba nvme o ahci para disco fisico; Debian cubre el resto\n");
             return None;
         }
     };
@@ -5174,6 +5174,881 @@ unsafe fn report_disk() {
         print("disco virtio-blk: la marca del sector 0 no coincide, sin OK\n");
     }
 }
+
+// ---------------- disco fisico NVMe y SATA/AHCI (M-442) ----------------
+// Prototipo de solo lectura escrito desde las especificaciones
+// publicas (NVMe Base Specification, AHCI 1.3.1 y ATA/ACS para
+// IDENTIFY/READ DMA EXT), sin copiar codigo de ningun driver y
+// sin enlazar nada GPL: el kernel sigue cero crates y MIT.
+// Reutiliza los patrones de virtio-blk: escaneo PCI por clase,
+// encendido de bus mastering, buffers DMA de la arena con marca
+// y rebobinado, sondeo con tope (sin IRQ todavia) y marcador
+// solo si la identificacion y el sector 0 verifican de verdad.
+// No hay camino de escritura: ningun opcode de escritura NVMe
+// (0x01 de E/S) ni comando ATA de escritura se construye aqui.
+
+// Busca una funcion PCI por codigo de clase completo
+// (clase/subclase/prog-if en los bits 31:8 del registro 0x08):
+// NVMe = 0x010802, AHCI = 0x010601. No se busca por vendedor:
+// en hardware real el vendedor cambia, la clase es el contrato.
+// Todas las funciones de una clase (hasta 8): un portatil
+// puede traer el AHCI del chipset y otro mas, o dos NVMe; el
+// prototipo los sondea todos y declara cada uno, en vez de
+// quedarse con el primero que aparezca en el escaneo.
+unsafe fn pci_find_class_all(class_code: u32) -> ([(u32, u32, u32); 8], usize) {
+    let mut out = [(0u32, 0u32, 0u32); 8];
+    let mut n = 0usize;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                if id & 0xFFFF == 0xFFFF {
+                    continue;
+                }
+                if pci_read(bus, dev, func, 0x08) >> 8 == class_code && n < 8 {
+                    out[n] = (bus, dev, func);
+                    n += 1;
+                }
+            }
+        }
+    }
+    (out, n)
+}
+
+// BAR de memoria (32 o 64 bits) ya sin bits de tipo. Devuelve
+// None si el BAR es de E/S o esta sin asignar (0): sin promesa
+// falsa sobre un BAR que el firmware no programo.
+unsafe fn pci_mem_bar(bus: u32, dev: u32, func: u32, offset: u32) -> Option<u64> {
+    let lo = pci_read(bus, dev, func, offset);
+    if lo & 0x1 != 0 {
+        return None; // BAR de E/S, no MMIO
+    }
+    let mut base = (lo & !0xF) as u64;
+    if (lo >> 1) & 0x3 == 0x2 {
+        // BAR de 64 bits: la mitad alta vive en el BAR siguiente.
+        let hi = pci_read(bus, dev, func, offset + 4) as u64;
+        base |= hi << 32;
+    }
+    if base == 0 {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+unsafe fn mmio_r32(base: u64, offset: u64) -> u32 {
+    ptr::read_volatile((base + offset) as *const u32)
+}
+
+unsafe fn mmio_w32(base: u64, offset: u64, value: u32) {
+    ptr::write_volatile((base + offset) as *mut u32, value);
+}
+
+unsafe fn mmio_r64(base: u64, offset: u64) -> u64 {
+    ptr::read_volatile((base + offset) as *const u64)
+}
+
+unsafe fn mmio_w64(base: u64, offset: u64, value: u64) {
+    ptr::write_volatile((base + offset) as *mut u64, value);
+}
+
+// La paginacion propia mapea identidad 0..4 GiB (3..4 sin
+// cache) y ventanas altas de 1 GiB para lo conocido al
+// arrancar. Un BAR fisico puede vivir en 4 GiB o mas (QEMU
+// pone el NVMe en 48 GiB): se mapea su ventana alta sin cache
+// bajo demanda con las tablas PD_HIGH que sobren y se vacia
+// la TLB recargando CR3. Si no quedan ventanas o el BAR cae
+// en 512 GiB o mas (fuera de PML4[0]), se declara y no se
+// toca, en vez de un #PF a ciegas en hardware real. Sin
+// paginacion propia manda la de UEFI, que mapea en identidad.
+unsafe fn mmio_ensure_mapped(base: u64, len: u64) -> bool {
+    if base == 0 || len == 0 {
+        return false;
+    }
+    let end = match base.checked_add(len) {
+        Some(v) => v,
+        None => return false,
+    };
+    if end <= 4 * GIB || !PAGING_OK.load(Ordering::Relaxed) {
+        return true;
+    }
+    // QEMU coloca el BAR64 del NVMe en 768 GiB, fuera de
+    // PML4[0]: se crea la PDPT de ese indice PML4 bajo demanda
+    // (tabla de la arena que no se rebobina, a proposito) y la
+    // ventana de 1 GiB sale del mismo fondo PD_HIGH.
+    if (end - 1) >> 30 >= 512 * 512 {
+        return false;
+    }
+    let mut used = PAGING_HIGH_WINDOWS.load(Ordering::Relaxed) as usize;
+    let first = core::cmp::max(base >> 30, 4);
+    let last = (end - 1) >> 30;
+    let mut gib = first;
+    while gib <= last {
+        let mapped = if gib < 512 {
+            map_high_window(gib, true, &mut used)
+        } else if used >= 8 {
+            false
+        } else {
+            let pml4 = ptr::addr_of_mut!(PML4);
+            let pml4_idx = (gib >> 9) as usize;
+            let mut pdpt_entry = ptr::read_volatile(pte(pml4, pml4_idx));
+            (if pdpt_entry & PTE_PRESENT == 0 {
+                let table = arena_alloc(4096, 4096);
+                if table.is_null() {
+                    false
+                } else {
+                    ptr::write_bytes(table, 0, 4096);
+                    pdpt_entry = table as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                    ptr::write_volatile(pte(pml4, pml4_idx), pdpt_entry);
+                    true
+                }
+            } else {
+                true
+            }) && {
+                let pdpt = (pdpt_entry & !0xFFF) as *mut PageTable;
+                let pdpt_idx = (gib & 511) as usize;
+                let existing = ptr::read_volatile(pte(pdpt, pdpt_idx));
+                if existing & PTE_PRESENT != 0 {
+                    let table = (existing & !0xFFF) as *mut PageTable;
+                    for entry in 0..512usize {
+                        let old = ptr::read_volatile(pte(table, entry));
+                        ptr::write_volatile(pte(table, entry), old | PTE_PCD | PTE_PWT);
+                    }
+                    true
+                } else {
+                    let table = ptr::addr_of_mut!(PD_HIGH[used]);
+                    used += 1;
+                    fill_pd(table, gib, true);
+                    ptr::write_volatile(
+                        pte(pdpt, pdpt_idx),
+                        table as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                    );
+                    true
+                }
+            }
+        };
+        if !mapped {
+            PAGING_HIGH_WINDOWS.store(used as u64, Ordering::Relaxed);
+            return false;
+        }
+        gib += 1;
+    }
+    PAGING_HIGH_WINDOWS.store(used as u64, Ordering::Relaxed);
+    // Vaciar la TLB: recargar CR3 con el mismo valor.
+    let cr3: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    true
+}
+
+// Imprime un campo ASCII de identificacion recortando espacios
+// y NUL de relleno; lo no imprimible se muestra como '.' para
+// no inyectar bytes raros a la terminal ni al serial.
+unsafe fn print_ascii_field(buf: *const u8, start: usize, len: usize) {
+    let mut end = len;
+    while end > 0 {
+        let c = ptr::read_volatile(buf.add(start + end - 1));
+        if c == b' ' || c == 0 {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    for i in 0..end {
+        let c = ptr::read_volatile(buf.add(start + i));
+        let mut s = [0u8; 1];
+        s[0] = if (0x20..0x7F).contains(&c) { c } else { b'.' };
+        // print() trabaja con &str; un byte ASCII siempre es UTF-8.
+        print(core::str::from_utf8_unchecked(&s));
+    }
+}
+
+// Busca la marca de la prueba en el buffer DMA leido y declara
+// el desplazamiento real donde aparecio, como en virtio-blk.
+unsafe fn buscar_marca(buf: *const u8, len: usize, marca: &[u8]) -> Option<usize> {
+    if len < marca.len() {
+        return None;
+    }
+    for i in 0..=(len - marca.len()) {
+        let mut igual = true;
+        for j in 0..marca.len() {
+            if ptr::read_volatile(buf.add(i + j)) != marca[j] {
+                igual = false;
+                break;
+            }
+        }
+        if igual {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// ---------------- NVMe de solo lectura (M-442) ----------------
+// Registros del controlador en BAR0 (NVMe Base, cap. 3):
+// CAP 0x00, VS 0x08, CC 0x14, CSTS 0x1C, AQA 0x24, ASQ 0x28,
+// ACQ 0x30 y timbres (doorbells) desde 0x1000 con paso
+// 4 << CAP.DSTRD. Cola admin (id 0) para Identify y para crear
+// el par de colas de E/S 1; lectura con opcode 0x02. Todo por
+// sondeo de la fase de la cola de completado, sin MSI-X todavia.
+
+struct NvmeQueue {
+    sq: *mut u8,
+    cq: *mut u8,
+    entries: u16,
+    sq_tail: u16,
+    cq_head: u16,
+    phase: u32,
+    cid: u16,
+    sq_doorbell: u64,
+    cq_doorbell: u64,
+}
+
+impl NvmeQueue {
+    // Envia un comando de 16 dwords y espera su completado.
+    // Devuelve el dword 0 del completado si el estado (SC/SCT
+    // en los bits 31:17 del dword 3) es cero; None si el
+    // controlador reporta error o no responde dentro del tope.
+    unsafe fn submit(&mut self, bar: u64, cmd: &[u32; 16]) -> Option<u32> {
+        let slot = self.sq_tail as usize;
+        let entry = self.sq.add(slot * 64);
+        for i in 0..16usize {
+            let mut dw = cmd[i];
+            if i == 0 {
+                // CID propio en bits 31:16 del dword 0.
+                dw = (dw & 0xFFFF) | ((self.cid as u32) << 16);
+            }
+            ptr::write_volatile(entry.add(i * 4) as *mut u32, dw);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.sq_tail = (self.sq_tail + 1) % self.entries;
+        mmio_w32(bar, self.sq_doorbell, self.sq_tail as u32);
+        let cq_entry = self.cq.add(self.cq_head as usize * 16);
+        let mut spins: u64 = 0;
+        loop {
+            let dw3 = ptr::read_volatile(cq_entry.add(12) as *const u32);
+            // Fase: bit 16 del dword 3; cambia en cada vuelta.
+            if (dw3 >> 16) & 1 == self.phase {
+                let status = dw3 >> 17;
+                let cid_ok = (dw3 & 0xFFFF) as u16 == self.cid;
+                let result = ptr::read_volatile(cq_entry as *const u32);
+                self.cq_head += 1;
+                if self.cq_head >= self.entries {
+                    self.cq_head = 0;
+                    self.phase ^= 1;
+                }
+                mmio_w32(bar, self.cq_doorbell, self.cq_head as u32);
+                self.cid = self.cid.wrapping_add(1);
+                if status != 0 || !cid_ok {
+                    return None;
+                }
+                return Some(result);
+            }
+            spins += 1;
+            if spins > 50_000_000 {
+                return None;
+            }
+            asm!("pause", options(nomem, nostack));
+        }
+    }
+}
+
+unsafe fn nvme_wait_rdy(bar: u64, want: u32) -> bool {
+    let mut spins: u64 = 0;
+    loop {
+        let csts = mmio_r32(bar, 0x1C);
+        if csts & 0x2 != 0 {
+            return false; // CSTS.CFS: fallo fatal del controlador
+        }
+        if csts & 0x1 == want {
+            return true;
+        }
+        spins += 1;
+        if spins > 50_000_000 {
+            return false;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn nvme_probe(bus: u32, dev: u32, func: u32) -> bool {
+    // Memoria + bus mastering para MMIO y DMA.
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0006);
+    let bar = match pci_mem_bar(bus, dev, func, 0x10) {
+        Some(v) if mmio_ensure_mapped(v, 0x4000) => v,
+        Some(v) => {
+            print("nvme: BAR0 en ");
+            print_hex(v, 16);
+            print(" no mapeable en ventanas altas (sin tablas), sin tocar\n");
+            return false;
+        }
+        None => {
+            print("nvme: BAR0 no es MMIO asignado, sin tocar\n");
+            return false;
+        }
+    };
+    let cap = mmio_r64(bar, 0x00);
+    let vs = mmio_r32(bar, 0x08);
+    let mqes = (cap & 0xFFFF) as u16; // entradas maximas - 1
+    let dstrd = ((cap >> 32) & 0xF) as u32;
+    let mpsmin = ((cap >> 48) & 0xF) as u32;
+    let stride = 4u64 << dstrd;
+    print("nvme pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" bar0 ");
+    print_hex(bar, 16);
+    print(" version ");
+    print_u64((vs >> 16) as u64);
+    print(".");
+    print_u64(((vs >> 8) & 0xFF) as u64);
+    print(".");
+    print_u64((vs & 0xFF) as u64);
+    print(" mqes ");
+    print_u64(mqes as u64 + 1);
+    print(" dstrd ");
+    print_u64(dstrd as u64);
+    print("\n");
+    if mqes < 7 {
+        print("nvme: colas demasiado pequenas para el prototipo, sin OK\n");
+        return false;
+    }
+    // Pagina del controlador: 2^(12+MPS); se usa el minimo que
+    // el controlador exige y los buffers se alinean a ella.
+    let page = 1u64 << (12 + mpsmin);
+    let entries: u16 = 8;
+    let mark = arena_mark();
+    let admin_sq = arena_alloc(page.max(64 * entries as u64), page);
+    let admin_cq = arena_alloc(page.max(16 * entries as u64), page);
+    let io_sq = arena_alloc(page.max(64 * entries as u64), page);
+    let io_cq = arena_alloc(page.max(16 * entries as u64), page);
+    let idbuf = arena_alloc(page.max(4096), page);
+    let data = arena_alloc(page.max(4096), page);
+    if admin_sq.is_null()
+        || admin_cq.is_null()
+        || io_sq.is_null()
+        || io_cq.is_null()
+        || idbuf.is_null()
+        || data.is_null()
+    {
+        print("nvme: sin memoria para colas y buffers, sin OK\n");
+        arena_rewind(mark);
+        return false;
+    }
+    for p in [admin_sq, admin_cq, io_sq, io_cq, idbuf, data] {
+        ptr::write_bytes(p, 0, page.max(4096) as usize);
+    }
+    // Reinicio limpio: si el firmware lo dejo encendido, se
+    // apaga (CC.EN=0) y se espera CSTS.RDY=0 antes de tocar
+    // AQA/ASQ/ACQ, como manda la especificacion.
+    let mut ok = true;
+    if mmio_r32(bar, 0x14) & 0x1 != 0 {
+        mmio_w32(bar, 0x14, 0);
+        ok = nvme_wait_rdy(bar, 0);
+    }
+    if ok {
+        let aqa = ((entries as u32 - 1) << 16) | (entries as u32 - 1);
+        mmio_w32(bar, 0x24, aqa);
+        mmio_w64(bar, 0x28, admin_sq as u64);
+        mmio_w64(bar, 0x30, admin_cq as u64);
+        // CC: EN=1, MPS=mpsmin, IOSQES=6 (64 B), IOCQES=4 (16 B).
+        let cc = 1 | (mpsmin << 7) | (6 << 16) | (4 << 20);
+        mmio_w32(bar, 0x14, cc);
+        ok = nvme_wait_rdy(bar, 1);
+    }
+    if !ok {
+        print("nvme: el controlador no quedo listo (CSTS.RDY), sin OK\n");
+        arena_rewind(mark);
+        return false;
+    }
+    let mut admin = NvmeQueue {
+        sq: admin_sq,
+        cq: admin_cq,
+        entries,
+        sq_tail: 0,
+        cq_head: 0,
+        phase: 1,
+        cid: 1,
+        sq_doorbell: 0x1000,
+        cq_doorbell: 0x1000 + stride,
+    };
+    // Identify Controller: opcode 0x06, CNS=1, PRP1=idbuf.
+    let mut cmd = [0u32; 16];
+    cmd[0] = 0x06;
+    cmd[6] = idbuf as u64 as u32;
+    cmd[7] = (idbuf as u64 >> 32) as u32;
+    cmd[10] = 1;
+    if admin.submit(bar, &cmd).is_none() {
+        print("nvme: Identify Controller fallo, sin OK\n");
+        mmio_w32(bar, 0x14, 0);
+        let _ = nvme_wait_rdy(bar, 0);
+        arena_rewind(mark);
+        return false;
+    }
+    print("nvme modelo \"");
+    print_ascii_field(idbuf, 24, 40);
+    print("\" serie \"");
+    print_ascii_field(idbuf, 4, 20);
+    print("\" namespaces ");
+    let nn = ptr::read_volatile(idbuf.add(516) as *const u32);
+    print_u64(nn as u64);
+    print("\n");
+    // Identify Namespace 1: CNS=0, NSID=1. NSZE en 0, FLBAS en
+    // 26 y formatos LBA desde 128 (4 bytes, LBADS en bits 31:16).
+    ptr::write_bytes(idbuf, 0, page.max(4096) as usize);
+    let mut cmd = [0u32; 16];
+    cmd[0] = 0x06;
+    cmd[1] = 1;
+    cmd[6] = idbuf as u64 as u32;
+    cmd[7] = (idbuf as u64 >> 32) as u32;
+    cmd[10] = 0;
+    if admin.submit(bar, &cmd).is_none() {
+        print("nvme: Identify Namespace 1 fallo, sin OK\n");
+        mmio_w32(bar, 0x14, 0);
+        let _ = nvme_wait_rdy(bar, 0);
+        arena_rewind(mark);
+        return false;
+    }
+    let nsze = ptr::read_volatile(idbuf as *const u64);
+    let flbas = ptr::read_volatile(idbuf.add(26)) & 0x0F;
+    let lbaf = ptr::read_volatile(idbuf.add(128 + flbas as usize * 4) as *const u32);
+    let lbads = lbaf >> 16;
+    if nsze == 0 || !(9..=12).contains(&lbads) {
+        print("nvme: namespace 1 sin tamano o LBA no soportado (512..4096), sin OK\n");
+        mmio_w32(bar, 0x14, 0);
+        let _ = nvme_wait_rdy(bar, 0);
+        arena_rewind(mark);
+        return false;
+    }
+    let lba_size = 1u64 << lbads;
+    print("nvme namespace 1 bloques ");
+    print_u64(nsze);
+    print(" bytes por bloque ");
+    print_u64(lba_size);
+    print(" capacidad MiB ");
+    print_u64(nsze * lba_size / (1024 * 1024));
+    print("\n");
+    // Crear cola de completado de E/S 1 (opcode 0x05) y luego
+    // la de envio 1 (opcode 0x01): PC=1 (fisicamente contigua),
+    // sin interrupciones (IEN=0), sondeo como virtio-blk.
+    let mut cmd = [0u32; 16];
+    cmd[0] = 0x05;
+    cmd[6] = io_cq as u64 as u32;
+    cmd[7] = (io_cq as u64 >> 32) as u32;
+    cmd[10] = 1 | ((entries as u32 - 1) << 16);
+    cmd[11] = 1;
+    let cq_ok = admin.submit(bar, &cmd).is_some();
+    let mut cmd = [0u32; 16];
+    cmd[0] = 0x01;
+    cmd[6] = io_sq as u64 as u32;
+    cmd[7] = (io_sq as u64 >> 32) as u32;
+    cmd[10] = 1 | ((entries as u32 - 1) << 16);
+    cmd[11] = 1 | (1 << 16);
+    let sq_ok = cq_ok && admin.submit(bar, &cmd).is_some();
+    if !sq_ok {
+        print("nvme: crear colas de E/S fallo, sin OK\n");
+        mmio_w32(bar, 0x14, 0);
+        let _ = nvme_wait_rdy(bar, 0);
+        arena_rewind(mark);
+        return false;
+    }
+    let mut io = NvmeQueue {
+        sq: io_sq,
+        cq: io_cq,
+        entries,
+        sq_tail: 0,
+        cq_head: 0,
+        phase: 1,
+        cid: 1,
+        sq_doorbell: 0x1000 + 2 * stride,
+        cq_doorbell: 0x1000 + 3 * stride,
+    };
+    // Read (opcode 0x02 de E/S): NSID=1, SLBA=0, NLB=0 (un
+    // bloque), PRP1=data. Solo lectura, sin opcode de escritura.
+    let mut cmd = [0u32; 16];
+    cmd[0] = 0x02;
+    cmd[1] = 1;
+    cmd[6] = data as u64 as u32;
+    cmd[7] = (data as u64 >> 32) as u32;
+    cmd[10] = 0;
+    cmd[11] = 0;
+    cmd[12] = 0;
+    let leido = io.submit(bar, &cmd).is_some();
+    let marca = if leido {
+        buscar_marca(data, lba_size as usize, b"CHASEOS-NVME-M442")
+    } else {
+        None
+    };
+    print("nvme bloque 0 leido por DMA, marca ");
+    match marca {
+        Some(i) => {
+            print("\"CHASEOS-NVME-M442\" en desplazamiento ");
+            print_u64(i as u64);
+            print("\n");
+        }
+        None => print("no encontrada\n"),
+    }
+    // Apagar antes de rebobinar la arena: ningun puntero DMA
+    // debe sobrevivir a la memoria que lo respalda.
+    mmio_w32(bar, 0x14, 0);
+    let _ = nvme_wait_rdy(bar, 0);
+    arena_rewind(mark);
+    if leido && marca.is_some() {
+        true
+    } else {
+        print("nvme: la lectura del bloque 0 no verifico, sin OK\n");
+        false
+    }
+}
+
+unsafe fn report_nvme() {
+    let (ctrls, n) = pci_find_class_all(0x010802);
+    if n == 0 {
+        print("nvme: no encontrado en PCI (clase 010802)\n");
+        return;
+    }
+    let mut verificados = 0u64;
+    for i in 0..n {
+        let (bus, dev, func) = ctrls[i];
+        if nvme_probe(bus, dev, func) {
+            verificados += 1;
+        }
+    }
+    print("nvme controladores ");
+    print_u64(n as u64);
+    print(" verificados ");
+    print_u64(verificados);
+    print("\n");
+    if verificados > 0 {
+        serial_write("CHASEOS_RUST_NVME_OK\n");
+    }
+}
+
+// ---------------- SATA/AHCI de solo lectura (M-442) ----------------
+// ABAR en BAR5 (PCI 0x24). Registros globales CAP 0x00, GHC
+// 0x04 (AE bit 31), IS 0x08, PI 0x0C; por puerto, bloque de
+// 0x80 desde 0x100: PxCLB 0x00, PxFB 0x08, PxIS 0x10, PxIE
+// 0x14, PxCMD 0x18, PxTFD 0x20, PxSIG 0x24, PxSSTS 0x28,
+// PxSERR 0x30, PxSACT 0x34, PxCI 0x38. Un solo slot (0), sin
+// NCQ: IDENTIFY DEVICE (0xEC) y READ DMA EXT (0x25) con FIS
+// Register H2D (tipo 0x27) y un PRDT, sondeo de PxCI.
+
+unsafe fn ahci_issue(
+    port: u64,
+    cmd_list: *mut u8,
+    cmd_table: *mut u8,
+    fis: &[u8; 20],
+    data: *mut u8,
+    bytes: u32,
+) -> bool {
+    ptr::write_bytes(cmd_list, 0, 1024);
+    ptr::write_bytes(cmd_table, 0, 512);
+    // Cabecera del slot 0: CFL=5 dwords de FIS, W=0 (lectura),
+    // PRDTL=1, PRDBC=0 y puntero a la tabla de comando.
+    let header0: u32 = 5 | (1 << 16);
+    ptr::write_volatile(cmd_list as *mut u32, header0);
+    ptr::write_volatile(cmd_list.add(4) as *mut u32, 0);
+    ptr::write_volatile(cmd_list.add(8) as *mut u32, cmd_table as u64 as u32);
+    ptr::write_volatile(
+        cmd_list.add(12) as *mut u32,
+        (cmd_table as u64 >> 32) as u32,
+    );
+    for i in 0..20usize {
+        ptr::write_volatile(cmd_table.add(i), fis[i]);
+    }
+    // PRDT en cmd_table+0x80: DBA, reservado y DBC=bytes-1.
+    let prdt = cmd_table.add(0x80);
+    ptr::write_volatile(prdt as *mut u32, data as u64 as u32);
+    ptr::write_volatile(prdt.add(4) as *mut u32, (data as u64 >> 32) as u32);
+    ptr::write_volatile(prdt.add(8) as *mut u32, 0);
+    ptr::write_volatile(prdt.add(12) as *mut u32, bytes - 1);
+    // Limpiar errores previos y disparar el slot 0.
+    mmio_w32(port, 0x30, 0xFFFF_FFFF); // PxSERR
+    mmio_w32(port, 0x10, 0xFFFF_FFFF); // PxIS
+    core::sync::atomic::fence(Ordering::SeqCst);
+    mmio_w32(port, 0x38, 1); // PxCI slot 0
+    let mut spins: u64 = 0;
+    loop {
+        let ci = mmio_r32(port, 0x38);
+        let is = mmio_r32(port, 0x10);
+        if is & (1 << 30) != 0 {
+            return false; // PxIS.TFES: error del archivo de tarea
+        }
+        if ci & 1 == 0 {
+            let tfd = mmio_r32(port, 0x20);
+            return tfd & 0x01 == 0; // PxTFD.ERR
+        }
+        spins += 1;
+        if spins > 50_000_000 {
+            return false;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn ahci_probe_controller(bus: u32, dev: u32, func: u32) -> (u64, u64) {
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0006);
+    let abar = match pci_mem_bar(bus, dev, func, 0x24) {
+        Some(v) if mmio_ensure_mapped(v, 0x1100) => v,
+        Some(v) => {
+            print("ahci: ABAR en ");
+            print_hex(v, 16);
+            print(" no mapeable en ventanas altas (sin tablas), sin tocar\n");
+            return (0, 0);
+        }
+        None => {
+            print("ahci: BAR5 (ABAR) no es MMIO asignado, sin tocar\n");
+            return (0, 0);
+        }
+    };
+    // GHC.AE: modo AHCI encendido antes de tocar puertos.
+    let ghc = mmio_r32(abar, 0x04);
+    mmio_w32(abar, 0x04, ghc | (1 << 31));
+    let cap = mmio_r32(abar, 0x00);
+    let pi = mmio_r32(abar, 0x0C);
+    print("ahci pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" abar ");
+    print_hex(abar, 16);
+    print(" puertos ");
+    print_u64((cap & 0x1F) as u64 + 1);
+    print(" slots ");
+    print_u64(((cap >> 8) & 0x1F) as u64 + 1);
+    print(" pi ");
+    print_hex(pi as u64, 8);
+    print("\n");
+    // Todos los puertos implementados con enlace (DET=3) y
+    // firma de disco SATA (0x00000101); ATAPI (0xEB140101) se
+    // salta. En QEMU el disco de arranque ESP vive en el AHCI
+    // del chipset: sondear solo el primer disco esconderia el
+    // resto, asi que cada disco se identifica y se lee.
+    let mut discos = 0u64;
+    let mut verificados = 0u64;
+    for p in 0..32u32 {
+        if pi & (1u32 << p) == 0 {
+            continue;
+        }
+        let port = abar + 0x100 + p as u64 * 0x80;
+        let ssts = mmio_r32(port, 0x28);
+        let sig = mmio_r32(port, 0x24);
+        if ssts & 0x0F == 3 && sig == 0x0000_0101 {
+            discos += 1;
+            if ahci_probe_port(port, p) {
+                verificados += 1;
+            }
+        }
+    }
+    (discos, verificados)
+}
+
+unsafe fn report_ahci() {
+    let (ctrls, n) = pci_find_class_all(0x010601);
+    if n == 0 {
+        print("ahci: no encontrado en PCI (clase 010601)\n");
+        return;
+    }
+    let mut discos = 0u64;
+    let mut verificados = 0u64;
+    for i in 0..n {
+        let (bus, dev, func) = ctrls[i];
+        let (d, v) = ahci_probe_controller(bus, dev, func);
+        discos += d;
+        verificados += v;
+    }
+    print("ahci controladores ");
+    print_u64(n as u64);
+    print(" discos ");
+    print_u64(discos);
+    print(" verificados ");
+    print_u64(verificados);
+    print("\n");
+    if verificados > 0 {
+        serial_write("CHASEOS_RUST_AHCI_OK\n");
+    }
+}
+
+unsafe fn ahci_probe_port(port: u64, p: u32) -> bool {
+    print("ahci puerto ");
+    print_u64(p as u64);
+    print(" ssts ");
+    print_hex(mmio_r32(port, 0x28) as u64, 8);
+    print(" firma ");
+    print_hex(mmio_r32(port, 0x24) as u64, 8);
+    print("\n");
+    let mark = arena_mark();
+    let cmd_list = arena_alloc(1024, 1024);
+    let fis_area = arena_alloc(256, 256);
+    let cmd_table = arena_alloc(512, 128);
+    let data = arena_alloc(4096, 4096);
+    if cmd_list.is_null() || fis_area.is_null() || cmd_table.is_null() || data.is_null() {
+        print("ahci: sin memoria para estructuras DMA, sin OK\n");
+        arena_rewind(mark);
+        return false;
+    }
+    ptr::write_bytes(cmd_list, 0, 1024);
+    ptr::write_bytes(fis_area, 0, 256);
+    ptr::write_bytes(cmd_table, 0, 512);
+    ptr::write_bytes(data, 0, 4096);
+    // Parar el puerto antes de cambiar PxCLB/PxFB: ST=0 y
+    // esperar CR=0; FRE=0 y esperar FR=0 (AHCI 1.3.1, 10.1.2).
+    let mut pcmd = mmio_r32(port, 0x18);
+    mmio_w32(port, 0x18, pcmd & !0x1);
+    let mut spins: u64 = 0;
+    while mmio_r32(port, 0x18) & (1 << 15) != 0 && spins < 50_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    pcmd = mmio_r32(port, 0x18);
+    mmio_w32(port, 0x18, pcmd & !(1 << 4));
+    spins = 0;
+    while mmio_r32(port, 0x18) & (1 << 14) != 0 && spins < 50_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    mmio_w32(port, 0x00, cmd_list as u64 as u32);
+    mmio_w32(port, 0x04, (cmd_list as u64 >> 32) as u32);
+    mmio_w32(port, 0x08, fis_area as u64 as u32);
+    mmio_w32(port, 0x0C, (fis_area as u64 >> 32) as u32);
+    mmio_w32(port, 0x14, 0); // PxIE: sin IRQ, sondeo
+    mmio_w32(port, 0x30, 0xFFFF_FFFF);
+    mmio_w32(port, 0x10, 0xFFFF_FFFF);
+    // FRE=1 y luego ST=1; esperar a que BSY/DRQ se limpien.
+    pcmd = mmio_r32(port, 0x18);
+    mmio_w32(port, 0x18, pcmd | (1 << 4));
+    pcmd = mmio_r32(port, 0x18);
+    mmio_w32(port, 0x18, pcmd | 0x1);
+    spins = 0;
+    while mmio_r32(port, 0x20) & 0x88 != 0 && spins < 50_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    // IDENTIFY DEVICE (0xEC): FIS H2D con C=1, sin LBA.
+    let mut fis = [0u8; 20];
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0xEC;
+    let id_ok = ahci_issue(port, cmd_list, cmd_table, &fis, data, 512);
+    if !id_ok {
+        print("ahci: IDENTIFY DEVICE fallo, sin OK\n");
+        let pcmd = mmio_r32(port, 0x18);
+        mmio_w32(port, 0x18, pcmd & !0x1);
+        arena_rewind(mark);
+        return false;
+    }
+    // Modelo (palabras 27..47) y serie (10..20) van con los
+    // bytes intercambiados por palabra en IDENTIFY.
+    let word = |i: usize| -> u16 {
+        ptr::read_volatile(data.add(i * 2) as *const u16)
+    };
+    print("ahci modelo \"");
+    for i in 27..47usize {
+        let w = word(i);
+        for c in [(w >> 8) as u8, (w & 0xFF) as u8] {
+            if c != b' ' && c != 0 {
+                let mut s = [0u8; 1];
+                s[0] = if (0x20..0x7F).contains(&c) { c } else { b'.' };
+                print(core::str::from_utf8_unchecked(&s));
+            }
+        }
+    }
+    print("\" serie \"");
+    for i in 10..20usize {
+        let w = word(i);
+        for c in [(w >> 8) as u8, (w & 0xFF) as u8] {
+            if c != b' ' && c != 0 {
+                let mut s = [0u8; 1];
+                s[0] = if (0x20..0x7F).contains(&c) { c } else { b'.' };
+                print(core::str::from_utf8_unchecked(&s));
+            }
+        }
+    }
+    let lba48 = (word(100) as u64)
+        | ((word(101) as u64) << 16)
+        | ((word(102) as u64) << 32)
+        | ((word(103) as u64) << 48);
+    // Sector logico: palabra 106 bit 12 valida palabras 117/118
+    // (tamano en palabras); sin eso, 512 bytes por contrato ATA.
+    let sector_size: u64 = if word(106) & (1 << 12) != 0 {
+        let words = (word(117) as u64) | ((word(118) as u64) << 16);
+        if words == 0 { 512 } else { words * 2 }
+    } else {
+        512
+    };
+    print("\" sectores ");
+    print_u64(lba48);
+    print(" bytes por sector ");
+    print_u64(sector_size);
+    print(" capacidad MiB ");
+    print_u64(lba48 * sector_size / (1024 * 1024));
+    print("\n");
+    if lba48 == 0 || sector_size > 4096 {
+        print("ahci: capacidad o sector no soportado por el prototipo, sin OK\n");
+        let pcmd = mmio_r32(port, 0x18);
+        mmio_w32(port, 0x18, pcmd & !0x1);
+        arena_rewind(mark);
+        return false;
+    }
+    // READ DMA EXT (0x25): LBA 0 de 48 bits, cuenta 1 sector,
+    // bit LBA en el registro device (0x40). Solo lectura.
+    ptr::write_bytes(data, 0, 4096);
+    let mut fis = [0u8; 20];
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0x25;
+    fis[7] = 0x40;
+    fis[12] = 1;
+    let leido = ahci_issue(
+        port,
+        cmd_list,
+        cmd_table,
+        &fis,
+        data,
+        sector_size as u32,
+    );
+    let prdbc = ptr::read_volatile(cmd_list.add(4) as *const u32);
+    let marca = if leido {
+        buscar_marca(data, sector_size as usize, b"CHASEOS-AHCI-M442")
+    } else {
+        None
+    };
+    print("ahci sector 0 leido por DMA, bytes ");
+    print_u64(prdbc as u64);
+    print(" marca ");
+    match marca {
+        Some(i) => {
+            print("\"CHASEOS-AHCI-M442\" en desplazamiento ");
+            print_u64(i as u64);
+            print("\n");
+        }
+        None => print("no encontrada\n"),
+    }
+    // Parar el puerto antes de rebobinar la arena.
+    let pcmd = mmio_r32(port, 0x18);
+    mmio_w32(port, 0x18, pcmd & !0x1);
+    arena_rewind(mark);
+    if leido && marca.is_some() {
+        true
+    } else {
+        print("ahci: la lectura del sector 0 no verifico o sin marca de prueba\n");
+        false
+    }
+}
+
 
 // ---------------- FAT12/16 solo lectura (etapa 9b, M-403) ----------------
 // Lee el BPB del sector 0, lista el directorio raiz en formato
@@ -7282,6 +8157,8 @@ unsafe fn report_init() {
     print("  calibracion APIC vs RTC ..... comando calibrar\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
+    print("  disco NVMe fisico ........... comando nvme (solo lectura, M-442)\n");
+    print("  disco SATA/AHCI ............. comando ahci (solo lectura, M-442)\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)\n");
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
@@ -7311,8 +8188,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio)\n");
-    print("siguientes: TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci)\n");
+    print("siguientes: TLS, escritura FAT con diario, USB HID, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -7412,6 +8289,8 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
+    print("  nvme      disco NVMe fisico solo lectura: Identify y bloque 0\n");
+    print("  ahci      disco SATA/AHCI solo lectura: IDENTIFY y sector 0\n");
     print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
@@ -7477,6 +8356,10 @@ unsafe fn execute(line: &[u8]) {
         report_drivers();
     } else if eq(cmd, "disco") || eq(cmd, "disk") {
         report_disk();
+    } else if eq(cmd, "nvme") {
+        report_nvme();
+    } else if eq(cmd, "ahci") || eq(cmd, "sata") {
+        report_ahci();
     } else if eq(cmd, "fat") || eq(cmd, "archivos") {
         report_fat();
     } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") || eq(cmd, "tcp") {
