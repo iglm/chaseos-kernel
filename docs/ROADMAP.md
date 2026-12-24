@@ -39,9 +39,10 @@ aplique, prueba en hardware real declarada como tal.
    `CHASEOS_RUST_AC97_OK` en QEMU (fin de buffer `0x000f` en
    ambos sentidos, captura en silencio sin fuente, declarado;
    evidencia `evidencia/prueba-qemu-etapa11b-2026-12-24.log`).
-   Falta: IRQ de audio, HDA/USB audio chip por chip,
-   planificador preemptivo sobre esos ticks y modo
+   Falta: IRQ de audio, HDA/USB audio chip por chip y modo
    x2APIC declarado sin encender (IOAPIC llega con disco/red).
+   El planificador preemptivo sobre esos ticks ya llegó en las
+   etapas 12l a 12n (ver punto 6).
 4. 🟡 Disco virtio-blk en QEMU: ✅ etapa 9a (2026-12-23, M-402)
    transporte legacy PCI propio (BAR0 de E/S, negociación,
    virtqueue con descriptores cabecera/datos/estado, DMA y
@@ -180,11 +181,42 @@ aplique, prueba en hardware real declarada como tal.
    colgarse, sale 42 con 18 llamadas, version 0x000C000A, y
    el nucleo recoge 42/139/132 esperando a los tres
    terminados, CHASEOS_RUST_USER_WAIT_OK en QEMU (evidencia
-   evidencia/prueba-qemu-etapa12j-2026-12-24.log). Limite:
-   corre uno a la vez, asi que esperar a otro terminando
-   recien se vera con planificador. Falta: mapa propio por
-   proceso y planificador preemptivo sobre estos ticks,
-   este dormir, esta tabla y esta espera.
+   evidencia/prueba-qemu-etapa12j-2026-12-24.log). Limite de
+   esa etapa: corria uno a la vez. ✅ Etapa 12k (2026-12-24,
+   M-429): ceder CPU como llamada 9, con cesiones contadas por
+   proceso, `CHASEOS_RUST_USER_YIELD_OK`. ✅ Etapa 12l
+   (2026-12-24, M-430): cola de listos con dos procesos
+   alternando por ceder, orden ABABAB verificado y cambio de
+   contexto real con `iretq`, `CHASEOS_RUST_USER_SCHED_OK`.
+   ✅ Etapa 12m (2026-12-24, M-431): preempción por tick APIC
+   sin ceder, quantum de 10 ticks, orden CDCDCD,
+   `CHASEOS_RUST_USER_PREEMPT_OK`. ✅ Etapa 12n (2026-12-24,
+   M-432): ronda de tres procesos con preempción, orden
+   CDECDECDE, `CHASEOS_RUST_USER_PREEMPT3_OK`. ✅ Etapa 12o
+   (2026-12-24, M-433): prioridades ponderadas en el quantum,
+   C acumulando más CPU que D y E, `CHASEOS_RUST_USER_PRIO_OK`.
+   ✅ Etapa 12p (2026-12-24, M-434): prioridad propia como
+   llamada 10, ajustable entre 1 y 4 solo sobre uno mismo,
+   `CHASEOS_RUST_USER_PRIO_SET_OK`. ✅ Etapa 12q (2026-12-24,
+   M-435): envejecimiento contra inanición, impulso por espera
+   con tope 4, `CHASEOS_RUST_USER_AGING_OK`. ✅ Etapa 12r
+   (2026-12-24, M-436): ticks de CPU propios como llamada 11,
+   `CHASEOS_RUST_USER_CPU_TICKS_OK`. ✅ Etapa 12s (2026-12-24,
+   M-438): mapa propio por proceso con CR3 al cambiar de
+   contexto, datos ajenos supervisor en cada mapa,
+   `CHASEOS_RUST_USER_MAP_OK`. ✅ Etapa 12t (2026-12-24,
+   M-439): código físico propio por proceso en la misma
+   dirección virtual RX, código ajeno supervisor,
+   `CHASEOS_RUST_USER_CODE_OK`, versión `0x000C0014`,
+   evidencia `evidencia/prueba-qemu-etapa12t-2026-12-24.log`.
+   Límites honestos vigentes: máximo tres huecos en la ronda,
+   sin colas por nivel, sin ASLR ni espacios virtuales
+   distintos para el resto de la memoria, sin cargador de
+   programas desde disco y sin `fork`/`exec` todavía; los
+   programas de prueba vienen escritos dentro del kernel y el
+   texto del comando `version` todavía dice «etapa 12s»
+   aunque la llamada de versión ya devuelve `0x000C0014`,
+   desactualización declarada para corregir en código.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

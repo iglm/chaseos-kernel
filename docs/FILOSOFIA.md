@@ -28,17 +28,23 @@ El kernel solo hace lo básico: arrancar, pantalla, teclado, ratón,
 memoria, reloj, discos, red y WiFi. Lo pesado y lo grande lo hace
 Chase por medio de la API en la nube o del modelo local (LM) con
 sus modelos auxiliares. Por eso el kernel puede pesar kilobytes
-(13.824 bytes verificados el 2026-12-23) mientras los núcleos de
-Linux y Windows pesan decenas de megabytes: ellos cargan treinta
-años de controladores para casi cualquier hardware; nosotros no.
+(13.824 bytes verificados el 2026-12-23 en su semilla; 70.656 bytes
+medidos en la etapa 12t del 2026-12-24, ya con procesos, red, disco
+y audio básico) mientras los núcleos de Linux y Windows pesan
+decenas de megabytes: ellos cargan treinta años de controladores
+para casi cualquier hardware; nosotros no.
 
 No necesitamos manejar cámaras ni miles de dispositivos. Necesitamos
 WiFi y discos duros, lo básico, porque la mayoría de cosas grandes
 ya se hacen fuera del computador de uno. Clases básicas admitidas
 por defecto: red/WiFi, almacenamiento, pantalla, entrada
-(teclado/ratón), impresora y audio. Todo lo demás no se carga por
-defecto; si algún día hace falta, entra bajo demanda y con
-aprobación, nunca precargado para todos.
+(teclado/ratón) y audio. La impresora salió de lo básico por
+decisión de Lucas (verificado en el código desde la etapa 7,
+M-398: `BasicClass("printer")` es falso, con prueba); si algún día
+hace falta, entra bajo demanda y con aprobación, como todo lo
+demás, nunca precargada para todos. Ejemplo sencillo: en la finca
+se carga en la mula lo que se va a usar ese día, no toda la bodega
+por si acaso.
 
 ## 3. Liviano como ley, no como adorno
 

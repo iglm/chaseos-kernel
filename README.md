@@ -9,12 +9,57 @@ kernel, es Chase**. El núcleo en Rust habla con el hardware; Chase
 en Go es el init y el agente, y usa API en la nube o modelo local
 con auxiliares según el equipo.
 
+En palabras sencillas: el kernel en Rust es el mayordomo que conoce
+el terreno y las herramientas (pantalla, teclado, disco, red), y
+Chase en Go será el administrador que decide y conversa. Hoy el
+mayordomo ya trabaja y se prueba en QEMU, que es un computador de
+mentiras dentro del computador de verdad; el administrador todavía
+no vive en esta casa, porque el binario Go de Chase aún no corre
+encima de este kernel, y así se declara sin maquillaje. Mientras
+tanto, ChaseOS Debian sigue siendo el producto usable en hardware
+real completo, y este kernel crece por etapas verificadas hasta
+reemplazarlo con evidencia, no con ilusión. La arquitectura
+explicada con ejemplos está en `docs/ARQUITECTURA.md`, la guía
+paso a paso para probarlo en `docs/PROBAR-EN-QEMU.md` y el plan de
+aceleración por carriles en `docs/PLAN-ACELERACION-M442.md`.
+
+## Mapa de etapas: qué ya está probado y qué falta
+
+Cada etapa entró solo con prueba automática en QEMU y su marcador
+`CHASEOS_RUST_..._OK` en el registro de `evidencia/`. Sin marcador,
+la labor no se da por hecha, como planilla de campo sin sello.
+
+| Etapa | Pieza probada en QEMU | Misión |
+|---|---|---|
+| 4 | IDT propia, PCI, RTC, CPUID, tareas cooperativas | M-388 y siguientes |
+| 5 | GDT propia con TSS y pila IST1 | M-389 |
+| 6 | Temporizador APIC por interrupción, calibrado luego contra PIT/RTC | M-390, M-394/M-395 |
+| 7 | Paginación propia x86-64, 4 GiB + MMIO/GOP alto | M-398 |
+| 8 | Teclado PS/2 por IRQ1 real | M-400 |
+| 9a–9b | Disco virtio-blk por DMA y FAT12/16 de solo lectura | M-402, M-403 |
+| 10a–10e | Red virtio-net: ARP, ping ICMP, DHCP, TCP mínimo y DNS mínimo | M-404 a M-417 |
+| 11a–11b | Ratón PS/2 por IRQ12 y audio AC'97 con micrófono por DMA | M-413, M-416 |
+| 12a–12d | Puerta `int 0x80`, primer programa en anillo 3, punteros validados y NX/W^X | M-418 a M-421 |
+| 12e–12g | Fallos de usuario recuperables: el programa muere, el kernel sigue | M-422 a M-424 |
+| 12h–12k | Pid y tabla, estado, espera con plazo y ceder CPU (llamadas 6 a 9) | M-425 a M-429 |
+| 12l–12n | Cola de listos, preempción por tick y ronda de tres procesos | M-430 a M-432 |
+| 12o–12r | Prioridades ponderadas, prioridad propia, envejecimiento y ticks de CPU propios (llamadas 10 y 11) | M-433 a M-436 |
+| 12s–12t | Mapa propio por proceso con CR3 y código físico propio en la misma dirección virtual | M-438, M-439 |
+
+Lo que falta, declarado: cargador de programas desde disco, Chase
+Go corriendo encima, escritura FAT, NVMe/AHCI, TLS, USB HID,
+gráfico liviano, IRQ de disco/red/audio y Wi-Fi chip por chip. El
+detalle etapa por etapa, con medidas y límites, sigue abajo y en
+`docs/ROADMAP.md`.
+
 ## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **57.344
-  bytes** en la etapa 12i (SHA-256
-  `67c70feede885a1e300aae9142f44cbba28fef1b134dce9daa8fe13dbe5e0933`,
-  medido en la corrida M-426).
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **70.656
+  bytes** medido en el clon de la etapa 12t (SHA-256
+  `75c8074863dbad0057b2938251801c1131c222ea478abb3745415c6e245c30ce`).
+  La cifra anterior de 57.344 bytes era de la etapa 12i (M-426) y
+  el archivo `evidencia/BOOTX64.EFI` es de una etapa vieja: ninguno
+  de los dos debe citarse como medida actual.
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
   PS/2 **por IRQ1 real** (etapa 8, M-400: PIC 8259A remapeado
@@ -526,8 +571,18 @@ rustup target add x86_64-unknown-uefi
 sh scripts/probar-qemu.sh   # compila, arranca OVMF/QEMU y verifica
 ```
 
+La prueba pasa solo si al final se lee
+`PRUEBA QEMU OK: nucleo hibrido etapa 12t`. La guía completa, con
+requisitos, qué hace el script paso a paso y qué mirar si algo
+falla, está en `docs/PROBAR-EN-QEMU.md`. Ejemplo de lectura: si
+usted ve `CHASEOS_RUST_USER_CODE_OK`, en esa corrida cada proceso
+ejecutó su propia página física de código en la misma dirección
+virtual, que es lo que la etapa 12t tenía que demostrar.
+
 En USB real: partición FAT32 con `EFI/BOOT/BOOTX64.EFI` y arranque
-UEFI (desactivar arranque seguro si el equipo lo exige).
+UEFI (desactivar arranque seguro si el equipo lo exige). Ojo con el
+límite honesto: en hardware real todavía no hay Wi-Fi, ni NVMe/AHCI,
+ni USB HID en este kernel, así que la prueba seria hoy es QEMU.
 
 ## Límites honestos
 
@@ -556,5 +611,10 @@ encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.
 
-Documentos: `docs/DISENO-HIBRIDO.md`, `docs/COSECHA-GITHUB.md`,
-`docs/ANDROID-KOTLIN.md`, `docs/ROADMAP.md`.
+Documentos: `docs/FILOSOFIA.md` (la filosofía canónica),
+`docs/ARQUITECTURA.md` (cómo está armado, en español sencillo),
+`docs/PROBAR-EN-QEMU.md` (guía paso a paso),
+`docs/PLAN-ACELERACION-M442.md` (carriles y criterios de
+aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
+`docs/DISENO-HIBRIDO.md`, `docs/COSECHA-GITHUB.md` y
+`docs/ANDROID-KOTLIN.md`.

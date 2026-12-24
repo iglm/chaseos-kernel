@@ -43,3 +43,18 @@ arranque, superficie de ataque, agente como init de primera clase,
 español latinoamericano por defecto, modelo sugerido según equipo,
 y cero gasto obligatorio. Puppy es la inspiración de ligereza:
 todo en RAM, USB en vivo, persistencia simple, instalar si se quiere.
+
+## Estado al 2026-12-24 (etapa 12t)
+
+El diseño ya no es solo papel: el kernel Rust arranca por UEFI sin
+Linux ni Windows debajo, habla con pantalla, teclado y ratón PS/2
+por IRQ, disco virtio-blk con FAT de solo lectura, red virtio-net
+con ARP, ping, DHCP, TCP y DNS mínimos, audio AC'97 por DMA, y corre
+hasta tres procesos de anillo 3 en ronda con preempción, prioridades
+con envejecimiento y mapa y código físico propios por proceso, todo
+probado en QEMU con marcadores en `evidencia/`. Lo que todavía no
+existe, declarado: el binario Go de Chase corriendo encima, cargador
+de programas desde disco, escritura FAT, Wi-Fi, USB HID y gráfico
+liviano. El mapa completo está en el README, la arquitectura en
+`docs/ARQUITECTURA.md` y el plan por carriles en
+`docs/PLAN-ACELERACION-M442.md`.
