@@ -382,6 +382,17 @@ aplique, prueba en hardware real declarada como tal.
    sin caps lock ni repetición automática, memoria DMA retenida
    hasta apagar. Evidencia
    `evidencia/prueba-qemu-m451-usb-hid-terminal-2026-12-24.log`.
+6k. ✅ M-452 IRQ xHCI del teclado USB (2026-12-24): MSI-X
+   preferida (entrada 0, vector 81 al LAPIC; MSI y luego INTx de
+   respaldo), `IMAN.IE` + `USBCMD.INTE`; el manejador cuenta,
+   limpia `IMAN.IP`/RW1C de `USBSTS`, apaga IE hasta que la
+   terminal consume el evento y avanza ERDP, y manda EOI. La
+   INTx de QEMU (línea 11) está compartida con otro PCI en
+   tormenta (`USBSTS=0` medido), por eso MSI-X manda. En QEMU
+   35 interrupciones, 0 ajenas, 17 teclas, 0 errores. Marcador
+   `CHASEOS_RUST_USB_HID_IRQ_OK`. Suite: 72 derivados, 71
+   exigibles, 1 exento ath9k. Evidencia
+   `evidencia/prueba-qemu-m452-usb-hid-irq-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

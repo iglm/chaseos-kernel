@@ -14362,8 +14362,12 @@ impl Xhci {
 // escribe nada), traducidas a los mismos bytes que entrega el
 // PS/2: letras con mayuscula por shift, enter, borrado, escape,
 // flechas e inicio/fin/suprimir como codigos internos 0x80..0x86
-// y Ctrl+letra como codigo de control. Limites honestos: sondeo
-// en el bucle de la terminal, todavia sin IRQ xHCI; durante un
+// y Ctrl+letra como codigo de control. M-452 suma la IRQ xHCI
+// por INTx PCI (misma ruta PIC del AC'97): el manejador solo
+// cuenta, limpia IMAN.IP/USBSTS.EINT y despierta el hlt de la
+// terminal, que sigue consumiendo el anillo de eventos; si la
+// linea no se puede armar, el sondeo queda de respaldo
+// declarado. Limites honestos: durante un
 // comando largo solo queda buffered un informe en el TRB
 // pendiente (lo demas lo guarda el dispositivo si puede); sin
 // hubs, sin raton HID, sin caps lock ni repeticion automatica;
@@ -14393,6 +14397,230 @@ static mut USB_HID_Q_TAIL: usize = 0;
 static mut USB_HID_TERMINAL_KEYS: u64 = 0;
 static mut USB_HID_ERRORS: u64 = 0;
 static mut USB_HID_MARKER_SENT: bool = false;
+// M-452: IRQ xHCI por INTx. El manejador no toca el anillo de
+// eventos (eso lo hace la terminal al despertar): solo cuenta,
+// limpia la fuente de nivel y manda EOI, como el del AC'97.
+static XHCI_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+static XHCI_IRQ_LINE: AtomicU64 = AtomicU64::new(0xFF);
+static XHCI_IRQ_PIN: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_VECTOR: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_OTHER: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_OP: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_RUNTIME: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_MSI: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+extern "C" fn chase_xhci_irq_handler() {
+    unsafe {
+        XHCI_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        let op = XHCI_IRQ_OP.load(Ordering::Relaxed);
+        let runtime = XHCI_IRQ_RUNTIME.load(Ordering::Relaxed);
+        let mut own = false;
+        // USBSTS RW1C: HSE(2), EINT(3), PCD(4), HCE(12). Un
+        // PCD de la enumeracion sin limpiar deja la linea de
+        // nivel levantada y el manejador re-entra sin parar
+        // aunque EINT este limpio (medido en QEMU, linea 11).
+        let sts = if op != 0 { xhci_r32(op + 0x04) } else { 0 };
+        let iman = if runtime != 0 { xhci_r32(runtime + 0x20) } else { 0 };
+        if op != 0 && runtime != 0 && (sts & 0x101C != 0 || iman & 1 != 0) {
+            own = true;
+            // IMAN: IP (bit 0) RW1C y IE (bit 1) se apaga
+            // hasta que la terminal consuma el evento y avance
+            // ERDP; con IE encendido y el evento aun sin
+            // consumir, la linea de nivel re-entra sin parar y
+            // el hilo principal nunca corre (medido en QEMU).
+            // usb_hid_poll re-enciende IE tras consumir.
+            xhci_w32(runtime + 0x20, 1);
+            xhci_w32(op + 0x04, sts & 0x101C); // USBSTS RW1C
+        }
+        if !own {
+            // Aun sin fuente visible, IE se apaga: dejarlo
+            // encendido con la linea levantada es tormenta
+            // segura; el sondeo lo re-enciende al consumir.
+            if runtime != 0 {
+                xhci_w32(runtime + 0x20, 1);
+            }
+            XHCI_IRQ_OTHER.fetch_add(1, Ordering::Relaxed);
+        }
+        let irq = XHCI_IRQ_LINE.load(Ordering::Relaxed);
+        if !own && irq == 7 {
+            outb(0x20, 0x0B);
+            if inb(0x20) & 0x80 == 0 {
+                PS2_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        if !own && irq == 15 {
+            outb(0xA0, 0x0B);
+            if inb(0xA0) & 0x80 == 0 {
+                PS2_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+                outb(0x20, 0x20);
+                return;
+            }
+        }
+        if XHCI_IRQ_MSI.load(Ordering::Relaxed) {
+            apic_write(APIC_EOI, 0);
+        } else if (8..16).contains(&irq) {
+            outb(0xA0, 0x20);
+            outb(0x20, 0x20);
+        } else {
+            outb(0x20, 0x20);
+        }
+    }
+}
+
+global_asm!(
+    ".global chase_xhci_irq_stub",
+    "chase_xhci_irq_stub:",
+    "push rbp", "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16", "sub rsp, 32",
+    "call chase_xhci_irq_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp", "iretq",
+);
+
+extern "C" {
+    fn chase_xhci_irq_stub();
+}
+
+// Arma la IRQ INTx del xHCI y enciende IMAN.IE + USBCMD.INTE.
+// Solo se llama con el teclado ya persistente, para que el
+// contador mida informes de la terminal y no la enumeracion.
+// Si la linea falta, choca con una duena conocida o con la del
+// AC'97 ya armada, devuelve false y manda el sondeo declarado.
+unsafe fn xhci_irq_arm(bus: u32, dev: u32, func: u32, op: u64, runtime: u64) -> bool {
+    XHCI_IRQ_ARMED.store(false, Ordering::Relaxed);
+    let irq_reg = pci_read(bus, dev, func, 0x3C);
+    let line = (irq_reg & 0xFF) as u64;
+    let pin = ((irq_reg >> 8) & 0xFF) as u64;
+    XHCI_IRQ_LINE.store(line, Ordering::Relaxed);
+    XHCI_IRQ_PIN.store(pin, Ordering::Relaxed);
+    XHCI_IRQ_OP.store(op, Ordering::Relaxed);
+    XHCI_IRQ_RUNTIME.store(runtime, Ordering::Relaxed);
+    XHCI_IRQ_COUNT.store(0, Ordering::Relaxed);
+    XHCI_IRQ_OTHER.store(0, Ordering::Relaxed);
+    if !PS2_IRQ_OK.load(Ordering::Relaxed) || APIC_BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    // MSI preferida: la INTx del xHCI en QEMU (linea 11) esta
+    // compartida con otro PCI que deja la linea levantada y
+    // produce tormenta aunque el xHCI se limpie (medido). MSI
+    // no comparte linea: mensaje al LAPIC, vector propio 0x51.
+    let mut msi_cap: u32 = 0;
+    let mut msix_cap: u32 = 0;
+    if pci_read(bus, dev, func, 0x04) & (1 << 20) != 0 {
+        let mut cap = pci_read(bus, dev, func, 0x34) & 0xFC;
+        for _ in 0..48 {
+            if cap == 0 { break; }
+            let v = pci_read(bus, dev, func, cap);
+            if v & 0xFF == 0x05 { msi_cap = cap; }
+            if v & 0xFF == 0x11 { msix_cap = cap; }
+            cap = (v >> 8) & 0xFC;
+        }
+    }
+    if msix_cap != 0 {
+        // MSI-X (lo que trae qemu-xhci): entrada 0 de la tabla
+        // en su BAR, vector propio, sin compartir linea.
+        let vector: u64 = 0x51;
+        XHCI_IRQ_VECTOR.store(vector, Ordering::Relaxed);
+        XHCI_IRQ_MSI.store(true, Ordering::Relaxed);
+        asm!("cli", options(nomem, nostack));
+        set_idt_entry(vector as usize, chase_xhci_irq_stub as *const () as u64);
+        let table = pci_read(bus, dev, func, msix_cap + 4);
+        let bir = table & 0x7;
+        let table_off = (table & !0x7) as u64;
+        let bar_lo = pci_read(bus, dev, func, 0x10 + bir * 4);
+        let mut bar_base = (bar_lo & !0xF) as u64;
+        if (bar_lo >> 1) & 3 == 2 {
+            bar_base |= (pci_read(bus, dev, func, 0x14 + bir * 4) as u64) << 32;
+        }
+        let entry = bar_base + table_off;
+        xhci_w32(entry + 12, 1); // enmascarada mientras se programa
+        xhci_w32(entry, 0xFEE0_0000);
+        xhci_w32(entry + 4, 0);
+        xhci_w32(entry + 8, vector as u32);
+        xhci_w32(entry + 12, 0); // desenmascarar entrada 0
+        let v = pci_read(bus, dev, func, msix_cap);
+        // Enable (bit 15 del control), function mask (14) en 0.
+        pci_write(bus, dev, func, msix_cap, (v | (1 << 31)) & !(1 << 30));
+        let cmd = pci_read(bus, dev, func, 0x04);
+        pci_write(bus, dev, func, 0x04, cmd | (1 << 10));
+    } else if msi_cap != 0 {
+        let vector: u64 = 0x51;
+        XHCI_IRQ_VECTOR.store(vector, Ordering::Relaxed);
+        XHCI_IRQ_MSI.store(true, Ordering::Relaxed);
+        asm!("cli", options(nomem, nostack));
+        set_idt_entry(vector as usize, chase_xhci_irq_stub as *const () as u64);
+        let ctl = pci_read(bus, dev, func, msi_cap) >> 16;
+        let is64 = ctl & (1 << 7) != 0;
+        let pvm = ctl & (1 << 8) != 0;
+        // Direccion LAPIC (destino BSP, id 0) y dato: vector,
+        // entrega fija, disparo por flanco.
+        pci_write(bus, dev, func, msi_cap + 4, 0xFEE0_0000);
+        let data_off = if is64 {
+            pci_write(bus, dev, func, msi_cap + 8, 0);
+            msi_cap + 12
+        } else { msi_cap + 8 };
+        pci_write(bus, dev, func, data_off, vector as u32);
+        if pvm {
+            pci_write(bus, dev, func, data_off + 4, 0); // mascara: ninguna
+        }
+        let v = pci_read(bus, dev, func, msi_cap);
+        pci_write(bus, dev, func, msi_cap, v | (1 << 16)); // MSI enable
+        // INTx apagada en el comando PCI para que no compita.
+        let cmd = pci_read(bus, dev, func, 0x04);
+        pci_write(bus, dev, func, 0x04, cmd | (1 << 10));
+    } else {
+        XHCI_IRQ_MSI.store(false, Ordering::Relaxed);
+        if pin == 0 || pin > 4 || line >= 16
+            || matches!(line, 0 | 1 | 2 | 12)
+            || (AC97_IRQ_ARMED.load(Ordering::Relaxed)
+                && AC97_IRQ_LINE.load(Ordering::Relaxed) == line)
+        {
+            return false;
+        }
+        let vector = if line < 8 { 0x28 + line } else { 0x30 + (line - 8) };
+        XHCI_IRQ_VECTOR.store(vector, Ordering::Relaxed);
+        asm!("cli", options(nomem, nostack));
+        set_idt_entry(vector as usize, chase_xhci_irq_stub as *const () as u64);
+        let elcr = if line < 8 { 0x4D0u16 } else { 0x4D1u16 };
+        outb(elcr, inb(elcr) | (1u8 << (line % 8)));
+        if line < 8 {
+            outb(0x21, inb(0x21) & !(1u8 << line));
+        } else {
+            outb(0x21, inb(0x21) & !0x04);
+            outb(0xA1, inb(0xA1) & !(1u8 << (line - 8)));
+        }
+    }
+    // Limpiar un EINT viejo antes de encender, para no contar
+    // como IRQ de terminal un evento de la enumeracion.
+    xhci_w32(runtime + 0x20, 1); // IMAN.IP, IE aun en 0
+    xhci_w32(op + 0x04, 0x101C); // USBSTS RW1C viejos
+    xhci_w32(runtime + 0x20, 0b10); // IMAN.IE=1
+    xhci_w32(op, xhci_r32(op) | (1 << 2)); // USBCMD.INTE
+    XHCI_IRQ_ARMED.store(true, Ordering::Relaxed);
+    asm!("sti", options(nomem, nostack));
+    true
+}
+
+unsafe fn xhci_irq_disable() {
+    if XHCI_IRQ_ARMED.swap(false, Ordering::Relaxed) {
+        let op = XHCI_IRQ_OP.load(Ordering::Relaxed);
+        let runtime = XHCI_IRQ_RUNTIME.load(Ordering::Relaxed);
+        if op != 0 {
+            xhci_w32(op, xhci_r32(op) & !(1 << 2));
+            xhci_w32(op + 0x04, 1 << 3);
+        }
+        if runtime != 0 {
+            xhci_w32(runtime + 0x20, 1); // IP limpio, IE=0
+        }
+    }
+}
 
 // Encola el siguiente TRB normal de 8 bytes en el anillo del
 // endpoint de interrupcion y toca el timbre de la ranura. El
@@ -14486,6 +14714,12 @@ unsafe fn usb_hid_poll() {
         let trb = USB_HID_EVT_RING.add(USB_HID_EVT_IDX * 16);
         let control = ptr::read_volatile(trb.add(12) as *const u32);
         if control & 1 != USB_HID_EVT_CYCLE {
+            // Sin evento: re-armar IE por si el manejador lo
+            // apago y el evento ya se consumio; si hay uno
+            // pendiente, la IRQ entra de una al encenderlo.
+            if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+                xhci_w32(USB_HID_RUNTIME + 0x20, 0b10);
+            }
             return; // sin evento: la terminal sigue su bucle
         }
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -14500,11 +14734,14 @@ unsafe fn usb_hid_poll() {
             USB_HID_RUNTIME + 0x38,
             (USB_HID_EVT_RING as u64 + (USB_HID_EVT_IDX as u64) * 16) | (1 << 3),
         );
-        xhci_w32(USB_HID_RUNTIME + 0x20, 1); // IMAN.IP: limpiar
+        // IMAN.IP RW1C; IE se re-enciende abajo al terminar de
+        // consumir (el manejador lo apaga para no re-entrar).
+        xhci_w32(USB_HID_RUNTIME + 0x20, 1);
         xhci_w32(USB_HID_OP + 0x04, 1 << 3); // USBSTS.EINT: limpiar
         let kind = (control >> 10) & 0x3F;
         let code = status >> 24;
         if kind == 34 {
+            xhci_irq_disable();
             USB_HID_ACTIVE = false;
             USB_HID_PENDING = false;
             print("\nusb hid: cambio de puerto ");
@@ -14522,6 +14759,7 @@ unsafe fn usb_hid_poll() {
         let got = 8u32.saturating_sub(residual);
         if (code != 1 && code != 13) || got < 3 {
             USB_HID_ERRORS += 1;
+            xhci_irq_disable();
             USB_HID_ACTIVE = false;
             print("\nusb hid: informe fallo codigo ");
             print_u64(code as u64);
@@ -14555,6 +14793,9 @@ unsafe fn usb_hid_poll() {
         }
         USB_HID_PREV = keys;
         usb_hid_enqueue();
+        if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+            xhci_w32(USB_HID_RUNTIME + 0x20, 0b10); // IE otra vez
+        }
     }
 }
 
@@ -14720,6 +14961,24 @@ unsafe fn report_usb() {
         print(", errores contados: ");
         print_u64(USB_HID_ERRORS);
         print("\n");
+        if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+            print("usb hid irq xhci linea ");
+            print_u64(XHCI_IRQ_LINE.load(Ordering::Relaxed));
+            print(" pin ");
+            print_u64(XHCI_IRQ_PIN.load(Ordering::Relaxed));
+            print(" vector ");
+            print_u64(XHCI_IRQ_VECTOR.load(Ordering::Relaxed));
+            print(" interrupciones ");
+            print_u64(XHCI_IRQ_COUNT.load(Ordering::Relaxed));
+            print(" ajenas ");
+            print_u64(XHCI_IRQ_OTHER.load(Ordering::Relaxed));
+            print("\n");
+            if XHCI_IRQ_COUNT.load(Ordering::Relaxed) > 0 {
+                serial_write("CHASEOS_RUST_USB_HID_IRQ_OK\n");
+            }
+        } else {
+            print("usb hid irq xhci no armada: sondeo declarado\n");
+        }
         return;
     }
     // Descubrimiento PCI: clase 0C (bus serial), subclase 03
@@ -15612,6 +15871,18 @@ unsafe fn report_usb() {
         }
         USB_HID_Q_HEAD = 0;
         USB_HID_Q_TAIL = 0;
+            let irq_armed = xhci_irq_arm(bus, dev, func, op, xhci.runtime);
+        print("usb hid irq xhci linea ");
+        print_u64(XHCI_IRQ_LINE.load(Ordering::Relaxed));
+        print(" pin ");
+        print_u64(XHCI_IRQ_PIN.load(Ordering::Relaxed));
+        print(" vector ");
+        print_u64(XHCI_IRQ_VECTOR.load(Ordering::Relaxed));
+        print(if irq_armed {
+            " armada si (MSI/INTx, despierta la terminal)\n"
+        } else {
+            " armada no (sondeo declarado)\n"
+        });
         usb_hid_enqueue();
         USB_HID_ACTIVE = true;
         hid_ok = true;
@@ -15635,7 +15906,7 @@ unsafe fn report_usb() {
         }
     }
     if ok {
-        print("usb hid persistente: teclado USB conectado a la terminal chase> por sondeo del anillo de eventos (sin IRQ xHCI todavia)\n");
+        print("usb hid persistente: teclado USB conectado a la terminal chase> (IRQ xHCI despierta, anillo de eventos se consume al despertar; sondeo de respaldo)\n");
         serial_write("CHASEOS_RUST_XHCI_OK\n");
         if hid_ok {
             serial_write("CHASEOS_RUST_USB_HID_OK\n");
@@ -15697,7 +15968,7 @@ unsafe fn run_tasks() {
 
 unsafe fn report_drivers() {
     print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 + teclado HID persistente a la terminal (usb), virtio-rng legacy + RDRAND/RDSEED (rng), consola GOP con scroll/ANSI/historial (consola), SMP MADT INIT/SIPI con AP aparcados (smp), cargador CHX1 desde FAT (cargador/cargar)\n");
-    print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), USB bulk y raton HID, IRQ xHCI, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
+    print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), USB bulk y raton HID, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 

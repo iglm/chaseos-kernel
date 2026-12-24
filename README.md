@@ -54,9 +54,10 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-448 | Reintento DNS acotado ante respuesta perdida: hasta 3 intentos por nombre con id nuevo, espera ~3 s por ticks | M-448 |
 | M-449 | Informe USB HID real: endpoint de interrupción IN configurado (Configure Endpoint), protocolo boot y tecla verificada en QEMU | M-449 |
 | M-451 | Teclado USB HID persistente: tras `usb` el controlador queda vivo y las teclas entran a la terminal `chase>` por sondeo del anillo de eventos | M-451 |
+| M-452 | IRQ xHCI por MSI-X (vector 81): el manejador cuenta, limpia IMAN/USBSTS y despierta la terminal; INTx de respaldo declarado | M-452 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
-escritura NVMe/AHCI, TLS, USB bulk y ratón HID, IRQ xHCI, gráfico
+escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
 liviano, IRQ de disco/red, planificación en los AP y Wi-Fi chip
 por chip. El
 detalle etapa por etapa, con medidas y límites, sigue abajo y en
@@ -860,6 +861,25 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   ratón HID, sin caps lock ni repetición automática; la memoria
   DMA del estado persistente queda retenida hasta apagar.
   Evidencia `evidencia/prueba-qemu-m451-usb-hid-terminal-2026-12-24.log`.
+- **IRQ xHCI del teclado USB** (M-452, marcador
+  `CHASEOS_RUST_USB_HID_IRQ_OK`): al quedar el teclado persistente
+  se arma la interrupción del controlador, MSI-X preferida
+  (entrada 0 de la tabla, vector 81 al LAPIC; MSI y luego INTx de
+  respaldo si no hay MSI-X), con `IMAN.IE` y `USBCMD.INTE`
+  encendidos. El manejador solo cuenta, limpia `IMAN.IP` y los
+  bits RW1C de `USBSTS`, apaga IE hasta que la terminal consume
+  el evento y avanza ERDP, y manda EOI; la terminal sigue
+  consumiendo el anillo de eventos al despertar del `hlt`, con el
+  sondeo de respaldo si la IRQ no se puede armar. La INTx en QEMU
+  (línea 11) resultó compartida con otro PCI que dejaba la línea
+  levantada en tormenta, medido con `USBSTS=0`; por eso MSI-X
+  manda. En QEMU: vector 81, 35 interrupciones y 0 ajenas tras
+  teclear `eco usb-terminal` por USB, 17 teclas y 0 errores.
+  Suite: 72 marcadores derivados, 71 exigibles en QEMU y 1 exento
+  ath9k. Límites honestos: un solo informe buffered durante
+  comandos largos, sin hubs, sin ratón HID, sin caps lock ni
+  repetición automática, memoria DMA retenida hasta apagar.
+  Evidencia `evidencia/prueba-qemu-m452-usb-hid-irq-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
