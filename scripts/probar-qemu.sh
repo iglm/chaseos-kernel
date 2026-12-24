@@ -5,13 +5,12 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ESP=${1:-"$ROOT/kernel-rust/esp"}
-if [ ! -f "$ESP/EFI/BOOT/BOOTX64.EFI" ]; then
-  export PATH="$HOME/.cargo/bin:$PATH"
-  (cd "$ROOT/kernel-rust" && cargo build --release)
-  mkdir -p "$ESP/EFI/BOOT"
-  cp "$ROOT/kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi" \
-     "$ESP/EFI/BOOT/BOOTX64.EFI"
-fi
+# Siempre recompilar: probar un BOOTX64.EFI viejo daria un OK falso.
+export PATH="$HOME/.cargo/bin:$PATH"
+(cd "$ROOT/kernel-rust" && cargo build --release)
+mkdir -p "$ESP/EFI/BOOT"
+cp "$ROOT/kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi" \
+   "$ESP/EFI/BOOT/BOOTX64.EFI"
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 [ -f "$CODE" ] || { echo "OVMF no encontrado (paquete ovmf)" >&2; exit 1; }
 TMP=$(mktemp -d)
@@ -42,7 +41,7 @@ while ! grep -q 'CHASEOS_RUST_TERMINAL_OK' "$TMP/serial.log" 2>/dev/null; do
   [ $i -lt 150 ] || { cat "$TMP/serial.log"; echo "FALLO: terminal no vista" >&2; exit 1; }
   sleep 0.2
 done
-for cmd in ayuda init memoria asignador cpu pci reloj drivers tareas excepcion "eco hola-chaseos-hibrido" version; do
+for cmd in ayuda init memoria asignador cpu pci reloj drivers tareas gdt excepcion "eco hola-chaseos-hibrido" version; do
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   sleep 1
 done
@@ -54,9 +53,9 @@ cat "$TMP/serial.log"
 for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
-    CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida"; do
+    CHASEOS_RUST_GDT_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 23" "selectores cs=0x0008"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 4"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 5"
