@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **29.696
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **32.768
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -51,6 +51,16 @@ con auxiliares según el equipo.
   verificando el prefijo `CHASEOS-FAT-ETAPA9B`. Sin escritura,
   sin nombres largos LFN, sin subdirectorios todavía y sin
   NVMe/AHCI todavía.
+- **Red virtio-net legacy con ARP real** (etapa 10a, M-404,
+  comando `red`, marcador `CHASEOS_RUST_VIRTIO_NET_OK`):
+  descubrimiento PCI `1AF4:1000`, MAC leída de la config
+  (`VIRTIO_NET_F_MAC`), colas RX/TX propias y tráfico de ida
+  y vuelta por DMA: un ARP broadcast «quién tiene 10.0.2.2,
+  dile a 10.0.2.15» y la respuesta del gateway de la red de
+  usuario de QEMU verificada en MAC e IP (en QEMU: PCI 0:2.0,
+  MAC `52:54:00:12:34:56`, colas 256/256, gateway
+  `52:55:0a:00:02:02`, 74 bytes recibidos). Sin IP/TCP
+  todavía —eso llega cosechando smoltcp (0BSD)— y sin Wi-Fi.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -83,7 +93,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa9b-2026-12-23.log` (la prueba
+  `evidencia/prueba-qemu-etapa10a-2026-12-23.log` (la prueba
   inyecta teclas PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
@@ -114,7 +124,8 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
-de solo lectura (sin escritura ni NVMe/AHCI), sin red/Wi-Fi,
+de solo lectura (sin escritura ni NVMe/AHCI), red solo
+virtio-net legacy con ARP (sin IP/TCP ni Wi-Fi todavía),
 sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

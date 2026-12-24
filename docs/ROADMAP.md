@@ -42,7 +42,12 @@ aplique, prueba en hardware real declarada como tal.
    prueba. Falta: escritura FAT con diario, nombres largos,
    subdirectorios, IRQ de disco y luego NVMe/AHCI para
    hardware real.
-5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
+5. 🟡 Red: ✅ etapa 10a (2026-12-23, M-404) virtio-net legacy
+   propio (PCI `1AF4:1000`, MAC de config, colas RX/TX) con
+   ARP real de ida y vuelta contra el gateway 10.0.2.2 de
+   QEMU (`CHASEOS_RUST_VIRTIO_NET_OK`, comando `red`). Falta:
+   IP/TCP cosechando smoltcp (0BSD) con crédito, IRQ de red,
+   e1000e/r8169 para hardware real y luego Wi-Fi chip por chip.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.
 7. Chase Go encima: primero init reducido compilado para nuestro

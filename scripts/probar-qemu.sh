@@ -93,7 +93,7 @@ qemu-system-x86_64 -machine q35 -m 256M \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$TMP/VARS.fd" \
   -drive file=fat:rw:"$ESP",format=raw,if=ide \
-  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on \
   -drive file="$TMP/disco.img",format=raw,if=none,id=disco0 \
   -device virtio-blk-pci,drive=disco0,disable-modern=on \
   -display none \
@@ -122,7 +122,7 @@ printf 'sendkey backspace\n' > "$TMP/mon.in"
 sleep 1
 printf 'sendkey shift\n' > "$TMP/mon.in"
 sleep 1
-for cmd in ayuda init memoria asignador cpu pci reloj drivers disco fat tareas gdt paginacion teclado temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+for cmd in ayuda init memoria asignador cpu pci reloj drivers disco fat red tareas gdt paginacion teclado temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   # calibrar espera dos cambios de segundo del RTC: darle aire
   # para que los comandos siguientes no se pierdan en el FIFO.
@@ -137,7 +137,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -149,4 +149,4 @@ awk '/ticks APIC por segundo RTC:/{n++; v=$6} END{
   }
   print "segunda medicion tras calibrar: " v " ticks/s (meta 1000)"
 }' "$TMP/serial.log"
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 9b"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 10a"
