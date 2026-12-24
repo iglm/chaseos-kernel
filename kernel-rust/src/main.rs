@@ -562,6 +562,18 @@ static mut CONSOLE_ANSI_OK: bool = false;
 static mut CONSOLE_ERASE_OK: bool = false;
 static mut CONSOLE_SCROLL_OK: bool = false;
 static mut CONSOLE_MARKER_SENT: bool = false;
+// M-456: efecto de scroll lock en la terminal. Con scroll lock
+// activo (tecla USB HID 0x47, M-455) la consola GOP deja de
+// desplazar: la fila inferior se reutiliza para la linea nueva
+// y las filas superiores quedan congeladas, como el scroll
+// lock clasico. El serial sigue recibiendo todo (print escribe
+// serial antes que GOP), asi el registro no pierde nada. Se
+// cuentan las lineas retenidas y se verifica que SCROLL_COUNT
+// no se movio entre encender y apagar.
+static mut SCROLL_LOCK_HELD_LINES: u64 = 0;
+static mut SCROLL_LOCK_SCROLL_AT_ON: u64 = 0;
+static mut SCROLL_LOCK_HELD_AT_ON: u64 = 0;
+static mut SCROLL_LOCK_VERIFIED: bool = false;
 // Buffer de texto en RAM: fb_putc solo toca celdas y el
 // framebuffer se redibuja al mostrar el prompt o en reposo.
 // Dibujar/scrollear el GOP en cada linea retrasaba reponer el
@@ -803,8 +815,28 @@ unsafe fn fb_newline() {
         return;
     }
     if CURSOR_ROW + 1 >= rows {
-        fb_scroll_up();
-        CURSOR_ROW = rows - 1;
+        if USB_HID_SCROLL {
+            // M-456: scroll lock congela el desplazamiento. La
+            // linea nueva reutiliza la fila inferior (se limpia
+            // para no mezclar textos) y el resto de la pantalla
+            // queda como estaba; la linea que habria subido se
+            // cuenta como retenida. Nada se pierde del todo: el
+            // serial ya recibio el texto completo en print().
+            SCROLL_LOCK_HELD_LINES += 1;
+            CURSOR_ROW = rows - 1;
+            let last = (rows as usize - 1) * CELL_MAX_COLS;
+            let mut col = 0;
+            while col < CELL_MAX_COLS {
+                CELL_CH[last + col] = b' ';
+                CELL_FG[last + col] = pack_rgb(FG_RGB);
+                CELL_BG[last + col] = pack_rgb(BG_RGB);
+                col += 1;
+            }
+            FB_DIRTY = true;
+        } else {
+            fb_scroll_up();
+            CURSOR_ROW = rows - 1;
+        }
     } else {
         CURSOR_ROW += 1;
     }
@@ -15028,6 +15060,19 @@ unsafe fn usb_hid_poll() {
                     _ => {
                         USB_HID_SCROLL = !USB_HID_SCROLL;
                         USB_HID_SCROLL_TOGGLES += 1;
+                        // M-456: al encender se anota el contador
+                        // de desplazamientos; al apagar, si hubo
+                        // lineas retenidas y el contador no se
+                        // movio, el congelamiento queda verificado
+                        // por el propio kernel, no solo declarado.
+                        if USB_HID_SCROLL {
+                            SCROLL_LOCK_SCROLL_AT_ON = SCROLL_COUNT;
+                            SCROLL_LOCK_HELD_AT_ON = SCROLL_LOCK_HELD_LINES;
+                        } else if SCROLL_LOCK_HELD_LINES >= SCROLL_LOCK_HELD_AT_ON + 2
+                            && SCROLL_COUNT == SCROLL_LOCK_SCROLL_AT_ON
+                        {
+                            SCROLL_LOCK_VERIFIED = true;
+                        }
                     }
                 }
                 led_pending = true;
@@ -15265,6 +15310,15 @@ unsafe fn report_usb() {
             && !USB_HID_SCROLL
         {
             serial_write("CHASEOS_RUST_USB_HID_LOCKS_OK\n");
+        }
+        // M-456: efecto de scroll lock informado con su conteo.
+        print("usb hid scroll lock efecto: ");
+        print_u64(SCROLL_LOCK_HELD_LINES);
+        print(" lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado ");
+        print(if SCROLL_LOCK_VERIFIED { "si" } else { "no" });
+        print("\n");
+        if SCROLL_LOCK_VERIFIED && SCROLL_LOCK_HELD_LINES >= 2 && !USB_HID_SCROLL {
+            serial_write("CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK\n");
         }
         print("usb hid repeticion automatica: ");
         print_u64(USB_HID_REPEATS);

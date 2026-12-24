@@ -427,9 +427,23 @@ aplique, prueba en hardware real declarada como tal.
    2 alternancias por luz, 6 LED código 1, 117 IRQ xHCI
    0 ajenas. Marcador `CHASEOS_RUST_USB_HID_LOCKS_OK`.
    Suite: 75 derivados, 74 exigibles, 1 exento ath9k.
-   Límites: scroll sin efecto en terminal, sin hubs ni
-   ratón HID. Evidencia
+   Límites: scroll sin efecto en terminal (resuelto en
+   M-456), sin hubs ni ratón HID. Evidencia
    `evidencia/prueba-qemu-m455-usb-hid-locks-2026-12-24.log`.
+6o. ✅ M-456 efecto de scroll lock en la terminal
+   (2026-12-24): con scroll lock activo la consola GOP no
+   desplaza (la fila inferior se reutiliza, el resto queda
+   congelado) y el serial recibe todo; el kernel cuenta las
+   líneas retenidas y verifica que el contador de
+   desplazamientos no se movió entre encender y apagar. En
+   QEMU `ayuda` y `eco scroll-congelado` por USB con scroll
+   activo: 48 líneas retenidas, congelamiento verificado sí,
+   91 teclas, 0 errores, 8 LED código 1, 175 IRQ xHCI
+   0 ajenas. Marcador `CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK`.
+   Suite: 76 derivados, 75 exigibles, 1 exento ath9k.
+   Límites: lo retenido no se repite en pantalla al apagar
+   (queda en el serial), sin hubs ni ratón HID. Evidencia
+   `evidencia/prueba-qemu-m456-usb-hid-scroll-lock-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

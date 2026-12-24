@@ -58,6 +58,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-453 | Caps lock en teclado USB HID: alterna estado, letras con shift XOR caps y LED por SET_REPORT de salida por EP0 | M-453 |
 | M-454 | Repetición automática de tecla USB HID mantenida: retardo 500 ms e intervalo 100 ms según ticks APIC, soltar detiene | M-454 |
 | M-455 | Num lock y scroll lock en teclado USB HID: LED combinados con caps en SET_REPORT y teclado numérico (dígitos con num, navegación sin num) | M-455 |
+| M-456 | Efecto de scroll lock en la terminal: congela el desplazamiento de la consola GOP, cuenta las líneas retenidas y el serial sigue completo | M-456 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
@@ -936,11 +937,31 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   LED verificados código 1, 0 errores LED, 11 repeticiones y
   117 interrupciones xHCI con 0 ajenas. Suite: 75 marcadores
   derivados, 74 exigibles en QEMU y 1 exento ath9k. Límites
-  honestos: scroll lock solo alterna su luz (sin efecto en la
-  terminal todavía), un solo informe buffered durante comandos
+  honestos: scroll lock solo alternaba su luz (efecto en la
+  terminal desde M-456), un solo informe buffered durante comandos
   largos, sin hubs ni ratón HID, memoria DMA retenida hasta
   apagar. Evidencia
   `evidencia/prueba-qemu-m455-usb-hid-locks-2026-12-24.log`.
+- **Efecto de scroll lock en la terminal** (M-456, marcador
+  `CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK`): con scroll lock activo
+  la consola GOP deja de desplazar, como el scroll lock
+  clásico: la línea nueva reutiliza la fila inferior y las
+  filas superiores quedan congeladas, mientras el serial sigue
+  recibiendo todo el texto porque `print()` escribe serial
+  antes que GOP. El kernel cuenta las líneas retenidas y
+  verifica él mismo que el contador de desplazamientos no se
+  movió entre encender y apagar. En QEMU: con scroll activo se
+  ejecutaron `ayuda` (salida larga) y `eco scroll-congelado`
+  tecleados por USB; segundo `usb` informa 48 líneas retenidas
+  sin desplazar, congelamiento verificado sí, 91 teclas, 0
+  errores, 8 LED verificados código 1, 0 errores LED, 12
+  repeticiones y 175 interrupciones xHCI con 0 ajenas. Suite:
+  76 marcadores derivados, 75 exigibles en QEMU y 1 exento
+  ath9k. Límites honestos: las líneas retenidas no se repiten
+  en pantalla al apagar (quedan en el serial), un solo informe
+  buffered durante comandos largos, sin hubs ni ratón HID,
+  memoria DMA retenida hasta apagar. Evidencia
+  `evidencia/prueba-qemu-m456-usb-hid-scroll-lock-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
