@@ -236,12 +236,29 @@ con auxiliares según el equipo.
   cargador PE/UEFI y el compilador optimizaba fuera la
   comprobación de alineación, con `#PF` al entrar; se reserva
   12288 bytes y la base útil se alinea a 8192 en ejecución.
-  Límites honestos: un solo programa y un solo rango, sin
-  mapa por proceso ni planificador, y un `#PF` de usuario
-  todavía no se recupera matando solo al programa.
+  Límites honestos de esa etapa: un solo programa y un solo
+  rango, sin mapa por proceso ni planificador (el `#PF` de
+  usuario lo cerró la etapa 12e, ver abajo).
+- **Recuperación de `#PF` de usuario** (etapa 12e, M-422,
+  marcador `CHASEOS_RUST_USER_PF_OK`): si el programa de
+  anillo 3 toca memoria que no debe, el manejador de
+  excepciones lo termina solo a él con código 139
+  (128+11, como un SIGSEGV) y el núcleo sigue vivo en la
+  terminal, en vez de detener todo el equipo. Solo se
+  recupera el `#PF` (vector 14) que viene de anillo 3 (CS
+  con RPL 3 y bit U/S del código de error) con un programa
+  corriendo; un `#PF` del propio núcleo y cualquier otra
+  excepción siguen deteniendo el núcleo con diagnóstico.
+  La prueba corre un segundo programa que escribe en su
+  página de código RX a propósito: muere con error `0x7`
+  (presente, escritura, usuario), `cr2` en su página de
+  código y CS `0x002B`, y después el núcleo responde la
+  versión `0x000C0005` por `int 0x80`, vivo. Límites
+  honestos: un solo programa y un solo rango, sin mapa por
+  proceso ni planificador preemptivo todavía.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12d-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12e-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -273,7 +290,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12d), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12e), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni

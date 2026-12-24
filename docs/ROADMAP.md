@@ -124,10 +124,19 @@ aplique, prueba en hardware real declarada como tal.
    `CHASEOS_RUST_USER_NX_OK` en QEMU (evidencia
    `evidencia/prueba-qemu-etapa12d-2026-12-24.log`; hallazgo:
    `align(8192)` no lo honra el cargador PE/UEFI, base alineada
-   en ejecución dentro de una reserva de 12288 bytes). Falta:
+   en ejecución dentro de una reserva de 12288 bytes).
+   ✅ Etapa 12e (2026-12-24, M-422): recuperación de `#PF`
+   de usuario — el manejador de excepciones termina solo el
+   programa de anillo 3 que toca memoria prohibida, con
+   código 139, y el núcleo sigue vivo; solo se recupera el
+   vector 14 con CS de anillo 3 y bit U/S, lo demás sigue
+   deteniendo el núcleo con diagnóstico. Programa de prueba
+   que escribe en su código RX: error `0x7`, `cr2` en su
+   página, CS `0x002B`, versión `0x000C0005` respondida
+   después, `CHASEOS_RUST_USER_PF_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12e-2026-12-24.log`). Falta:
    procesos separados con mapa propio por proceso,
-   recuperación de `#PF` de usuario, planificador preemptivo
-   y dormir como llamada.
+   planificador preemptivo y dormir como llamada.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
