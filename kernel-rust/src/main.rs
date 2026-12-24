@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12f (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12i (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -63,7 +63,11 @@
 //! ticks del temporizador APIC con hlt, validando el limite, y
 //! excepciones de usuario recuperables (etapa 12g, M-424): una
 //! instruccion invalida (#UD) u otro fallo propio del programa
-//! de anillo 3 termina solo ese programa con codigo 128+senal.
+//! de anillo 3 termina solo ese programa con codigo 128+senal, e
+//! identidad de proceso (etapa 12h, M-425): pid creciente nunca
+//! reusado y tabla del nucleo, y estado de proceso como llamada
+//! (etapa 12i, M-426): la llamada 7 consulta un pid y devuelve
+//! estado y salida empaquetados, precursor de esperar hijos.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -1659,7 +1663,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0008 (etapa 12, revision 8).
+//   3 version: devuelve 0x000C0009 (etapa 12, revision 9).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1671,6 +1675,13 @@ unsafe fn idt_init() {
 //   6 pid: devuelve el pid del proceso de anillo 3 que llama
 //     (etapa 12h, M-425); desde anillo 0 devuelve 0, que es el
 //     nucleo mismo y no un proceso de usuario.
+//   7 estado: rdi = pid a consultar (etapa 12i, M-426);
+//     devuelve (estado << 32) | salida, con estado 1 corriendo
+//     y 2 terminado. Pid 0 devuelve -22 y un pid que no existe
+//     o cuyo hueco ya se reciclo devuelve -3 (no existe ese
+//     proceso), nunca un estado inventado. Es el precursor de
+//     esperar hijos: Chase como init podra preguntar como
+//     termino cada proceso; todavia no bloquea esperando.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1679,7 +1690,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0008;
+const SYSCALL_VERSION: u64 = 0x000C_0009;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1839,6 +1850,19 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 0
             }
         }
+        // 7 estado (etapa 12i, M-426): consultar la ficha de un
+        // pid. Solo vale si el hueco sigue siendo de ese pid:
+        // un pid reciclado o inventado es -3, no el estado de
+        // otro proceso disfrazado.
+        7 => {
+            if arg1 == 0 {
+                return (-22i64) as u64;
+            }
+            match proc_info(arg1) {
+                Some((state, exit, _calls)) => (state << 32) | (exit & 0xFFFF_FFFF),
+                None => (-3i64) as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -1952,6 +1976,16 @@ unsafe fn report_syscall() {
     print("syscall pid desde anillo 0 devolvio ");
     print_u64(kernel_pid);
     print("\n");
+    // Etapa 12i (M-426): estado de pid 0 es -22 y de un pid
+    // inventado es -3; el estado real lo verifica `usuario`.
+    let state_zero = syscall(7, 0, 0);
+    print("syscall estado pid 0 devolvio ");
+    print_i64(state_zero as i64);
+    print("\n");
+    let state_missing = syscall(7, 999_999, 0);
+    print("syscall estado pid inventado devolvio ");
+    print_i64(state_missing as i64);
+    print("\n");
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     print("syscall llamadas contadas ");
     print_u64(before);
@@ -1965,7 +1999,9 @@ unsafe fn report_syscall() {
         && (20..=200).contains(&slept)
         && invalid_sleep as i64 == -22
         && kernel_pid == 0
-        && after == before + 8
+        && state_zero as i64 == -22
+        && state_missing as i64 == -3
+        && after == before + 10
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -2026,7 +2062,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0008",
+    "cmp rax, 0x000c0009",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2110,6 +2146,27 @@ global_asm!(
     "lea rcx, [rip]",
     "and rcx, -4096",
     "cmp rax, [rcx + 4120]",
+    "jne 3f",
+    // Etapa 12i (M-426): consultar el estado propio con la
+    // llamada 7: corriendo es (1 << 32) | 0. Pid inventado
+    // devuelve -3 y pid 0 devuelve -22, sin inventar estados.
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov rdi, [rcx + 4120]",
+    "mov rax, 7",
+    "int 0x80",
+    "mov rcx, 0x100000000",
+    "cmp rax, rcx",
+    "jne 3f",
+    "mov rax, 7",
+    "mov rdi, 999999",
+    "int 0x80",
+    "cmp rax, -3",
+    "jne 3f",
+    "mov rax, 7",
+    "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -2419,7 +2476,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 12 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 15 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -2528,12 +2585,12 @@ unsafe fn report_user() {
     }
     // Etapa 12h (M-425): la tabla debe contar los tres
     // procesos con pids crecientes sin reusar, todos
-    // terminados, salidas 42/139/132 y llamadas 12/0/0 (los
+    // terminados, salidas 42/139/132 y llamadas 15/0/0 (los
     // que murieron por excepcion no alcanzaron a llamar).
     print("usuario tabla de procesos (pid estado salida llamadas):\n");
     let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
     for (pid, want_exit, want_calls) in
-        [(pid_normal, 42u64, 12u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+        [(pid_normal, 42u64, 15u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
     {
         match proc_info(pid) {
             Some((state, exit, calls)) => {
@@ -2559,6 +2616,31 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_PID_OK\n");
     } else {
         print("usuario pid: la tabla no verifico, sin OK\n");
+    }
+    // Etapa 12i (M-426): la llamada 7 desde el nucleo debe
+    // contar lo mismo que la tabla: los tres terminados con
+    // (2 << 32) | salida, y un pid inventado devuelve -3. El
+    // programa normal ya probo desde anillo 3 su propio estado
+    // corriendo (1 << 32), -3 y -22 antes de salir 42.
+    let mut state_ok = true;
+    for (pid, want_exit) in [(pid_normal, 42u64), (pid_fault, 139), (pid_ud, 132)] {
+        let packed = syscall(7, pid, 0);
+        print("usuario estado pid ");
+        print_u64(pid);
+        print(" empaquetado ");
+        print_hex(packed, 16);
+        print("\n");
+        if packed != (2u64 << 32) | want_exit {
+            state_ok = false;
+        }
+    }
+    if syscall(7, 999_999, 0) as i64 != -3 || syscall(7, 0, 0) as i64 != -22 {
+        state_ok = false;
+    }
+    if state_ok && pid_ok {
+        serial_write("CHASEOS_RUST_USER_STATE_OK\n");
+    } else {
+        print("usuario estado: la llamada 7 no verifico, sin OK\n");
     }
 }
 
@@ -5946,7 +6028,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12f: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12i: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

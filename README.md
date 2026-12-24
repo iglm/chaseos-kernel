@@ -11,8 +11,10 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **46.592
-  bytes** (SHA-256 en `evidencia/`).
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **57.344
+  bytes** en la etapa 12i (SHA-256
+  `67c70feede885a1e300aae9142f44cbba28fef1b134dce9daa8fe13dbe5e0933`,
+  medido en la corrida M-426).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
   PS/2 **por IRQ1 real** (etapa 8, M-400: PIC 8259A remapeado
@@ -309,9 +311,26 @@ con auxiliares según el equipo.
   uno, comparten las dos páginas USER y no hay planificador
   ni mapa propio por proceso; esta identidad y este registro
   son la base sobre la que el planificador se apoyará.
+- **Estado de proceso como llamada** (etapa 12i, M-426,
+  marcador `CHASEOS_RUST_USER_STATE_OK`): la llamada `7`
+  consulta un pid y devuelve `(estado << 32) | salida`
+  (1 corriendo, 2 terminado); pid `0` devuelve `-22` y un
+  pid que no existe o cuyo hueco ya se recicló devuelve
+  `-3`, nunca el estado de otro proceso disfrazado. El
+  programa de anillo 3 se consulta a sí mismo corriendo
+  (`1 << 32`) y prueba los dos errores antes de salir 42
+  con 15 llamadas y versión `0x000C0009`; después el núcleo
+  verifica por la misma llamada los tres procesos
+  terminados con salidas 42/139/132 empaquetadas. Es el
+  precursor de esperar hijos —Chase como init podrá
+  preguntar cómo terminó cada proceso— pero todavía no
+  bloquea esperando a que uno termine, declarado. Límites
+  honestos: siguen corriendo de a uno, comparten las dos
+  páginas USER y no hay planificador ni mapa propio por
+  proceso todavía.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12h-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12i-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -343,7 +362,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12h), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12i), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
@@ -351,8 +370,9 @@ Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), puerta syscall `int 0x80` con un primer
 programa en anillo 3 con punteros validados contra su rango,
-páginas W^X e identidad de proceso con pid y tabla (etapa
-12h), pero sin planificador ni mapa propio por proceso
+páginas W^X, identidad de proceso con pid y tabla y
+consulta de estado por la llamada 7 (etapa 12i), pero sin
+planificador ni mapa propio por proceso
 todavía: el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto

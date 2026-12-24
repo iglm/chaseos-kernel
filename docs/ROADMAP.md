@@ -160,9 +160,19 @@ aplique, prueba en hardware real declarada como tal.
    anillo 0), tres programas con pids consecutivos y salidas
    42/139/132 verificados, versión `0x000C0008`,
    `CHASEOS_RUST_USER_PID_OK` en QEMU (evidencia
-   `evidencia/prueba-qemu-etapa12h-2026-12-24.log`). Falta:
-   mapa propio por proceso y planificador preemptivo
-   sobre estos ticks, este dormir y esta tabla.
+   `evidencia/prueba-qemu-etapa12h-2026-12-24.log`). ✅ Etapa 12i
+   (2026-12-24, M-426): estado de proceso como llamada — la
+   llamada 7 consulta un pid y devuelve `(estado << 32) |
+   salida` (1 corriendo, 2 terminado), `-22` para pid 0 y
+   `-3` para pid que no existe o ya se reciclo; el programa
+   de anillo 3 se ve corriendo y prueba los errores, y el
+   nucleo verifica los tres terminados 42/139/132, version
+   `0x000C0009`, `CHASEOS_RUST_USER_STATE_OK` en QEMU
+   (evidencia `evidencia/prueba-qemu-etapa12i-2026-12-24.log`).
+   Es el precursor de esperar hijos; todavia no bloquea
+   esperando. Falta: mapa propio por proceso y
+   planificador preemptivo sobre estos ticks, este dormir
+   y esta tabla.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
