@@ -582,6 +582,35 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   QEMU: `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`, y adjunta `qemu-xhci` con
   teclado USB para el comando `usb`).
+- **SMP, núcleos secundarios** (M-442, marcador
+  `CHASEOS_RUST_SMP_OK`, comando `smp`): el RSDP se captura de
+  las tablas de configuración UEFI antes de
+  `ExitBootServices`, el MADT se parsea con firma y checksum
+  verificados (RSDP, XSDT/RSDT y MADT) y cada AP se despierta
+  con INIT/SIPI por el ICR del LAPIC hacia un trampolín en
+  memoria baja (`0x8000`, vector 8, solo si el mapa UEFI
+  declara esa página convencional) que lo lleva de modo real
+  a protegido y a largo con el CR3, la GDT y la IDT del
+  núcleo y pila propia por AP. Cada AP enciende su LAPIC, lee
+  su APIC ID de su propio registro, lo reporta él mismo por
+  serial bajo cerrojo y queda aparcado en `cli`+`hlt` seguro;
+  el marcador solo sale si todos los AP del MADT reportaron
+  con identidad correcta. Medido en QEMU: con `-smp 2`,
+  MADT de 2 núcleos, AP `apic_id 1` en línea y marcador; con
+  `-smp 4`, los 3 AP (1, 2 y 3) en línea; con `-smp 1`, un
+  solo núcleo declarado sin marcador. Límite honesto: hasta
+  8 núcleos en modo xAPIC con tablas ACPI bajo 4 GiB, y los
+  AP quedan aparcados: todavía no planifican trabajo ni hay
+  x2APIC; sigue sin Wi-Fi en el kernel propio y ChaseOS
+  Debian sigue siendo el usable.
+- Prueba automática: `sh scripts/probar-qemu.sh` arranca QEMU
+  con `-smp 2`, teclea comandos reales por serial y exige
+  respuestas reales, incluido el reporte del AP y el marcador
+  SMP. Registro en
+  `evidencia/prueba-qemu-etapa12t-smp-2026-12-24.log` (la prueba
+  inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
+  `sendkey a`, `sendkey backspace`, `sendkey shift`,
+  `mouse_move`, `mouse_button`).
 
 ## Arquitectura híbrida
 
@@ -639,7 +668,10 @@ quantum ponderado por prioridad efectiva con envejecimiento
 por espera, ajustable por el propio proceso con la llamada
 10, con ticks de CPU propios consultables por la llamada 11 y
 mapa propio por proceso con CR3 al cambiar de contexto
-(etapas 12l a 12t), pero sin colas por nivel todavía: el
+(etapas 12l a 12t), pero sin colas por nivel todavía; SMP
+(M-442) arranca los AP por MADT e INIT/SIPI y los deja
+aparcados en `hlt` (hasta 8 núcleos xAPIC, sin x2APIC ni
+planificación en los AP todavía): el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

@@ -119,6 +119,19 @@
 //! Address Device y enumeracion por EP0 con descriptores de
 //! dispositivo y configuracion y SET_CONFIGURATION verificados
 //! por sondeo sin IRQ todavia.
+//! Tambien SMP
+//! (M-442, comando `smp`): el RSDP se captura de las tablas de
+//! configuracion UEFI antes de ExitBootServices, el MADT
+//! (APIC) enumera los nucleos con checksum verificado y cada
+//! AP se despierta con INIT/SIPI por el ICR del LAPIC hacia un
+//! trampolin en memoria baja (0x8000, vector 8, solo si el
+//! mapa UEFI declara esa pagina convencional) que lo lleva de
+//! modo real a protegido y a largo con el CR3 y la GDT/IDT del
+//! nucleo y su pila propia; cada AP lee su identidad de su
+//! propio LAPIC, la reporta el mismo por serial bajo cerrojo y
+//! queda aparcado en cli+hlt seguro. El marcador
+//! CHASEOS_RUST_SMP_OK solo sale si todos los AP del MADT
+//! reportaron; con un solo nucleo se declara sin marcador.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -134,7 +147,10 @@
 //! con envejecimiento por espera (sin colas por nivel): el
 //! mapa por proceso ya tiene codigo y datos propios, pero
 //! comparte las tablas del nucleo en identidad (sin ASLR ni
-//! espacios virtuales distintos todavia); se recuperan los fallos propios del
+//! espacios virtuales distintos todavia); SMP arranca hasta
+//! 7 AP (8 nucleos) en modo xAPIC con tablas ACPI bajo 4 GiB
+//! y los deja aparcados en hlt: todavia no planifica trabajo
+//! en ellos ni usa x2APIC; se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
 //! excepcion del nucleo o de hardware (NMI, doble fallo, chequeo
 //! de maquina) sigue deteniendo todo con diagnostico.
@@ -268,7 +284,30 @@ pub struct SystemTable {
     std_err: *mut c_void,
     runtime_services: *mut RuntimeServices,
     boot_services: *mut BootServices,
+    number_of_table_entries: usize,
+    configuration_table: *mut ConfigurationTable,
 }
+
+#[repr(C)]
+struct ConfigurationTable {
+    vendor_guid: Guid,
+    vendor_table: *mut c_void,
+}
+
+// GUID ACPI en las tablas de configuracion UEFI (M-442): la
+// 2.0 manda si esta; la 1.0 es respaldo para firmware viejo.
+const ACPI20_GUID: Guid = Guid {
+    data1: 0x8868_e871,
+    data2: 0xe4f1,
+    data3: 0x11d3,
+    data4: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+};
+const ACPI10_GUID: Guid = Guid {
+    data1: 0xeb9d_2d30,
+    data2: 0x2d88,
+    data3: 0x11d3,
+    data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+};
 
 #[repr(C)]
 struct GopModeInfo {
@@ -606,6 +645,11 @@ static mut ARENA_BASE: u64 = 0;
 static mut ARENA_SIZE: u64 = 0;
 static mut ARENA_USED: u64 = 0;
 static mut MAP_REGIONS: u64 = 0;
+// Tamano y paso del descriptor del mapa UEFI que gano la
+// salida (M-442): SMP lo relee para comprobar que la pagina
+// baja del trampolin es convencional antes de pisarla.
+static mut MAP_SIZE_BYTES: u64 = 0;
+static mut MAP_DESC_SIZE: u64 = 0;
 static mut USABLE_PAGES: u64 = 0;
 static mut LARGEST_PAGES: u64 = 0;
 
@@ -4685,6 +4729,626 @@ unsafe fn report_timer() {
         serial_write("CHASEOS_RUST_APIC_TIMER_OK\n");
     } else {
         print("temporizador APIC: FALLO, los ticks no suben\n");
+    }
+}
+
+// ---------------- SMP: AP por MADT + INIT/SIPI (M-442) ----------------
+// Arranque de nucleos secundarios de verdad, cero crates:
+// 1. El RSDP se capturo de las tablas de configuracion UEFI
+//    antes de ExitBootServices (ACPI 2.0 manda, 1.0 respaldo).
+// 2. RSDP -> XSDT (o RSDT) -> MADT ("APIC"), con firma y
+//    checksum verificados en cada tabla; de ahi salen los
+//    APIC ID habilitados (entradas tipo 0 y tipo 9) y la base
+//    LAPIC declarada (la que manda es la del MSR, ya viva).
+// 3. Trampolin en memoria baja: pagina 0x8000 (vector SIPI 8),
+//    solo si el mapa UEFI la declara convencional; si no, no
+//    se pisa nada y se declara sin marcador. El trampolin se
+//    copia desde la imagen y lleva al AP de modo real (16) a
+//    protegido (32, GDT propia minima) y a largo (64) con el
+//    CR3 del nucleo (identidad: trampolin, GDT, IDT, pilas y
+//    codigo ya mapeados), la GDT/IDT del nucleo y pila propia
+//    por AP. No carga el TSS del BSP: un TSS ocupado no se
+//    comparte; el AP no entra a anillo 3 todavia.
+// 4. INIT (0x4500) + espera >=10 ms + SIPI (0x4600|vector),
+//    segundo SIPI solo si el primero no reporto, todo por el
+//    ICR del LAPIC del BSP esperando que la entrega acabe.
+// 5. Cada AP enciende su LAPIC (SVR, LVT enmascarados), lee su
+//    APIC ID de su propio registro ID, lo reporta el mismo por
+//    serial bajo cerrojo (sin entrelazarse con el BSP) y queda
+//    aparcado en cli+hlt: no planifica trabajo todavia, limite
+//    declarado. El marcador solo sale si TODOS los AP del
+//    MADT reportaron con identidad correcta; con un solo
+//    nucleo (QEMU -smp 1) se declara y no hay marcador.
+// Limites: hasta 8 nucleos (7 pilas de AP), modo xAPIC (en
+// x2APIC el APIC ya se declara apagado y aqui no se finge),
+// tablas ACPI bajo 4 GiB (la identidad propia llega ahi) y
+// PML4/GDT/IDT/codigo/pilas bajo 4 GiB por la misma razon.
+
+const SMP_TRAMPOLINE: u64 = 0x8000;
+const SMP_SIPI_VECTOR: u32 = (SMP_TRAMPOLINE >> 12) as u32; // 8
+const SMP_MAX_CPUS: usize = 8;
+
+static mut ACPI_RSDP: u64 = 0;
+static SMP_MADT_CPUS: AtomicU64 = AtomicU64::new(0);
+static SMP_BSP_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static SMP_APS_EXPECTED: AtomicU64 = AtomicU64::new(0);
+static SMP_APS_ONLINE: AtomicU64 = AtomicU64::new(0);
+static SMP_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+static SMP_MADT_LAPIC: AtomicU64 = AtomicU64::new(0);
+static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
+static mut SMP_AP_STACKS: [AlignedStack; SMP_MAX_CPUS - 1] =
+    [const { AlignedStack([0; 16 * 1024]) }; SMP_MAX_CPUS - 1];
+
+unsafe fn serial_lock() {
+    while SERIAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn serial_unlock() {
+    SERIAL_LOCK.store(false, Ordering::Release);
+}
+
+// Lecturas ACPI acotadas: toda tabla debe vivir bajo 4 GiB
+// (identidad propia) y con longitud sana antes de tocarla.
+unsafe fn acpi_u8(addr: u64) -> u8 {
+    ptr::read_volatile(addr as *const u8)
+}
+unsafe fn acpi_u32(addr: u64) -> u32 {
+    ptr::read_unaligned(addr as *const u32)
+}
+unsafe fn acpi_u64(addr: u64) -> u64 {
+    ptr::read_unaligned(addr as *const u64)
+}
+unsafe fn acpi_sig(addr: u64, sig: &[u8; 4]) -> bool {
+    (0..4).all(|i| acpi_u8(addr + i as u64) == sig[i])
+}
+unsafe fn acpi_checksum_ok(addr: u64, len: u64) -> bool {
+    if addr == 0 || len == 0 || len > 1024 * 1024 || addr >= 4 * GIB || addr + len > 4 * GIB {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    let mut i: u64 = 0;
+    while i < len {
+        sum = sum.wrapping_add(acpi_u8(addr + i) as u32);
+        i += 1;
+    }
+    sum & 0xFF == 0
+}
+// Cabecera SDT comun: firma, longitud en +4, checksum entero.
+unsafe fn acpi_sdt_ok(addr: u64, sig: &[u8; 4]) -> Option<u64> {
+    if addr == 0 || addr >= 4 * GIB - 36 || !acpi_sig(addr, sig) {
+        return None;
+    }
+    let len = acpi_u32(addr + 4) as u64;
+    if len < 36 || !acpi_checksum_ok(addr, len) {
+        return None;
+    }
+    Some(len)
+}
+
+struct MadtInfo {
+    lapic: u64,
+    ids: [u32; SMP_MAX_CPUS],
+    count: usize,
+    overflow: bool,     // mas nucleos que SMP_MAX_CPUS
+    unreachable: bool,  // x2APIC id que el ICR xAPIC no alcanza
+}
+
+unsafe fn parse_madt() -> Option<MadtInfo> {
+    let rsdp = ACPI_RSDP;
+    if rsdp == 0 || rsdp >= 4 * GIB - 36 {
+        return None;
+    }
+    if !(0..8).all(|i| acpi_u8(rsdp + i) == b"RSD PTR "[i as usize]) {
+        return None;
+    }
+    if !acpi_checksum_ok(rsdp, 20) {
+        return None;
+    }
+    let revision = acpi_u8(rsdp + 15);
+    let (sdt, entry_size, sdt_sig): (u64, u64, &[u8; 4]) = if revision >= 2 {
+        let len = acpi_u32(rsdp + 20) as u64;
+        if len < 36 || !acpi_checksum_ok(rsdp, len) {
+            return None;
+        }
+        (acpi_u64(rsdp + 24), 8, b"XSDT")
+    } else {
+        (acpi_u32(rsdp + 16) as u64, 4, b"RSDT")
+    };
+    let sdt_len = acpi_sdt_ok(sdt, sdt_sig)?;
+    let mut madt: u64 = 0;
+    let mut off = 36u64;
+    while off + entry_size <= sdt_len {
+        let table = if entry_size == 8 {
+            acpi_u64(sdt + off)
+        } else {
+            acpi_u32(sdt + off) as u64
+        };
+        if table != 0 && table < 4 * GIB - 36 && acpi_sig(table, b"APIC") {
+            madt = table;
+            break;
+        }
+        off += entry_size;
+    }
+    if madt == 0 {
+        return None;
+    }
+    let madt_len = acpi_sdt_ok(madt, b"APIC")?;
+    if madt_len < 44 {
+        return None;
+    }
+    let mut info = MadtInfo {
+        lapic: acpi_u32(madt + 36) as u64,
+        ids: [0; SMP_MAX_CPUS],
+        count: 0,
+        overflow: false,
+        unreachable: false,
+    };
+    let add_id = |info: &mut MadtInfo, id: u32, flags: u32| {
+        // Habilitado (bit 0) u online-capable (bit 1): en el
+        // segundo caso la especificacion permite despertarlo.
+        if flags & 0b11 == 0 {
+            return;
+        }
+        if id > 254 {
+            info.unreachable = true; // 255 es broadcast en xAPIC
+            return;
+        }
+        if info.ids[..info.count].contains(&id) {
+            return;
+        }
+        if info.count >= SMP_MAX_CPUS {
+            info.overflow = true;
+            return;
+        }
+        info.ids[info.count] = id;
+        info.count += 1;
+    };
+    let mut off = 44u64;
+    while off + 2 <= madt_len {
+        let kind = acpi_u8(madt + off);
+        let len = acpi_u8(madt + off + 1) as u64;
+        if len < 2 || off + len > madt_len {
+            break; // entrada corrupta: se para, no se inventa
+        }
+        match kind {
+            0 if len >= 8 => {
+                // Processor Local APIC: uid, apic_id, flags.
+                let id = acpi_u8(madt + off + 3) as u32;
+                let flags = acpi_u32(madt + off + 4);
+                add_id(&mut info, id, flags);
+            }
+            9 if len >= 16 => {
+                // Processor Local x2APIC: id u32, flags, uid.
+                let id = acpi_u32(madt + off + 4);
+                let flags = acpi_u32(madt + off + 8);
+                add_id(&mut info, id, flags);
+            }
+            5 if len >= 12 => {
+                // Local APIC Address Override de 64 bits.
+                info.lapic = acpi_u64(madt + off + 4);
+            }
+            _ => {}
+        }
+        off += len;
+    }
+    Some(info)
+}
+
+// La pagina del trampolin solo se pisa si el mapa UEFI la
+// declara convencional entera y no cae en la arena.
+unsafe fn trampoline_page_free() -> bool {
+    if ARENA_BASE <= SMP_TRAMPOLINE && SMP_TRAMPOLINE < ARENA_BASE + ARENA_SIZE {
+        return false;
+    }
+    if MEMORY_MAP_PTR.is_null() || MAP_DESC_SIZE == 0 {
+        return false;
+    }
+    let mut offset: u64 = 0;
+    while offset + MAP_DESC_SIZE <= MAP_SIZE_BYTES {
+        let desc = MEMORY_MAP_PTR.add(offset as usize);
+        let kind = ptr::read_unaligned(desc as *const u32);
+        let phys = ptr::read_unaligned(desc.add(8) as *const u64);
+        let pages = ptr::read_unaligned(desc.add(24) as *const u64);
+        if kind == 7
+            && phys <= SMP_TRAMPOLINE
+            && phys + pages * 4096 >= SMP_TRAMPOLINE + 4096
+        {
+            return true;
+        }
+        offset += MAP_DESC_SIZE;
+    }
+    false
+}
+
+global_asm!(
+    ".global chase_smp_trampoline_start",
+    ".global chase_smp_trampoline_end",
+    ".global chase_smp_slot_cr3",
+    ".global chase_smp_slot_stack",
+    ".global chase_smp_slot_entry",
+    ".global chase_smp_slot_index",
+    ".global chase_smp_slot_apic_id",
+    ".global chase_smp_slot_gdt_ptr",
+    ".global chase_smp_slot_idt_ptr",
+    ".align 8",
+    "chase_smp_trampoline_start:",
+    ".code16",
+    "jmp chase_smp_tramp_code16",
+    ".align 8",
+    "chase_smp_slot_cr3:",       // desplazamiento 8
+    ".long 0",
+    ".long 0",
+    "chase_smp_slot_stack:",     // 16
+    ".quad 0",
+    "chase_smp_slot_entry:",     // 24
+    ".quad 0",
+    "chase_smp_slot_index:",     // 32
+    ".quad 0",
+    "chase_smp_slot_apic_id:",   // 40
+    ".quad 0",
+    "chase_smp_slot_gdt_ptr:",   // 48
+    ".word 0",
+    ".quad 0",
+    ".align 8",
+    "chase_smp_slot_idt_ptr:",   // 64
+    ".word 0",
+    ".quad 0",
+    ".align 8",
+    "chase_smp_tramp_gdt:",      // 80
+    ".quad 0",
+    ".quad 0x00cf9a000000ffff", // codigo 32 bits (0x08)
+    ".quad 0x00cf92000000ffff", // datos 32/64 bits (0x10)
+    ".quad 0x00af9a000000ffff", // codigo 64 bits (0x18)
+    "chase_smp_tramp_gdt_ptr:",  // 112
+    ".word 31",
+    ".long 0x8000 + 80",
+    ".align 8",
+    "chase_smp_tramp_code16:",   // 128
+    "cli",
+    "xor ax, ax",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov sp, 0x8f00",
+    "mov bx, 0x8000 + 112",
+    "lgdt [bx]",
+    "mov eax, cr0",
+    "or eax, 1",
+    "mov cr0, eax",
+    // Salto lejano a codigo de 32 bits (selector 0x08): bytes
+    // a mano para no depender de la sintaxis de ljmp.
+    ".byte 0x66, 0xea",
+    ".long 0x8000 + (chase_smp_tramp_pmode - chase_smp_trampoline_start)",
+    ".word 0x08",
+    "chase_smp_tramp_pmode:",
+    ".code32",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov esp, 0x8f00",
+    "mov eax, cr4",
+    "or eax, 0x20", // CR4.PAE, requisito de modo largo
+    "mov cr4, eax",
+    "mov eax, [0x8000 + 8]",
+    "mov cr3, eax",
+    "mov ecx, 0xc0000080", // IA32_EFER
+    "rdmsr",
+    "or eax, 0x100", // EFER.LME
+    "wrmsr",
+    "mov eax, cr0",
+    "or eax, 0x80000001", // CR0.PG | CR0.PE: entra modo largo
+    "mov cr0, eax",
+    ".byte 0xea",
+    ".long 0x8000 + (chase_smp_tramp_lmode - chase_smp_trampoline_start)",
+    ".word 0x18", // codigo de 64 bits de la GDT del trampolin
+    "chase_smp_tramp_lmode:",
+    ".code64",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov rsp, qword ptr [0x8000 + 16]",
+    "lgdt [0x8000 + 48]",
+    "lidt [0x8000 + 64]",
+    "mov ax, 0x10", // datos del nucleo en su GDT (0x10)
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov rdi, qword ptr [0x8000 + 32]",
+    "mov rsi, qword ptr [0x8000 + 40]",
+    "mov rax, qword ptr [0x8000 + 24]",
+    "and rsp, -16",
+    "sub rsp, 8",
+    "push 0x08", // codigo del nucleo en su GDT
+    "push rax",
+    "retfq",
+    "chase_smp_trampoline_end:",
+);
+
+extern "C" {
+    fn chase_smp_trampoline_start();
+    fn chase_smp_trampoline_end();
+    fn chase_smp_slot_cr3();
+    fn chase_smp_slot_stack();
+    fn chase_smp_slot_entry();
+    fn chase_smp_slot_index();
+    fn chase_smp_slot_apic_id();
+    fn chase_smp_slot_gdt_ptr();
+    fn chase_smp_slot_idt_ptr();
+}
+
+unsafe fn tramp_patch_u64(slot: u64, value: u64) {
+    let base = chase_smp_trampoline_start as *const () as u64;
+    let dst = (SMP_TRAMPOLINE + (slot - base)) as *mut u64;
+    ptr::write_unaligned(dst, value);
+}
+unsafe fn tramp_patch_ptr(slot: u64, limit: u16, base_addr: u64) {
+    let base = chase_smp_trampoline_start as *const () as u64;
+    let dst = SMP_TRAMPOLINE + (slot - base);
+    ptr::write_unaligned(dst as *mut u16, limit);
+    ptr::write_unaligned((dst + 2) as *mut u64, base_addr);
+}
+
+// Entrada del AP ya en modo largo, con pila y GDT/IDT del
+// nucleo. Reporta el mismo por serial y aparca en hlt.
+#[no_mangle]
+extern "sysv64" fn chase_smp_ap_entry(index: u64, expected_id: u64) -> ! {
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+        // Su LAPIC: LVT enmascarados y SVR encendido, sin
+        // temporizador ni LINT todavia (aparcado de verdad).
+        for reg in [0x320u64, 0x330, 0x340, 0x350, 0x360, 0x370] {
+            apic_write(reg, 0x1_0000);
+        }
+        apic_write(APIC_SVR, 0x100 | 0xFF);
+        apic_write(APIC_EOI, 0);
+        let hw_id = (apic_read(0x20) >> 24) as u64;
+        serial_lock();
+        serial_write("smp ap en linea: indice ");
+        serial_u64(index);
+        serial_write(" apic_id ");
+        serial_u64(hw_id);
+        serial_write(" (leido de su LAPIC), trampolin 0x8000, queda en hlt seguro");
+        if hw_id != expected_id {
+            serial_write(" FALLO identidad esperada ");
+            serial_u64(expected_id);
+        }
+        serial_write("\n");
+        serial_unlock();
+        if hw_id == expected_id && index >= 1 && index < SMP_MAX_CPUS as u64 {
+            SMP_ONLINE_MASK.fetch_or(1u64 << index, Ordering::Release);
+        }
+        loop {
+            asm!("hlt", options(nomem, nostack));
+        }
+    }
+}
+
+unsafe fn smp_wait_ticks(n: u64) {
+    // Tick inicial de 10 ms (calibrado contra PIT al arrancar);
+    // +2 ticks garantizan los 10 ms que pide INIT->SIPI.
+    let target = APIC_TICKS.load(Ordering::Relaxed) + n;
+    let mut spins: u64 = 0;
+    while APIC_TICKS.load(Ordering::Relaxed) < target && spins < 200_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+}
+
+unsafe fn icr_send(dest_apic_id: u32, low: u32) {
+    // Esperar a que la entrega anterior acabe (bit 12), cargar
+    // destino en ICR alto y disparar en ICR bajo.
+    let mut spins: u64 = 0;
+    while apic_read(0x300) & (1 << 12) != 0 && spins < 10_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    apic_write(0x310, dest_apic_id << 24);
+    apic_write(0x300, low);
+    spins = 0;
+    while apic_read(0x300) & (1 << 12) != 0 && spins < 10_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+}
+
+unsafe fn smp_init() {
+    if !APIC_OK.load(Ordering::Relaxed) || APIC_BASE.load(Ordering::Relaxed) == 0 {
+        serial_write("smp: sin LAPIC xAPIC encendido, AP no arrancados\n");
+        return;
+    }
+    if !PAGING_OK.load(Ordering::Relaxed) {
+        serial_write("smp: sin paginacion propia, AP no arrancados\n");
+        return;
+    }
+    let Some(madt) = parse_madt() else {
+        serial_write("smp: RSDP/XSDT/MADT no verificado, AP no arrancados\n");
+        return;
+    };
+    let bsp_id = apic_read(0x20) >> 24;
+    SMP_MADT_CPUS.store(madt.count as u64, Ordering::Relaxed);
+    SMP_BSP_ID.store(bsp_id as u64, Ordering::Relaxed);
+    SMP_MADT_LAPIC.store(madt.lapic, Ordering::Relaxed);
+    serial_lock();
+    serial_write("smp: MADT verificado, nucleos ");
+    serial_u64(madt.count as u64);
+    serial_write(" bsp apic_id ");
+    serial_u64(bsp_id as u64);
+    serial_write(" lapic MADT ");
+    serial_hex(madt.lapic);
+    serial_write(" lapic MSR ");
+    serial_hex(APIC_BASE.load(Ordering::Relaxed));
+    serial_write("\n");
+    serial_unlock();
+
+    let mut aps = [0u32; SMP_MAX_CPUS - 1];
+    let mut ap_total: usize = 0;
+    for i in 0..madt.count {
+        if madt.ids[i] != bsp_id {
+            if ap_total < SMP_MAX_CPUS - 1 {
+                aps[ap_total] = madt.ids[i];
+            }
+            ap_total += 1;
+        }
+    }
+    SMP_APS_EXPECTED.store(ap_total as u64, Ordering::Relaxed);
+    if ap_total == 0 {
+        serial_write("smp: un solo nucleo segun MADT, sin AP que arrancar\n");
+        return;
+    }
+    // Todo lo que el AP toca debe estar en la identidad baja.
+    let pml4 = ptr::addr_of!(PML4) as u64;
+    let entry = chase_smp_ap_entry as *const () as u64;
+    let stacks = ptr::addr_of!(SMP_AP_STACKS) as u64;
+    if pml4 >= 4 * GIB
+        || entry >= 4 * GIB
+        || stacks >= 4 * GIB
+        || ptr::addr_of!(GDT) as u64 >= 4 * GIB
+        || ptr::addr_of!(IDT) as u64 >= 4 * GIB
+    {
+        serial_write("smp: nucleo en 4 GiB o mas, AP no arrancados\n");
+        return;
+    }
+    if !trampoline_page_free() {
+        serial_write("smp: pagina baja 0x8000 no convencional en el mapa UEFI, no se pisa\n");
+        return;
+    }
+    // Copiar el trampolin y parchear sus huecos comunes.
+    let src = chase_smp_trampoline_start as *const () as u64;
+    let end = chase_smp_trampoline_end as *const () as u64;
+    let size = end - src;
+    let slot_ok = chase_smp_slot_cr3 as *const () as u64 - src == 8
+        && chase_smp_slot_stack as *const () as u64 - src == 16
+        && chase_smp_slot_entry as *const () as u64 - src == 24
+        && chase_smp_slot_index as *const () as u64 - src == 32
+        && chase_smp_slot_apic_id as *const () as u64 - src == 40
+        && chase_smp_slot_gdt_ptr as *const () as u64 - src == 48
+        && chase_smp_slot_idt_ptr as *const () as u64 - src == 64;
+    if size == 0 || size > 0xF00 || !slot_ok {
+        serial_write("smp: trampolin de tamano imposible, AP no arrancados\n");
+        return;
+    }
+    let mut i: u64 = 0;
+    while i < size {
+        ptr::write_volatile(
+            (SMP_TRAMPOLINE + i) as *mut u8,
+            ptr::read_volatile((src + i) as *const u8),
+        );
+        i += 1;
+    }
+    tramp_patch_u64(chase_smp_slot_cr3 as *const () as u64, pml4);
+    tramp_patch_u64(chase_smp_slot_entry as *const () as u64, entry);
+    tramp_patch_ptr(
+        chase_smp_slot_gdt_ptr as *const () as u64,
+        (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+        ptr::addr_of!(GDT) as u64,
+    );
+    tramp_patch_ptr(
+        chase_smp_slot_idt_ptr as *const () as u64,
+        (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        ptr::addr_of!(IDT) as u64,
+    );
+    asm!("mfence", options(nostack));
+    asm!("wbinvd", options(nostack));
+
+    let to_start = core::cmp::min(ap_total, SMP_MAX_CPUS - 1);
+    let mut online: usize = 0;
+    for slot in 0..to_start {
+        let apic_id = aps[slot];
+        let index = (slot + 1) as u64;
+        let stack_top =
+            ptr::addr_of!(SMP_AP_STACKS[slot]) as u64 + 16 * 1024;
+        tramp_patch_u64(chase_smp_slot_stack as *const () as u64, stack_top);
+        tramp_patch_u64(chase_smp_slot_index as *const () as u64, index);
+        tramp_patch_u64(chase_smp_slot_apic_id as *const () as u64, apic_id as u64);
+        asm!("mfence", options(nostack));
+        // INIT assert, espera >=10 ms, SIPI al vector 8; el
+        // segundo SIPI solo si el primero no reporto (la
+        // secuencia de la especificacion MP/Intel).
+        icr_send(apic_id, 0x4500);
+        smp_wait_ticks(2);
+        icr_send(apic_id, 0x4600 | SMP_SIPI_VECTOR);
+        smp_wait_ticks(1);
+        if SMP_ONLINE_MASK.load(Ordering::Acquire) & (1u64 << index) == 0 {
+            icr_send(apic_id, 0x4600 | SMP_SIPI_VECTOR);
+        }
+        // Hasta ~1 s (100 ticks de 10 ms) para que reporte.
+        let deadline = APIC_TICKS.load(Ordering::Relaxed) + 100;
+        let mut spins: u64 = 0;
+        while SMP_ONLINE_MASK.load(Ordering::Acquire) & (1u64 << index) == 0
+            && APIC_TICKS.load(Ordering::Relaxed) < deadline
+            && spins < 500_000_000
+        {
+            asm!("pause", options(nomem, nostack));
+            spins += 1;
+        }
+        if SMP_ONLINE_MASK.load(Ordering::Acquire) & (1u64 << index) != 0 {
+            online += 1;
+        } else {
+            serial_lock();
+            serial_write("smp: AP apic_id ");
+            serial_u64(apic_id as u64);
+            serial_write(" no reporto tras INIT/SIPI\n");
+            serial_unlock();
+        }
+    }
+    SMP_APS_ONLINE.store(online as u64, Ordering::Relaxed);
+    serial_lock();
+    serial_write("smp: AP en linea ");
+    serial_u64(online as u64);
+    serial_write(" de ");
+    serial_u64(ap_total as u64);
+    serial_write(" (trampolin 0x8000 vector 8, INIT/SIPI por ICR)\n");
+    if madt.overflow || madt.unreachable || ap_total > SMP_MAX_CPUS - 1 {
+        serial_write("smp: limite alcanzado (max 8 nucleos xAPIC), sin marcador completo\n");
+    }
+    serial_unlock();
+    if online == ap_total && ap_total > 0 && !madt.overflow && !madt.unreachable {
+        serial_write("CHASEOS_RUST_SMP_OK\n");
+    }
+}
+
+unsafe fn report_smp() {
+    let cpus = SMP_MADT_CPUS.load(Ordering::Relaxed);
+    let expected = SMP_APS_EXPECTED.load(Ordering::Relaxed);
+    let online = SMP_APS_ONLINE.load(Ordering::Relaxed);
+    let mask = SMP_ONLINE_MASK.load(Ordering::Acquire);
+    print("smp MADT nucleos ");
+    print_u64(cpus);
+    print(" bsp apic_id ");
+    let bsp = SMP_BSP_ID.load(Ordering::Relaxed);
+    if bsp == u64::MAX {
+        print("sin verificar");
+    } else {
+        print_u64(bsp);
+    }
+    print(" lapic MADT ");
+    print_hex(SMP_MADT_LAPIC.load(Ordering::Relaxed), 16);
+    print("\nsmp AP en linea ");
+    print_u64(online);
+    print(" de ");
+    print_u64(expected);
+    print(" mascara ");
+    print_hex(mask, 4);
+    print(" trampolin 0x8000 vector 8 INIT/SIPI, AP en hlt seguro\n");
+    if expected > 0 && online == expected && mask.count_ones() as u64 == expected {
+        serial_write("CHASEOS_RUST_SMP_OK\n");
+    } else if expected == 0 {
+        print("smp: sin AP segun MADT (un solo nucleo), sin marcador\n");
+    } else {
+        print("smp: no todos los AP reportaron, sin marcador\n");
     }
 }
 
@@ -9385,6 +10049,7 @@ unsafe fn print_help() {
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
+    print("  smp       nucleos MADT y AP arrancados por INIT/SIPI\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
     print("  quien     para quien existe\n");
@@ -9494,6 +10159,8 @@ unsafe fn execute(line: &[u8]) {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
         report_calibrate();
+    } else if eq(cmd, "smp") || eq(cmd, "nucleos") {
+        report_smp();
     } else if eq(cmd, "eco") || eq(cmd, "echo") {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
@@ -9503,7 +10170,8 @@ unsafe fn execute(line: &[u8]) {
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,\n");
         print("USB xHCI con enumeracion por EP0,\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
-        print("programa en anillo 3 con punteros validados y NX W^X, sin\n");
+        print("programa en anillo 3 con punteros validados y NX W^X, SMP\n");
+        print("por MADT con INIT/SIPI y AP aparcados en hlt, sin\n");
         print("Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -9626,6 +10294,35 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
+        // M-442: capturar el RSDP ACPI de las tablas de
+        // configuracion ANTES de ExitBootServices; las tablas
+        // ACPI sobreviven a la salida y el MADT se parsea ya
+        // con paginacion propia. ACPI 2.0 manda sobre 1.0.
+        if !(*system).configuration_table.is_null() {
+            let entries = (*system).number_of_table_entries;
+            let mut rsdp10: u64 = 0;
+            let mut i = 0usize;
+            while i < entries && i < 256 {
+                let entry = (*system).configuration_table.add(i);
+                let guid = &(*entry).vendor_guid;
+                let table = (*entry).vendor_table as u64;
+                let same = |want: &Guid| {
+                    guid.data1 == want.data1
+                        && guid.data2 == want.data2
+                        && guid.data3 == want.data3
+                        && guid.data4 == want.data4
+                };
+                if same(&ACPI20_GUID) {
+                    ACPI_RSDP = table;
+                } else if same(&ACPI10_GUID) {
+                    rsdp10 = table;
+                }
+                i += 1;
+            }
+            if ACPI_RSDP == 0 {
+                ACPI_RSDP = rsdp10;
+            }
+        }
         conout_write(con_out, "ChaseOS nucleo hibrido etapa 11b\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
@@ -9690,6 +10387,8 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
                 break;
             }
             MAP_REGIONS = (map_size / desc_size) as u64;
+            MAP_SIZE_BYTES = map_size as u64;
+            MAP_DESC_SIZE = desc_size as u64;
             USABLE_PAGES = 0;
             LARGEST_PAGES = 0;
             arena_base = 0;
@@ -9750,6 +10449,10 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // Etapa 8 (M-400): teclado por IRQ1 sobre el PIC
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
+        // M-442: SMP tras APIC/teclado (ticks vivos para las
+        // esperas INIT/SIPI y sti en el BSP); cada AP reporta
+        // por serial y queda en hlt antes de abrir la terminal.
+        smp_init();
         fb_clear();
         print("ChaseOS nucleo hibrido etapa 11b\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");

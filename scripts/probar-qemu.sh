@@ -220,7 +220,9 @@ i=0
 while [ ! -f "$TMP/dns.ready" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
 [ -f "$TMP/dns.ready" ] || { echo "FALLO: respondedor DNS local no arranco" >&2; exit 1; }
 mkfifo "$TMP/ser.in" "$TMP/ser.out" "$TMP/mon.in" "$TMP/mon.out"
-qemu-system-x86_64 -machine q35 -m 256M \
+# M-442: -smp 2 de verdad; el AP debe reportar por serial
+# tras INIT/SIPI y el marcador SMP se exige abajo.
+qemu-system-x86_64 -machine q35 -m 256M -smp 2 \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$TMP/VARS.fd" \
   -drive file=fat:rw:"$ESP",format=raw,if=ide \
@@ -271,7 +273,7 @@ printf 'mouse_button 1\n' > "$TMP/mon.in"
 sleep 1
 printf 'mouse_button 0\n' > "$TMP/mon.in"
 sleep 1
-for cmd in ayuda init memoria asignador cpu pci reloj drivers disco fat red tareas gdt paginacion teclado raton audio usb syscall usuario usuario temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+for cmd in ayuda init memoria asignador cpu smp pci reloj drivers disco fat red tareas gdt paginacion teclado raton audio usb syscall usuario usuario temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
   antes=$(grep -c 'chase> ' "$TMP/serial.log" 2>/dev/null || true)
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   # fallo detiene el nucleo con diagnostico: no vuelve el prompt.
@@ -300,6 +302,7 @@ done
 sleep 0.5
 cat "$TMP/serial.log"
 for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
+    "smp: MADT verificado, nucleos 2 bsp apic_id 0" "smp ap en linea: indice 1 apic_id 1" "smp: AP en linea 1 de 1" CHASEOS_RUST_SMP_OK "smp MADT nucleos 2" "smp AP en linea 1 de 1" \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
@@ -332,4 +335,4 @@ echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
 # tope); none entrega silencio de entrada y descarta la
 # salida, asi el DMA completa en ambos sentidos y la evidencia
 # es el fin de buffer verificado por el kernel en los dos.
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 12t + usb xhci M-442"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 12t + usb xhci + SMP M-442 (-smp 2)"
