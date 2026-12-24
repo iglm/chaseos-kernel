@@ -374,13 +374,28 @@ con auxiliares según el equipo.
   2 cesiones y 6 llamadas por proceso, versión `0x000C000C`.
   La llamada escribir con planificador solo acepta el código
   compartido o la página de datos del propio proceso, no la
-  del otro. Límite honesto: cooperativo de dos procesos, sin
-  preempción por ticks todavía y sin mapa completo por
-  proceso (comparten código y tablas); sigue sin Wi-Fi en el
-  kernel propio y ChaseOS Debian sigue siendo el usable.
+  del otro. Límite honesto: cooperativo de dos procesos y sin
+  mapa completo por proceso (comparten código y tablas);
+  sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
+  siendo el usable.
+- **Preempción por tick APIC** (etapa 12m, M-431, marcador
+  `CHASEOS_RUST_USER_PREEMPT_OK`): sobre la misma cola de
+  listos, dos programas de anillo 3 que **nunca ceden**
+  escriben su letra y esperan 25 ticks sondeando la llamada
+  de ticks. El manejador del temporizador APIC, al vencer un
+  quantum de 10 ticks (~10 ms a 1000 Hz) sobre un proceso de
+  anillo 3 con otro listo, guarda su marco, pasa `TSS.rsp0`
+  y restaura el marco del siguiente con `iretq`: la CPU
+  alterna sin cooperación. El núcleo registra el orden
+  `CDCDCD`, al menos 4 preempciones, salidas 45 y 47 y
+  cesiones 0/0, versión `0x000C000D`. Interrupciones en
+  anillo 0 nunca preemptan. Límite honesto: preempción solo
+  entre dos procesos, sin prioridades ni colas por nivel y
+  sin mapa propio por proceso; sigue sin Wi-Fi en el kernel
+  propio y ChaseOS Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12l-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12m-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -423,8 +438,9 @@ programa en anillo 3 con punteros validados contra su rango,
 páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
-listos cooperativa de dos procesos (etapa 12l), pero sin
-preempción por ticks ni mapa propio completo por proceso
+listos de dos procesos con preempción por quantum de ticks
+(etapas 12l y 12m), pero sin prioridades ni mapa propio
+completo por proceso
 todavía: el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto

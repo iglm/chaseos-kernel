@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12l (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12m (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -74,7 +74,10 @@
 //! hasta un plazo en ticks y devuelve su codigo de salida, y
 //! cola de listos (etapa 12l, M-430): dos programas de anillo 3
 //! con datos y pilas separados alternan por ceder con cambio de
-//! contexto real (orden ABABAB verificado).
+//! contexto real (orden ABABAB verificado), y preempcion por
+//! tick APIC (etapa 12m, M-431): dos programas que nunca ceden
+//! alternan por quantum de 10 ticks del temporizador, con el
+//! orden CDCDCD y las cesiones en cero verificados.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -82,8 +85,9 @@
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), planificador cooperativo de dos procesos sin
-//! preempcion por ticks todavia: el
+//! todavia), planificador de dos procesos con preempcion por
+//! quantum de ticks solo entre esos dos (sin prioridades ni
+//! colas por nivel todavia): el
 //! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
 //! no un mapa por proceso; se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
@@ -1670,7 +1674,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C000C (etapa 12, revision 12).
+//   3 version: devuelve 0x000C000D (etapa 12, revision 13).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1714,7 +1718,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_000C;
+const SYSCALL_VERSION: u64 = 0x000C_000D;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1759,6 +1763,14 @@ static SCHED_PIDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SCHED_DATA: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SCHED_CODE: AtomicU64 = AtomicU64::new(0);
 static SCHED_SWITCHES: AtomicU64 = AtomicU64::new(0);
+// Preempcion por tick (etapa 12m, M-431): con SCHED_PREEMPT
+// encendido, el manejador del temporizador APIC cambia al
+// proceso listo al vencer el quantum, aunque el corriente
+// nunca ceda. Quantum de 10 ticks (~10 ms a 1000 Hz).
+static SCHED_PREEMPT: AtomicBool = AtomicBool::new(false);
+static SCHED_QUANTUM_END: AtomicU64 = AtomicU64::new(0);
+static SCHED_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+const SCHED_QUANTUM_TICKS: u64 = 10;
 static SCHED_ORDER_LEN: AtomicU64 = AtomicU64::new(0);
 static SCHED_ORDER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 #[no_mangle]
@@ -2335,7 +2347,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c000c",
+    "cmp rax, 0x000c000d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2584,6 +2596,51 @@ global_asm!(
     "chase_sched_b_end:",
 );
 
+// Programas de preempcion (etapa 12m, M-431): C y D escriben
+// su letra y esperan 25 ticks sondeando la llamada 2, sin
+// ceder nunca (cero llamada 9). Solo el quantum del
+// temporizador puede darle la CPU al otro: si el orden sale
+// CDCDCD con cesiones 0/0, la preempcion es real. El plazo
+// vive en r8, registro que ambos stubs guardan y restauran.
+global_asm!(
+    ".global chase_sched_c_start",
+    ".global chase_sched_c_end",
+    ".global chase_sched_d_start",
+    ".global chase_sched_d_end",
+    "chase_sched_c_start:",
+    "push 0x43", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_c_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 25]",
+    "chase_sched_c_wait0:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched_c_wait0",
+    "push 0x43", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_c_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 25]",
+    "chase_sched_c_wait1:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched_c_wait1",
+    "push 0x43", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_c_fail", "pop rcx",
+    "mov rax, 4", "mov rdi, 45", "int 0x80",
+    "chase_sched_c_fail:",
+    "mov rax, 4", "mov rdi, 99", "int 0x80",
+    "jmp chase_sched_c_fail",
+    "chase_sched_c_end:",
+    "chase_sched_d_start:",
+    "push 0x44", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_d_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 25]",
+    "chase_sched_d_wait0:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched_d_wait0",
+    "push 0x44", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_d_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 25]",
+    "chase_sched_d_wait1:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched_d_wait1",
+    "push 0x44", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched_d_fail", "pop rcx",
+    "mov rax, 4", "mov rdi, 47", "int 0x80",
+    "chase_sched_d_fail:",
+    "mov rax, 4", "mov rdi, 99", "int 0x80",
+    "jmp chase_sched_d_fail",
+    "chase_sched_d_end:",
+);
+
 extern "sysv64" {
     fn chase_enter_user(entry: u64, stack_top: u64) -> u64;
 }
@@ -2598,6 +2655,10 @@ extern "C" {
     static chase_sched_a_end: u8;
     static chase_sched_b_start: u8;
     static chase_sched_b_end: u8;
+    static chase_sched_c_start: u8;
+    static chase_sched_c_end: u8;
+    static chase_sched_d_start: u8;
+    static chase_sched_d_end: u8;
 }
 
 // Enciende EFER.NXE (etapa 12d, M-421) solo si CPUID
@@ -2806,7 +2867,7 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
 // RW+NX por proceso. Mismo partido de la pagina de 2 MiB y
 // mismos permisos W^X que prepare_user_pages, con tres hojas
 // USER en vez de dos. Devuelve la base o None sin prometer.
-unsafe fn prepare_sched_pages() -> Option<u64> {
+unsafe fn prepare_sched_pages(preempt: bool) -> Option<u64> {
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
@@ -2841,18 +2902,36 @@ unsafe fn prepare_sched_pages() -> Option<u64> {
     for i in 0..12288usize {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
-    for (start, end, offset) in [
-        (
-            ptr::addr_of!(chase_sched_a_start) as u64,
-            ptr::addr_of!(chase_sched_a_end) as u64,
-            0usize,
-        ),
-        (
-            ptr::addr_of!(chase_sched_b_start) as u64,
-            ptr::addr_of!(chase_sched_b_end) as u64,
-            512usize,
-        ),
-    ] {
+    // Etapa 12m: con preempt se copian C/D (nunca ceden) en
+    // vez de A/B (ceden), en los mismos huecos de 512 bytes.
+    let programs = if preempt {
+        [
+            (
+                ptr::addr_of!(chase_sched_c_start) as u64,
+                ptr::addr_of!(chase_sched_c_end) as u64,
+                0usize,
+            ),
+            (
+                ptr::addr_of!(chase_sched_d_start) as u64,
+                ptr::addr_of!(chase_sched_d_end) as u64,
+                512usize,
+            ),
+        ]
+    } else {
+        [
+            (
+                ptr::addr_of!(chase_sched_a_start) as u64,
+                ptr::addr_of!(chase_sched_a_end) as u64,
+                0usize,
+            ),
+            (
+                ptr::addr_of!(chase_sched_b_start) as u64,
+                ptr::addr_of!(chase_sched_b_end) as u64,
+                512usize,
+            ),
+        ]
+    };
+    for (start, end, offset) in programs {
         let len = (end - start) as usize;
         if len == 0 || len > 512 {
             return None;
@@ -2898,7 +2977,7 @@ unsafe fn prepare_sched_pages() -> Option<u64> {
 // la llamada escribir, 5 cambios, salidas 41/43, 2 cesiones y
 // 6 llamadas por proceso.
 unsafe fn report_sched() {
-    let page = match prepare_sched_pages() {
+    let page = match prepare_sched_pages(false) {
         Some(v) => v,
         None => {
             print("usuario planificador: no se pudieron preparar paginas, sin OK\n");
@@ -2972,6 +3051,102 @@ unsafe fn report_sched() {
         serial_write("CHASEOS_RUST_USER_SCHED_OK\n");
     } else {
         print("usuario planificador: alguna verificacion no paso, sin OK\n");
+    }
+}
+
+// Preempcion por tick en accion (etapa 12m, M-431): misma
+// cola de listos de 12l, pero C y D nunca ceden: escriben y
+// esperan 25 ticks sondeando. El quantum de 10 ticks del
+// temporizador APIC es lo unico que alterna la CPU. Se
+// verifica orden CDCDCD, al menos 4 preempciones, salidas
+// 45/47 y cesiones 0/0 (sin ceder no hay truco cooperativo).
+unsafe fn report_sched_preempt() {
+    if !APIC_OK.load(Ordering::Relaxed) {
+        print("usuario preempcion: sin temporizador APIC no se finge, sin OK\n");
+        return;
+    }
+    let page = match prepare_sched_pages(true) {
+        Some(v) => v,
+        None => {
+            print("usuario preempcion: no se pudieron preparar paginas, sin OK\n");
+            return;
+        }
+    };
+    let pid_c = proc_register_ready();
+    let pid_d = proc_register_ready();
+    SCHED_PIDS[0].store(pid_c, Ordering::Relaxed);
+    SCHED_PIDS[1].store(pid_d, Ordering::Relaxed);
+    SCHED_SWITCHES.store(0, Ordering::Relaxed);
+    SCHED_PREEMPTS.store(0, Ordering::Relaxed);
+    SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
+    for i in 0..2usize {
+        SCHED_KSTACK_TOP[i] = ptr::addr_of!(SCHED_STACKS[i]) as u64 + 16 * 1024;
+        SCHED_SAVED_RSP[i] = 0;
+    }
+    let frame = [
+        0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        page + 512, 0x2B, 0x202, page + 12288, 0x33,
+    ];
+    let saved_d = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
+    for (i, value) in frame.iter().enumerate() {
+        ptr::write_volatile((saved_d as *mut u64).add(i), *value);
+    }
+    SCHED_SAVED_RSP[1] = saved_d;
+    PROC_STATE[proc_slot(pid_c)].store(1, Ordering::Relaxed);
+    CURRENT_PID.store(pid_c, Ordering::Relaxed);
+    SCHED_QUANTUM_END.store(
+        APIC_TICKS.load(Ordering::Relaxed) + SCHED_QUANTUM_TICKS,
+        Ordering::Relaxed,
+    );
+    SCHED_PREEMPT.store(true, Ordering::Relaxed);
+    SCHED_ACTIVE.store(true, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[0];
+    print("usuario preempcion: pid ");
+    print_u64(pid_c);
+    print(" corriendo, pid ");
+    print_u64(pid_d);
+    print(" listo, quantum 10 ticks sin ceder\n");
+    let last_exit = chase_enter_user(page, page + 8192);
+    SCHED_PREEMPT.store(false, Ordering::Relaxed);
+    SCHED_ACTIVE.store(false, Ordering::Relaxed);
+    CURRENT_PID.store(0, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 =
+        ptr::addr_of!(KERNEL_ENTRY_STACK) as u64 + 16 * 1024;
+    let order_len = SCHED_ORDER_LEN.load(Ordering::Relaxed);
+    print("usuario preempcion orden ");
+    let mut order_ok = order_len == 6;
+    for (i, want) in [b'C', b'D', b'C', b'D', b'C', b'D'].iter().enumerate() {
+        let byte = SCHED_ORDER[i].load(Ordering::Relaxed) as u8;
+        if byte != *want {
+            order_ok = false;
+        }
+        if byte.is_ascii_graphic() {
+            let b = [byte];
+            print(core::str::from_utf8_unchecked(&b));
+        }
+    }
+    let preempts = SCHED_PREEMPTS.load(Ordering::Relaxed);
+    let switches = SCHED_SWITCHES.load(Ordering::Relaxed);
+    print(" preempciones ");
+    print_u64(preempts);
+    print(" cambios ");
+    print_u64(switches);
+    print("\n");
+    let mut procs_ok = last_exit == 47;
+    for (pid, want_exit) in [(pid_c, 45u64), (pid_d, 47)] {
+        match proc_info(pid) {
+            Some((2, exit, calls)) if exit == want_exit && calls > 10 => {}
+            _ => procs_ok = false,
+        }
+        if PROC_YIELDS[proc_slot(pid)].load(Ordering::Relaxed) != 0 {
+            procs_ok = false;
+        }
+    }
+    print("usuario preempcion salidas 45/47 cesiones 0/0\n");
+    if order_ok && preempts >= 4 && switches >= 5 && procs_ok {
+        serial_write("CHASEOS_RUST_USER_PREEMPT_OK\n");
+    } else {
+        print("usuario preempcion: alguna verificacion no paso, sin OK\n");
     }
 }
 
@@ -3228,6 +3403,8 @@ unsafe fn report_user() {
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
+    // Etapa 12m (M-431): preempcion por tick sin ceder.
+    report_sched_preempt();
 }
 
 // ---------------- temporizador APIC (etapa 6, M-390) ----------------
@@ -3263,11 +3440,34 @@ unsafe fn apic_write(reg: u64, value: u32) {
 }
 
 #[no_mangle]
-extern "C" fn chase_apic_timer_handler() {
-    APIC_TICKS.fetch_add(1, Ordering::Relaxed);
+extern "C" fn chase_apic_timer_handler(caller_cs: u64) {
+    let ticks = APIC_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     unsafe {
         if APIC_BASE.load(Ordering::Relaxed) != 0 {
             apic_write(APIC_EOI, 0);
+        }
+        // Preempcion (etapa 12m, M-431): si el tick interrumpio
+        // a un proceso de anillo 3 con otro listo y el quantum
+        // vencio, se prepara el mismo cambio de marco de 12l
+        // y el stub lo ejecuta al salir. El corriente queda
+        // listo (3); si no hay otro listo, solo se renueva el
+        // quantum. Interrupciones en anillo 0 nunca preemptan:
+        // el nucleo no se cambia a si mismo.
+        if caller_cs & 3 == 3
+            && SCHED_ACTIVE.load(Ordering::Relaxed)
+            && SCHED_PREEMPT.load(Ordering::Relaxed)
+            && ticks >= SCHED_QUANTUM_END.load(Ordering::Relaxed)
+        {
+            SCHED_QUANTUM_END.store(ticks + SCHED_QUANTUM_TICKS, Ordering::Relaxed);
+            let pid = CURRENT_PID.load(Ordering::Relaxed);
+            if pid != 0 {
+                PROC_STATE[proc_slot(pid)].store(3, Ordering::Relaxed);
+                if sched_switch_to_ready(true) {
+                    SCHED_PREEMPTS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    PROC_STATE[proc_slot(pid)].store(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -3280,9 +3480,25 @@ global_asm!(
     "mov rbp, rsp",
     "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
     "push r8", "push r9", "push r10", "push r11",
+    "mov rcx, [rbp + 16]", // CS interrumpido (etapa 12m)
     "and rsp, -16",
     "sub rsp, 32",
     "call chase_apic_timer_handler",
+    // Cambio por preempcion (etapa 12m, M-431): mismo marco
+    // que el stub de int 0x80, asi que guardar rbp-72 y
+    // restaurar el marco del siguiente basta para iretq.
+    "cmp qword ptr [rip + chase_sched_switch], 0",
+    "je 3f",
+    "mov qword ptr [rip + chase_sched_switch], 0",
+    "mov rax, [rip + chase_sched_save_rsp]",
+    "lea rcx, [rbp - 72]",
+    "mov [rax], rcx",
+    "mov rsp, [rip + chase_sched_next_rsp]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+    "3:",
     "lea rsp, [rbp - 72]",
     "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
@@ -6614,7 +6830,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12l: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12m: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
