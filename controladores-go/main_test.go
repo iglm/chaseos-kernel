@@ -140,6 +140,29 @@ func TestBuildPlanVerifiedExigeFirma(t *testing.T) {
 	}
 }
 
+// M-398: la impresora salio de lo basico (filosofia de Lucas:
+// wifi/red, discos, pantalla, teclado/raton y audio/microfono,
+// sin impresora). BasicClass la rechaza en cualquier caja y
+// BuildPlan no planifica un controlador de impresora aunque el
+// catalogo lo traiga firmado y con licencia permisiva.
+func TestSinImpresoraEnLoBasico(t *testing.T) {
+	for _, class := range []string{"network", "wifi", "storage", "display", "input", "audio"} {
+		if !BasicClass(class) {
+			t.Fatalf("clase basica %q debe pasar", class)
+		}
+	}
+	for _, class := range []string{"printer", "Printer", "PRINTER", "camera", ""} {
+		if BasicClass(class) {
+			t.Fatalf("clase %q no es basica y no debe pasar", class)
+		}
+	}
+	cat := []Entry{{ID: "printer-usb", Bus: "usb", VendorID: "03f0", DeviceID: "1234",
+		License: "MIT", Transform: "existing-go", Class: "printer"}}
+	if _, err := BuildPlan(Device{"usb", "03f0", "1234", "printer"}, cat); err == nil {
+		t.Fatal("impresora no se carga por defecto: BuildPlan debe rechazarla")
+	}
+}
+
 // M6: CodegenRust no muta el slice del llamador, sanitiza
 // identificadores y soporta registros de 64 bits.
 func TestCodegenSeguro(t *testing.T) {

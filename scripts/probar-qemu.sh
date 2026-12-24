@@ -41,7 +41,7 @@ while ! grep -q 'CHASEOS_RUST_TERMINAL_OK' "$TMP/serial.log" 2>/dev/null; do
   [ $i -lt 150 ] || { cat "$TMP/serial.log"; echo "FALLO: terminal no vista" >&2; exit 1; }
   sleep 0.2
 done
-for cmd in ayuda init memoria asignador cpu pci reloj drivers tareas gdt temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
+for cmd in ayuda init memoria asignador cpu pci reloj drivers tareas gdt paginacion temporizador calibrar calibrar excepcion "eco hola-chaseos-hibrido" version fallo; do
   printf '%s\r' "$cmd" > "$TMP/ser.in"
   # calibrar espera dos cambios de segundo del RTC: darle aire
   # para que los comandos siguientes no se pierdan en el FIFO.
@@ -55,8 +55,8 @@ cat "$TMP/serial.log"
 for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
-    CHASEOS_RUST_GDT_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
+    CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done

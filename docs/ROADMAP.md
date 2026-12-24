@@ -14,8 +14,11 @@ aplique, prueba en hardware real declarada como tal.
    periódico por interrupción (vector 32, `sti`,
    `CHASEOS_RUST_APIC_TIMER_OK`, ticks 9665 → 9668 en el
    comando `temporizador`, ~1 kHz sin calibrar en QEMU).
-   Falta: paginación propia, calibración del tick contra
-   PIT/RTC, planificador preemptivo sobre esos ticks, teclado
+   ✅ Calibración del tick contra PIT/RTC (M-394/M-395) y
+   ✅ paginación propia PML4/PDPT/PD identidad 4 GiB + MMIO
+   sin caché + GOP en 4 GiB o más (M-398,
+   `CHASEOS_RUST_PAGING_OK` en QEMU).
+   Falta: planificador preemptivo sobre esos ticks, teclado
    por IRQ (IOAPIC/PIC) y modo x2APIC declarado sin encender.
 4. Disco virtio-blk en QEMU + FAT de solo lectura; luego NVMe/AHCI.
 5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
@@ -27,7 +30,7 @@ aplique, prueba en hardware real declarada como tal.
    estilo Puppy.
 9. Android: launcher Kotlin + Chase Go (ruta paralela, ver
    ANDROID-KOTLIN.md).
-10. Wi-Fi e impresoras: chip por chip, sin promesa falsa; mientras
+10. Wi-Fi chip por chip, sin promesa falsa y sin impresora en lo básico; mientras
     tanto ChaseOS Debian cubre el hardware real completo.
 
 Presupuesto de RAM como ley: kernel + init en pocos MB, sistema

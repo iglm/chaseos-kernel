@@ -7,7 +7,9 @@ transforma a Rust/Go por rutas seguras y lo carga con aprobación y
 reversión, sin precargar miles de controladores innecesarios.
 
 - Solo clases básicas por defecto: red/WiFi, discos, pantalla,
-  teclado/ratón, impresora, audio. Cámara y demás: no por defecto.
+  teclado/ratón y audio/micrófono, **sin impresora** (M-398:
+  `BasicClass("printer")` es falso y `BuildPlan` la rechaza).
+  Cámara y demás: no por defecto.
 - Precarga empresarial de fábrica solo con pago verificado; para la
   persona es bajo demanda.
 - Planes en paralelo con goroutines, un error por dispositivo sin

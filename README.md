@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **19.456
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **22.016
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -26,6 +26,21 @@ con auxiliares según el equipo.
   con el comando `calibrar` (etapa 7, M-395: en QEMU la segunda
   medición dio 995 ticks/s tras fijar 1000 Hz). La terminal
   duerme con `hlt` entre ticks en vez de girar sondeando puertos.
+- **Paginación propia x86-64** (M-398, comando `paginacion`,
+  marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
+  páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
+  ventana MMIO 3..4 GiB sin caché (`PCD|PWT`, ahí vive el APIC
+  en `0xFEE0_0000`) y ventanas altas de 1 GiB sin caché para el
+  framebuffer GOP completo si el firmware lo coloca en 4 GiB o
+  más (también cubre arena, pila, imagen/tablas, servicios
+  runtime y APIC reubicado si caen alto). Si algo crítico
+  viviera en 512 GiB o más no se toca CR3 y se declara sin
+  marcador, en vez de reiniciar a ciegas. En QEMU el GOP cae en
+  `0x8000_0000` (ventanas altas 0); el camino de ventana alta se
+  probó con una compilación desechable que forzó 3 ventanas.
+  En `controladores-go` la impresora salió de lo básico
+  (`BasicClass("printer")` falso, con prueba): red/WiFi, discos,
+  pantalla, teclado/ratón y audio/micrófono, sin impresora.
 - Blindaje de la auditoría Gemini 2026-12-23 (M-394, hallazgos
   C1–C4, A1, A6, M5, M6): stubs de interrupción con alineación
   de 16 bytes y *shadow space* Win64 de 32 bytes, PIC 8259A
@@ -70,8 +85,8 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 ## Límites honestos
 
-Sin paginación propia (la de UEFI sigue activa tras la GDT
-propia), sin disco/red/Wi-Fi, sin sistema de
+Paginación identidad de anillo 0 todavía sin protección entre
+procesos ni NX, sin disco/red/Wi-Fi, sin sistema de
 archivos, sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

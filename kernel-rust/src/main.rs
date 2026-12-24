@@ -15,10 +15,16 @@
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
 //! int3, temporizador local APIC periodico por interrupcion
 //! (vector 32, etapa 6) calibrado contra el RTC a 1000 Hz
-//! (etapa 7, comando `calibrar`) y tareas cooperativas (la
-//! preempcion llega cuando el planificador use esos ticks).
+//! (etapa 7, comando `calibrar`), paginacion propia x86-64
+//! PML4/PDPT/PD con paginas de 2 MiB en identidad (0..4 GiB,
+//! ventana MMIO 3..4 GiB sin cache PCD|PWT y ventana alta sin
+//! cache para el framebuffer GOP si el firmware lo coloca en
+//! 4 GiB o mas; comando `paginacion`, M-398) y tareas
+//! cooperativas (la preempcion llega cuando el planificador
+//! use esos ticks).
 //!
-//! Limites honestos: sin paginacion propia, sin disco/red/Wi-Fi,
+//! Limites honestos: paginacion identidad de anillo 0 (sin
+//! proteccion entre procesos todavia), sin disco/red/Wi-Fi,
 //! sin sistema de archivos, sin procesos de usuario. Marcadores
 //! solo cuando son verdad.
 
@@ -574,8 +580,9 @@ unsafe fn test_allocator() {
 // (selector 0x08) y datos (selector 0x10). Se instala con lgdt
 // tras ExitBootServices y ANTES de la IDT, para que la puerta de
 // int3 use ya nuestro selector de codigo y no el del firmware.
-// Sin paginacion propia todavia: la de UEFI sigue activa y se
-// declara como limite honesto, no se disimula.
+// La paginacion propia se instala justo despues de la IDT
+// (seccion siguiente, M-398): hasta ese instante manda la de
+// UEFI y desde ahi mandan nuestras tablas en CR3.
 
 #[repr(C, packed)]
 struct GdtPointer {
@@ -708,6 +715,339 @@ unsafe fn report_gdt() {
         serial_write("CHASEOS_RUST_GDT_OK\n");
     } else {
         print("GDT: FALLO de verificacion\n");
+    }
+}
+
+// ---------------- paginacion propia x86-64 (M-398) ----------------
+// Tablas PML4 -> PDPT -> PD con paginas grandes de 2 MiB en
+// identidad (virtual = fisico), anillo 0, cero crates:
+// - 0..3 GiB: RAM cacheable (presente + escribible + PS).
+// - 3..4 GiB: ventana MMIO (PCI, APIC en 0xFEE0_0000, GOP si
+//   cae ahi) con PCD|PWT = sin cache; un registro de hardware
+//   cacheado devolveria valores viejos y romperia los drivers.
+// - 4 GiB en adelante: ventanas altas de 1 GiB solo para lo
+//   que el kernel ya toca y el firmware pudo colocar alto:
+//   framebuffer GOP (sin cache, puede cruzar el limite de
+//   1 GiB y por eso se mapea su rango entero, no solo su
+//   base), arena, pila, imagen/tablas/GDT/IDT/TSS, servicios
+//   runtime de UEFI (reiniciar/apagar) y APIC reubicado.
+// Sin NX ni proteccion entre procesos todavia: es la base
+// honesta sobre la que la etapa de espacio de usuario pondra
+// paginas de anillo 3. Si algo critico vive en 512 GiB o mas
+// (fuera de PML4[0]) o no alcanzan las 8 ventanas altas, NO
+// se toca CR3: el sistema sigue con la paginacion de UEFI y
+// el comando `paginacion` lo declara sin marcador, en vez de
+// triple fault a ciegas en un portatil real.
+
+const PTE_PRESENT: u64 = 1 << 0;
+const PTE_WRITABLE: u64 = 1 << 1;
+const PTE_PWT: u64 = 1 << 3;
+const PTE_PCD: u64 = 1 << 4;
+const PTE_HUGE: u64 = 1 << 7; // pagina de 2 MiB en el PD
+const PTE_ACCESSED_DIRTY: u64 = (1 << 5) | (1 << 6); // los pone el CPU al usar la pagina
+const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct PageTable {
+    entries: [u64; 512],
+}
+
+const EMPTY_TABLE: PageTable = PageTable { entries: [0; 512] };
+
+static mut PML4: PageTable = EMPTY_TABLE;
+static mut PDPT: PageTable = EMPTY_TABLE;
+static mut PD_LOW: [PageTable; 4] = [EMPTY_TABLE; 4];
+static mut PD_HIGH: [PageTable; 8] = [EMPTY_TABLE; 8];
+static PAGING_OK: AtomicBool = AtomicBool::new(false);
+static PAGING_HIGH_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn pte(table: *mut PageTable, index: usize) -> *mut u64 {
+    ptr::addr_of_mut!((*table).entries[index])
+}
+
+unsafe fn fill_pd(table: *mut PageTable, gib_index: u64, uncached: bool) {
+    let mut flags = PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+    if uncached {
+        flags |= PTE_PCD | PTE_PWT;
+    }
+    for entry in 0..512usize {
+        let phys = (gib_index << 30) | ((entry as u64) << 21);
+        ptr::write_volatile(pte(table, entry), phys | flags);
+    }
+}
+
+// Mapea la ventana de 1 GiB `gib_index` (>= 4) en identidad.
+// Si ya estaba mapeada cacheable y ahora se pide sin cache
+// (p. ej. arena y framebuffer comparten ventana), se sube a
+// PCD|PWT: sin cache siempre es correcto, solo mas lento.
+unsafe fn map_high_window(gib_index: u64, uncached: bool, used: &mut usize) -> bool {
+    if gib_index < 4 {
+        return true; // ya cubierta por PD_LOW
+    }
+    if gib_index >= 512 {
+        return false; // fuera de PML4[0]: limite declarado
+    }
+    let pdpt = ptr::addr_of_mut!(PDPT);
+    let existing = ptr::read_volatile(pte(pdpt, gib_index as usize));
+    if existing & PTE_PRESENT != 0 {
+        if uncached {
+            let table = (existing & !0xFFF) as *mut PageTable;
+            for entry in 0..512usize {
+                let old = ptr::read_volatile(pte(table, entry));
+                ptr::write_volatile(pte(table, entry), old | PTE_PCD | PTE_PWT);
+            }
+        }
+        return true;
+    }
+    if *used >= 8 {
+        return false;
+    }
+    let table = ptr::addr_of_mut!(PD_HIGH[*used]);
+    *used += 1;
+    fill_pd(table, gib_index, uncached);
+    ptr::write_volatile(
+        pte(pdpt, gib_index as usize),
+        table as u64 | PTE_PRESENT | PTE_WRITABLE,
+    );
+    true
+}
+
+// Mapea el rango [start, start+len) si toca 4 GiB o mas,
+// ventana a ventana: un framebuffer que cruza el limite de
+// 1 GiB necesita las dos ventanas, no solo la de su base.
+unsafe fn map_range_high(start: u64, len: u64, uncached: bool, used: &mut usize) -> bool {
+    if start == 0 || len == 0 {
+        return true;
+    }
+    let end = match start.checked_add(len) {
+        Some(v) => v,
+        None => return false,
+    };
+    if end <= 4 * GIB {
+        return true;
+    }
+    let first = core::cmp::max(start >> 30, 4);
+    let last = (end - 1) >> 30;
+    let mut gib_index = first;
+    while gib_index <= last {
+        if !map_high_window(gib_index, uncached, used) {
+            return false;
+        }
+        gib_index += 1;
+    }
+    true
+}
+
+// Base MMIO del APIC local segun IA32_APIC_BASE, o 0 si no
+// hay APIC, esta apagado o esta en modo x2APIC (sin MMIO).
+// Se lee antes de encender el temporizador para mapear su
+// ventana sin cache aunque el firmware lo haya reubicado.
+unsafe fn apic_base_from_msr() -> u64 {
+    let edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 1u32 => _,
+        out("ecx") _,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    if edx & (1 << 9) == 0 {
+        return 0;
+    }
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") 0x1Bu32,
+        out("eax") low,
+        out("edx") high,
+        options(nomem, nostack),
+    );
+    let msr = ((high as u64) << 32) | low as u64;
+    if msr & (1 << 11) == 0 || msr & (1 << 10) != 0 {
+        return 0;
+    }
+    msr & 0x000F_FFFF_FFFF_F000
+}
+
+unsafe fn paging_init() {
+    let pml4 = ptr::addr_of_mut!(PML4);
+    let pdpt = ptr::addr_of_mut!(PDPT);
+    for index in 0..512usize {
+        ptr::write_volatile(pte(pml4, index), 0);
+        ptr::write_volatile(pte(pdpt, index), 0);
+    }
+    ptr::write_volatile(
+        pte(pml4, 0),
+        pdpt as u64 | PTE_PRESENT | PTE_WRITABLE,
+    );
+    for gib_index in 0..4usize {
+        let table = ptr::addr_of_mut!(PD_LOW[gib_index]);
+        // La ventana 3..4 GiB es MMIO: sin cache PCD|PWT.
+        fill_pd(table, gib_index as u64, gib_index == 3);
+        ptr::write_volatile(
+            pte(pdpt, gib_index),
+            table as u64 | PTE_PRESENT | PTE_WRITABLE,
+        );
+    }
+
+    // Todo lo que ya tocamos y pudo quedar en 4 GiB o mas.
+    let mut used: usize = 0;
+    let mut ok = true;
+    let rsp: u64;
+    asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+    ok &= map_range_high(paging_init as *const () as u64, 1, false, &mut used);
+    ok &= map_range_high(rsp.saturating_sub(1 << 20), 2 << 20, false, &mut used);
+    ok &= map_range_high(pml4 as u64, 4096, false, &mut used);
+    ok &= map_range_high(pdpt as u64, 4096, false, &mut used);
+    ok &= map_range_high(
+        ptr::addr_of!(PD_LOW) as u64,
+        core::mem::size_of::<[PageTable; 4]>() as u64,
+        false,
+        &mut used,
+    );
+    ok &= map_range_high(
+        ptr::addr_of!(PD_HIGH) as u64,
+        core::mem::size_of::<[PageTable; 8]>() as u64,
+        false,
+        &mut used,
+    );
+    ok &= map_range_high(
+        ptr::addr_of!(GDT) as u64,
+        core::mem::size_of::<[u64; 5]>() as u64,
+        false,
+        &mut used,
+    );
+    ok &= map_range_high(
+        ptr::addr_of!(IDT) as u64,
+        core::mem::size_of::<[IdtEntry; 256]>() as u64,
+        false,
+        &mut used,
+    );
+    ok &= map_range_high(
+        ptr::addr_of!(TSS) as u64,
+        core::mem::size_of::<Tss>() as u64,
+        false,
+        &mut used,
+    );
+    ok &= map_range_high(
+        ptr::addr_of!(DF_STACK) as u64,
+        16 * 1024,
+        false,
+        &mut used,
+    );
+    // Framebuffer GOP entero, sin cache, viva donde viva.
+    let fb_bytes = (FB_STRIDE as u64)
+        .saturating_mul(FB_HEIGHT as u64)
+        .saturating_mul(4);
+    ok &= map_range_high(FB_BASE, fb_bytes, true, &mut used);
+    ok &= map_range_high(ARENA_BASE, ARENA_SIZE, false, &mut used);
+    let runtime = ptr::addr_of!(RUNTIME_SERVICES).read();
+    if !runtime.is_null() {
+        ok &= map_range_high(runtime as u64, 4096, false, &mut used);
+        ok &= map_range_high((*runtime).reset_system as u64, 1, false, &mut used);
+    }
+    ok &= map_range_high(apic_base_from_msr(), 4096, true, &mut used);
+
+    if !ok {
+        serial_write(
+            "paginacion propia: NO instalada (algo critico en 512 GiB o mas, o sin ventanas altas); sigue la de UEFI\n",
+        );
+        return;
+    }
+    // Con interrupciones apagadas (cli del arranque) se cambia
+    // CR3: desde la siguiente instruccion mandan estas tablas.
+    asm!("mfence", options(nostack));
+    asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack));
+    let active: u64;
+    asm!("mov {}, cr3", out(reg) active, options(nomem, nostack));
+    if active & !0xFFF == pml4 as u64 {
+        PAGING_HIGH_WINDOWS.store(used as u64, Ordering::Relaxed);
+        PAGING_OK.store(true, Ordering::Relaxed);
+        serial_write("paginacion propia instalada cr3=");
+        serial_hex(active & !0xFFF);
+        serial_write(" ventanas altas=");
+        serial_u64(used as u64);
+        serial_write("\n");
+    } else {
+        serial_write("paginacion propia: FALLO, CR3 no quedo en nuestras tablas\n");
+    }
+}
+
+unsafe fn report_paging() {
+    let cr3: u64;
+    let cr0: u64;
+    let cr4: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    let pml4 = ptr::addr_of_mut!(PML4);
+    let pdpt = ptr::addr_of_mut!(PDPT);
+    let mut ok = PAGING_OK.load(Ordering::Relaxed)
+        && cr3 & !0xFFF == pml4 as u64
+        && cr0 & (1 << 31) != 0 // CR0.PG: paginacion encendida
+        && cr4 & (1 << 5) != 0 // CR4.PAE: tablas de 64 bits
+        && ptr::read_volatile(pte(pml4, 0)) & !PTE_ACCESSED_DIRTY
+            == (pdpt as u64 | PTE_PRESENT | PTE_WRITABLE);
+    for gib_index in 0..4usize {
+        let table = ptr::addr_of_mut!(PD_LOW[gib_index]);
+        let pdpte = ptr::read_volatile(pte(pdpt, gib_index));
+        let pde = ptr::read_volatile(pte(table, 0));
+        let mut want = PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+        if gib_index == 3 {
+            want |= PTE_PCD | PTE_PWT;
+        }
+        // El CPU marca Accessed/Dirty en las entradas vivas:
+        // se comparan sin esos dos bits, el resto exacto.
+        ok &= pdpte & !PTE_ACCESSED_DIRTY == (table as u64 | PTE_PRESENT | PTE_WRITABLE)
+            && pde & !PTE_ACCESSED_DIRTY == ((gib_index as u64) << 30) | want;
+    }
+    // Muestra MMIO real: la pagina de 2 MiB del APIC local.
+    let apic_pde = ptr::read_volatile(pte(ptr::addr_of_mut!(PD_LOW[3]), 0x1F7));
+    ok &= apic_pde & !PTE_ACCESSED_DIRTY
+        == 0xFEE0_0000 | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_PCD | PTE_PWT;
+    // Si el GOP vive en 4 GiB o mas, su ventana debe existir
+    // y estar sin cache; si vive abajo, la cubre 0..4 GiB.
+    let fb_high = FB_BASE >= 4 * GIB;
+    if fb_high && FB_BASE < 512 * GIB {
+        let pdpte = ptr::read_volatile(pte(pdpt, (FB_BASE >> 30) as usize));
+        if pdpte & PTE_PRESENT == 0 {
+            ok = false;
+        } else {
+            let table = (pdpte & !0xFFF) as *mut PageTable;
+            let pde = ptr::read_volatile(pte(table, ((FB_BASE >> 21) & 0x1FF) as usize));
+            ok &= pde & (PTE_PRESENT | PTE_HUGE | PTE_PCD | PTE_PWT)
+                == (PTE_PRESENT | PTE_HUGE | PTE_PCD | PTE_PWT)
+                && pde & !0x1F_FFFF == FB_BASE & !0x1F_FFFF;
+        }
+    } else if fb_high {
+        ok = false;
+    }
+    print("paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad\n");
+    print("cr3 ");
+    print_hex(cr3 & !0xFFF, 16);
+    print(" cr0 ");
+    print_hex(cr0, 16);
+    print(" cr4 ");
+    print_hex(cr4, 16);
+    print("\n0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)\n");
+    print("framebuffer GOP ");
+    print_hex(FB_BASE, 16);
+    if fb_high {
+        print(" en ventana alta sin cache (>=4 GiB)");
+    } else {
+        print(" bajo 4 GiB, cubierto por identidad");
+    }
+    print(", ventanas altas ");
+    print_u64(PAGING_HIGH_WINDOWS.load(Ordering::Relaxed));
+    print("\n");
+    if ok {
+        serial_write("CHASEOS_RUST_PAGING_OK\n");
+    } else {
+        print("paginacion: FALLO de verificacion (sigue la de UEFI o CR3 no es nuestro)\n");
     }
 }
 
@@ -1579,6 +1919,7 @@ unsafe fn report_init() {
     print("  teclado PS/2 ................ ok\n");
     print("  asignador de memoria ........ ok\n");
     print("  GDT propia (0x08/0x10) ...... ok\n");
+    print("  paginacion propia 4 GiB ..... comando paginacion\n");
     print("  IDT propia (int3) ........... ok\n");
     print("  temporizador APIC (IRQ) ..... ok\n");
     print("  calibracion APIC vs RTC ..... comando calibrar\n");
@@ -1608,9 +1949,9 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, APIC\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, paginacion, APIC\n");
     print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
-    print("sin promesa falsa: Wi-Fi e impresoras llegan chip por chip\n");
+    print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
 // ---------------- teclado PS/2 ----------------
@@ -1700,6 +2041,7 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
+    print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
     print("  excepcion prueba IDT propia con int3\n");
     print("  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo\n");
     print("  temporizador ticks APIC por interrupcion\n");
@@ -1758,6 +2100,8 @@ unsafe fn execute(line: &[u8]) {
         run_tasks();
     } else if eq(cmd, "gdt") {
         report_gdt();
+    } else if eq(cmd, "paginacion") || eq(cmd, "paging") {
+        report_paging();
     } else if eq(cmd, "excepcion") {
         let before = INT3_COUNT.load(Ordering::Relaxed);
         let mut idtr = [0u8; 10];
@@ -1794,7 +2138,8 @@ unsafe fn execute(line: &[u8]) {
         print("\n");
     } else if eq(cmd, "version") {
         print("ChaseOS nucleo hibrido etapa 7: Rust no_std, cero crates,\n");
-        print("sin Linux ni Windows debajo. Chase init en terminal;\n");
+        print("paginacion propia 4 GiB + GOP alto, sin Linux ni Windows\n");
+        print("debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
         print("Para equipos humildes y personas sin plata para licencias:\n");
@@ -2032,6 +2377,10 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         asm!("cli", options(nomem, nostack));
         gdt_init();
         idt_init();
+        // M-398: paginacion propia con la IDT ya viva (un #PF
+        // aqui se cuenta por serial, no reinicia a ciegas) y
+        // antes del APIC, cuyo MMIO ya queda sin cache.
+        paging_init();
         apic_timer_init();
         fb_clear();
         print("ChaseOS nucleo hibrido etapa 7\n");

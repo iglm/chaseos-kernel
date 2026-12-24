@@ -20,7 +20,7 @@ type Device struct {
 	Bus      string `json:"bus"` // pci | usb
 	VendorID string `json:"vendor_id"`
 	DeviceID string `json:"device_id"`
-	Class    string `json:"class"` // network | storage | display | input | printer
+	Class    string `json:"class"` // network | wifi | storage | display | input | audio (sin printer)
 }
 
 type Entry struct {
@@ -35,7 +35,7 @@ type Entry struct {
 	Transform         string `json:"transform"`     // existing-rust | existing-go | spec-codegen | c2rust-sandbox
 	Redistributable   bool   `json:"redistributable"`
 	FirmwareBlob      bool   `json:"firmware_blob"`
-	Class             string `json:"class"`              // network|storage|display|input|printer|audio
+	Class             string `json:"class"`              // network|wifi|storage|display|input|audio (sin printer)
 	EnterprisePreload bool   `json:"enterprise_preload"` // precarga de fabrica pagada por empresa
 	PreloadPaid       bool   `json:"preload_paid"`
 }
@@ -166,7 +166,7 @@ func BuildPlan(dev Device, catalog []Entry) (Plan, error) {
 		return Plan{}, fmt.Errorf("clase del manifiesto (%q) no coincide con dispositivo (%q)", e.Class, dev.Class)
 	}
 	if !BasicClass(dev.Class) {
-		return Plan{}, fmt.Errorf("clase %q fuera de lo basico de ChaseOS (wifi/red, discos, pantalla, teclado/raton, impresora, audio); no se carga por defecto", dev.Class)
+		return Plan{}, fmt.Errorf("clase %q fuera de lo basico de ChaseOS (wifi/red, discos, pantalla, teclado/raton, audio/microfono; sin impresora); no se carga por defecto", dev.Class)
 	}
 	if e.EnterprisePreload && !e.PreloadPaid {
 		return Plan{}, fmt.Errorf("precarga empresarial sin pago verificado: para la persona es bajo demanda; la precarga de fabrica es servicio comercial pagado")
@@ -282,7 +282,7 @@ func main() {
 // funcione y Chase haga lo pesado por API/modelo local.
 func BasicClass(class string) bool {
 	switch strings.ToLower(class) {
-	case "network", "wifi", "storage", "display", "input", "printer", "audio":
+	case "network", "wifi", "storage", "display", "input", "audio":
 		return true
 	}
 	return false

@@ -1,14 +1,15 @@
    Compiling chaseos-kernel v0.4.0 (/home/hatch/workspace/chaseos-nucleo-hibrido-2026-12-23/kernel-rust)
-    Finished `release` profile [optimized] target(s) in 2.87s
-qemu-system-x86_64: terminating on signal 15 from pid 35677 (sh)
+    Finished `release` profile [optimized] target(s) in 1.17s
+qemu-system-x86_64: terminating on signal 15 from pid 47300 (sh)
 [2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 ChaseOS nucleo hibrido etapa 7
 Rust no_std, cero crates, Chase init.
+paginacion propia instalada cr3=0x000000000dd76000 ventanas altas=0
 ChaseOS nucleo hibrido etapa 7
 Sin Linux ni Windows debajo: Rust habla con el hardware,
 Chase es el init. Escribe ayuda y pulsa Enter.
-regiones del mapa: 131
+regiones del mapa: 129
 RAM usable MiB: 205
 region mayor MiB: 163
 arena del nucleo MiB: 64 usados KiB: 0
@@ -27,6 +28,7 @@ comandos:
   drivers   drivers propios y siguientes
   tareas    planificador cooperativo
   gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
   excepcion prueba IDT propia con int3
   fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
   temporizador ticks APIC por interrupcion
@@ -42,6 +44,7 @@ Chase init (PID 1 conceptual) supervisa:
   teclado PS/2 ................ ok
   asignador de memoria ........ ok
   GDT propia (0x08/0x10) ...... ok
+  paginacion propia 4 GiB ..... comando paginacion
   IDT propia (int3) ........... ok
   temporizador APIC (IRQ) ..... ok
   calibracion APIC vs RTC ..... comando calibrar
@@ -49,7 +52,7 @@ Chase init (PID 1 conceptual) supervisa:
   agente Chase en Go .......... espera espacio de usuario
 CHASEOS_RUST_INIT_OK
 chase> memoria
-regiones del mapa: 131
+regiones del mapa: 129
 RAM usable MiB: 205
 region mayor MiB: 163
 arena del nucleo MiB: 64 usados KiB: 0
@@ -68,12 +71,12 @@ pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
 dispositivos PCI encontrados: 6
 CHASEOS_RUST_PCI_OK
 chase> reloj
-reloj RTC: 2026-12-24 02:19:45 UTC (segun CMOS)
+reloj RTC: 2026-12-24 02:34:03 UTC (segun CMOS)
 CHASEOS_RUST_RTC_OK
 chase> drivers
-drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, APIC
+drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, paginacion, APIC
 siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID
-sin promesa falsa: Wi-Fi e impresoras llegan chip por chip
+sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico
 chase> tareas
 tareas cooperativas, 9 rodajas:
   rodaja 1: tarea reloj paso 1
@@ -87,41 +90,48 @@ tareas cooperativas, 9 rodajas:
   rodaja 9: tarea consola paso 3
 CHASEOS_RUST_TASKS_OK
 chase> gdt
-gdtr limite 39 base 0x000000000dd83000
+gdtr limite 39 base 0x000000000dd73000
 selectores cs=0x0008 ds=0x0010 ss=0x0010 tr=0x0018
 descriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 con IST1 para #DF
 CHASEOS_RUST_GDT_OK
+chase> paginacion
+paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad
+cr3 0x000000000dd76000 cr0 0x0000000080010033 cr4 0x0000000000000668
+0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)
+framebuffer GOP 0x0000000080000000 bajo 4 GiB, cubierto por identidad, ventanas altas 0
+CHASEOS_RUST_PAGING_OK
 chase> temporizador
-temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10228002 Hz estimados 1022800200, cuenta actual 727219
-ticks APIC: 545 -> 548 (delta 3)
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10116064 Hz estimados 1011606400, cuenta actual 9156905
+ticks APIC: 1107 -> 1110 (delta 3)
 CHASEOS_RUST_APIC_TIMER_OK
 chase> calibrar
 calibrando APIC contra RTC: esperando dos cambios de segundo...
-ticks APIC por segundo RTC: 98 (cuenta actual 10228002, divisor 1)
-cuenta inicial calibrada para 1000 Hz: 1002344 aplicada al APIC
-bus APIC estimado: 98 MHz aprox
+ticks APIC por segundo RTC: 99 (cuenta actual 10116064, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 1001490 aplicada al APIC
+bus APIC estimado: 99 MHz aprox
 CHASEOS_RUST_APIC_CALIB_OK
 chase> calibrar
 calibrando APIC contra RTC: esperando dos cambios de segundo...
-ticks APIC por segundo RTC: 995 (cuenta actual 1002344, divisor 1)
-cuenta inicial calibrada para 1000 Hz: 997332 aplicada al APIC
-bus APIC estimado: 995 MHz aprox
+ticks APIC por segundo RTC: 987 (cuenta actual 1001490, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 988470 aplicada al APIC
+bus APIC estimado: 987 MHz aprox
 CHASEOS_RUST_APIC_CALIB_OK
 chase> excepcion
-idtr limite 4095 base 0x000000000dd83108 handler 0x000000000dd7d092
+idtr limite 4095 base 0x000000000dd73110 handler 0x000000000dd6d092
 int3 atendida por IDT propia: contador 0 -> 1
 CHASEOS_RUST_IDT_OK
 chase> eco hola-chaseos-hibrido
 hola-chaseos-hibrido
 chase> version
 ChaseOS nucleo hibrido etapa 7: Rust no_std, cero crates,
-sin Linux ni Windows debajo. Chase init en terminal;
+paginacion propia 4 GiB + GOP alto, sin Linux ni Windows
+debajo. Chase init en terminal;
 el agente Go vivira encima con espacio de usuario.
 chase> fallo
 disparando #UD a proposito...
 
-EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000dd7f15b
+EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000dd6f957
 CHASEOS_RUST_EXCEPTION_OK
 nucleo detenido con diagnostico; reinicia el equipo.
-segunda medicion tras calibrar: 995 ticks/s (meta 1000)
+segunda medicion tras calibrar: 987 ticks/s (meta 1000)
 PRUEBA QEMU OK: nucleo hibrido etapa 7
