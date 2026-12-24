@@ -1,0 +1,15 @@
+[package]
+name = "chaseos-kernel"
+version = "0.4.0"
+edition = "2021"
+description = "ChaseOS nucleo hibrido: kernel Rust no_std UEFI x86_64, cero crates, Chase init"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
