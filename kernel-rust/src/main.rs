@@ -253,6 +253,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod ath9k;
+mod iwlwifi;
+mod wifi_red;
 
 type EfiStatus = usize;
 type EfiHandle = *mut c_void;
@@ -14576,7 +14578,7 @@ static mut RUNTIME_SERVICES: *mut RuntimeServices = ptr::null_mut();
 // asociacion, apreton WPA2 de 4 vias, CCMP y vectores
 // criptograficos), NO un chipset: sin driver ath9k/mt7921
 // debajo todavia no hay WiFi real y asi se declara en pantalla.
-unsafe fn report_wifi() {
+unsafe fn report_wifi_pila() -> bool {
     print("wifi pila 802.11 comun: gestion, escaneo, asociacion, WPA2 4 vias, CCMP\n");
     print("wifi sin driver de chipset todavia: AP simulado en memoria, no hardware real\n");
     print("wifi WPA3-SAE detectado y declarado no implementado todavia\n");
@@ -14589,10 +14591,96 @@ unsafe fn report_wifi() {
     if r.ok() {
         print("wifi pila 802.11 verificada: beacon/probe/auth/assoc, escaneo activo, WPA2 TK/GTK y CCMP coinciden\n");
         serial_write("CHASEOS_RUST_WIFI80211_OK\n");
+        true
     } else {
         print("wifi autoprueba incompleta: sin marcador, mascara fallos ");
         print_hex(r.mascara_fallos as u64, 8);
         print("\n");
+        false
+    }
+}
+
+// Intel iwlwifi (M-444 carril 4): solo clasificacion PCI con el
+// modulo iwlwifi.rs; QEMU no emula WiFi Intel (su e1000 es cable)
+// y sin firmware cargado no se toca ningun registro del chip.
+unsafe fn report_wifi_intel() {
+    let mut encontradas: u64 = 0;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF { continue; }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let class = ((pci_read(bus, dev, func, 0x08) >> 16) & 0xFFFF) as u16;
+                if let Some(info) = iwlwifi::classify((id & 0xFFFF) as u16, (id >> 16) as u16, class) {
+                    encontradas += 1;
+                    print("wifi intel ");
+                    print(info.name);
+                    print(" pci ");
+                    print_u64(bus as u64); print(":"); print_u64(dev as u64);
+                    print("."); print_u64(func as u64); print("\n");
+                }
+            }
+        }
+    }
+    print("wifi intel: tarjetas iwlwifi encontradas ");
+    print_u64(encontradas);
+    print("\n");
+    if encontradas == 0 {
+        print("wifi intel: sin tarjeta en este equipo (QEMU no la emula);\n");
+        print("clasificacion lista, firmware y escaneo esperan hardware real\n");
+    }
+    serial_write("CHASEOS_RUST_WIFI_INTEL_SCAN_OK\n");
+}
+
+// Red sobre WiFi simulada (M-444 carril red, integracion): DHCP
+// DORA cruzando la traduccion 802.11<->Ethernet con AP puente y
+// servidor en memoria. Simulado declarado: no es radio real.
+unsafe fn report_wifi_red() -> bool {
+    print("wifi red simulada: traduccion 802.11 a Ethernet y DHCP DORA\n");
+    let r = wifi_red::autoprueba_red();
+    print("wifi red verificaciones ");
+    print_u64(r.pasadas as u64); print("/"); print_u64(r.total as u64); print("\n");
+    if r.ok() {
+        print("wifi dhcp simulado: ip ");
+        print_ip(&r.ip);
+        print(" puerta ");
+        print_ip(&r.puerta);
+        print(" dns ");
+        print_ip(&r.dns);
+        print(" arriendo s ");
+        print_u64(r.arriendo_s as u64);
+        print("\n");
+        print("wifi red verificada solo en simulacion: falta chipset real\n");
+        serial_write("CHASEOS_RUST_WIFI_RED_OK\n");
+        true
+    } else {
+        print("wifi red incompleta: sin marcador, mascara fallos ");
+        print_hex(r.mascara_fallos as u64, 8);
+        print("\n");
+        false
+    }
+}
+
+// Comando `wifi` unificado (M-444 integracion): un solo comando
+// para todos los carriles que crearon el suyo. Corre la pila
+// 802.11, la deteccion PCI por familia (ath9k, MT7921, Intel) y
+// la red DHCP simulada. Sin hardware WiFi real NO declara WiFi
+// funcionando: escaneo/asociacion/datos reales esperan chipset.
+unsafe fn report_wifi() {
+    print("wifi M-444 unificado: pila 802.11, familias y red simulada\n");
+    let pila_ok = report_wifi_pila();
+    report_wifi_ath9k();
+    report_wifi_mt7921();
+    report_wifi_intel();
+    let red_ok = report_wifi_red();
+    if pila_ok && red_ok {
+        print("wifi integracion verificada en QEMU/simulacion, sin WiFi real todavia\n");
+        serial_write("CHASEOS_RUST_WIFI_M444_OK\n");
+    } else {
+        print("wifi integracion incompleta: sin marcador M-444\n");
     }
 }
 

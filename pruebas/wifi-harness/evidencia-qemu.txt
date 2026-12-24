@@ -1,0 +1,36 @@
+Evidencia QEMU capturada en esta maquina al iniciar el carril 7 de
+M-444 (2026-12-24), con los comandos tal cual:
+
+$ qemu-system-x86_64 --version
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
+
+$ qemu-system-x86_64 -device help   (seccion Network devices)
+name "e1000", bus PCI, alias "e1000-82540em", desc "Intel Gigabit Ethernet"
+name "e1000-82544gc", bus PCI, desc "Intel Gigabit Ethernet"
+name "e1000-82545em", bus PCI, desc "Intel Gigabit Ethernet"
+name "e1000e", bus PCI, desc "Intel 82574L GbE Controller"
+name "i82550" ... "i82801" (familia Intel Ethernet cableada)
+name "igb", bus PCI, desc "Intel 82576 Gigabit Ethernet Controller"
+name "ne2k_isa", name "ne2k_pci", name "pcnet", name "rocker"
+name "rtl8139", name "tulip", name "usb-net"
+name "virtio-net-device", name "virtio-net-pci" (alias "virtio-net")
+name "vmxnet3", name "xen-net-device"
+
+Busqueda wifi|wlan|802.11|wireless|ath|iwl en -device help: sin
+ningun dispositivo WiFi (los unicos aciertos de "ath" son CPUs
+Athlon). Intentos directos, todos "Device ... not found":
+ath9k, iwlwifi, rtl8192cu, mac80211_hwsim, virtio-wifi, wlan.
+
+Backends de red (-netdev help): socket, stream, dgram, hubport,
+tap, user, l2tpv3, bridge, vhost-user, vhost-vdpa. Ninguno es radio.
+
+En el anfitrion tampoco esta mac80211_hwsim:
+$ modinfo mac80211_hwsim
+modinfo: ERROR: Module mac80211_hwsim not found.   (kernel 7.0.0-58-generic)
+
+Nota de la corrida final: al cerrar el carril, el binario
+qemu-system-x86_64 ya no estaba presente en la maquina y
+probar-wifi.sh lo reporto con AVISO sin fingir la comprobacion.
+La evidencia de arriba es la captura real del inicio del carril;
+probar-wifi.sh repite la comprobacion automaticamente cuando
+QEMU esta presente y falla si algun dia aparece un WiFi emulado.

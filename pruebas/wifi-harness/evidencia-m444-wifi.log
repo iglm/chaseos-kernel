@@ -1,0 +1,32 @@
+AVISO: qemu-system-x86_64 no esta; se omite la evidencia QEMU
+
+     Running tests/vectores.rs (target/release/build/chaseos-wifi-pruebas/62f837ec066cd8a1/out/vectores-62f837ec066cd8a1)
+
+running 7 tests
+test beacon_con_fcs_dorado_y_corrupcion_rechazada ... ok
+test beacon_dorado ... ok
+test datos_tods_y_ack_dorados ... ok
+test crc32_valor_conocido ... ok
+test negativos_de_codec ... ok
+test probe_auth_asoc_dorados ... ok
+test tunel_ida_y_vuelta_y_negativos ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests chaseos_wifi_pruebas
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+CHASEOS_WIFI_ESCANEO_OK (escaneo encuentra ChaseOS-Casa canal 6 y Vecino canal 1)
+CHASEOS_WIFI_ASOCIACION_OK (autenticacion abierta + asociacion con AID 1)
+CHASEOS_WIFI_DATOS_OK (datos ToDS con ACK al cable y FromDS de vuelta)
+CHASEOS_WIFI_REINTENTO_OK (reintento tras perder la respuesta de asociacion)
+CHASEOS_WIFI_NEGATIVOS_OK (negativos: datos sin asociar, SSID inexistente, WPA2 sin clave)
+CHASEOS_WIFI_OCULTO_OK (SSID oculto solo aparece con probe dirigido)
+CHASEOS_WIFI_DEAUTH_OK (deauth del AP desconecta y bloquea datos)
+CHASEOS_WIFI_TIMEOUT_OK (timeout con AP apagado deja estado limpio y al volver conecta)
+CHASEOS_WIFI_PRUEBAS_OK
+determinismo: dos corridas identicas byte a byte
+PRUEBA WIFI OK: arnes M-444 carril 7

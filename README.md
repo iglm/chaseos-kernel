@@ -716,6 +716,31 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   y WPA3-SAE está detectado y declarado no implementado (la
   estación se niega ante SAE puro); diseño y contrato con los
   drivers en `docs/WIFI-PILA-80211-M444.md`.
+- **WiFi M-444 integrado** (comando `wifi` unificado, marcador
+  `CHASEOS_RUST_WIFI_M444_OK`): los carriles de la misión quedaron
+  integrados en una sola corrida QEMU sobre la base de la etapa 12u:
+  la pila 802.11/WPA2/CCMP de arriba, detección PCI ath9k escuela
+  (`kernel-rust/src/ath9k.rs`, sin firmware; en QEMU no encontrada),
+  detección MT7921/MT7922/MT7920 con crate de firmware verificado
+  por huella (`wifi-mt7921/`, marcador
+  `CHASEOS_RUST_WIFI_MT7921_SCAN_OK` solo por el escaneo PCI),
+  clasificación Intel iwlwifi por familia
+  (`kernel-rust/src/iwlwifi.rs`, marcador
+  `CHASEOS_RUST_WIFI_INTEL_SCAN_OK` solo por clasificación),
+  firmware bajo demanda con puerta de licencias por familia en
+  `controladores-go/` (sin ningún blob en el repo), arnés de
+  pruebas sin hardware en `pruebas/wifi-harness/` y la integración
+  mínima de red del carril bloqueado: traducción 802.11↔Ethernet
+  con DHCP DORA simulado (`kernel-rust/src/wifi_red.rs`, marcador
+  `CHASEOS_RUST_WIFI_RED_OK`, IP de laboratorio 192.168.50.15).
+  **Límite honesto: esto no es WiFi real funcionando.** QEMU no
+  emula ninguna tarjeta WiFi, así que no hay escaneo, asociación
+  ni datos reales probados; ath9k espera inivals PHY/RF y hardware,
+  MT7921 e Intel esperan firmware cargado y hardware, y la
+  siguiente prueba es en hardware real según `docs/WIFI.md`
+  (inventario `lspci` del equipo, red de laboratorio temporal,
+  primero abierta y después WPA2). ChaseOS Debian sigue cubriendo
+  el WiFi real mientras tanto.
 - **Escritura FAT acotada con diario simple** (M-442, marcador
   `CHASEOS_RUST_FAT_WRITE_OK`, comando `fatw`): primera escritura
   sobre virtio-blk legacy, deliberadamente mínima — un archivo

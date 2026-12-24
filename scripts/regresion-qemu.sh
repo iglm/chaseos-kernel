@@ -39,6 +39,17 @@ PRUEBA="$ROOT/scripts/probar-qemu.sh"
 
 # Marcadores de exito: todo CHASEOS_RUST_*_OK presente en el fuente.
 MARCADORES=$(grep -oE 'CHASEOS_RUST_[A-Z0-9_]+_OK' "$FUENTE" | sort -u)
+# Exentos de QEMU (M-444): marcadores que solo puede emitir
+# hardware real que QEMU no emula. CHASEOS_RUST_ATH9K_DETECT_OK
+# exige una tarjeta Atheros ath9k fisica con calibracion minima
+# sana; en QEMU lo honesto es su ausencia junto al texto "wifi
+# ath9k escuela: no encontrada en PCI", que probar-qemu.sh si
+# exige. Exento no es ignorado: se lista aparte en cada corrida
+# y si algun dia aparece en el registro, tambien se reporta.
+EXENTOS_QEMU="CHASEOS_RUST_ATH9K_DETECT_OK"
+es_exento() {
+  case " $EXENTOS_QEMU " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 # Marcadores negativos: el kernel los emite solo al fallar.
 NEGATIVOS=$(grep -oE 'CHASEOS_RUST_(BOOT_FAIL|PANIC)' "$FUENTE" | sort -u)
 TOTAL=$(printf '%s\n' "$MARCADORES" | grep -c .)
@@ -48,6 +59,7 @@ TOTAL=$(printf '%s\n' "$MARCADORES" | grep -c .)
 # Si aparece uno, la prueba manual quedo atras de una etapa nueva.
 deriva() {
   for m in $MARCADORES; do
+    es_exento "$m" && continue
     grep -q "$m" "$PRUEBA" || printf '%s\n' "$m"
   done
 }
@@ -58,7 +70,14 @@ verificar_registro() {
   presentes=0
   faltantes=""
   for m in $MARCADORES; do
-    if grep -q "$m" "$registro"; then
+    if es_exento "$m"; then
+      if grep -q "$m" "$registro"; then
+        echo "  OK    $m (exento QEMU, presente: hardware real)"
+        presentes=$((presentes + 1))
+      else
+        echo "  EXENTO $m (solo hardware real; QEMU no lo emula)"
+      fi
+    elif grep -q "$m" "$registro"; then
       presentes=$((presentes + 1))
       echo "  OK    $m"
     else
@@ -117,7 +136,7 @@ if [ -n "$DERIVA" ]; then
   echo "agregalos a la lista de esperados de probar-qemu.sh (y al comando que los emite, si aplica)" >&2
   exit 1
 fi
-echo "sin deriva: probar-qemu.sh menciona los $TOTAL marcadores"
+echo "sin deriva: probar-qemu.sh menciona los marcadores no exentos (exentos QEMU: $EXENTOS_QEMU)"
 
 case "$MODO" in
   listar)
@@ -127,7 +146,7 @@ case "$MODO" in
     exit 0 ;;
   solo)
     verificar_registro "$REGISTRO" || exit 1
-    echo "REGRESION QEMU OK (solo verificacion de registro): $TOTAL/$TOTAL marcadores"
+    echo "REGRESION QEMU OK (solo verificacion de registro): marcadores exigibles presentes, exentos QEMU declarados: $EXENTOS_QEMU"
     exit 0 ;;
 esac
 

@@ -1,0 +1,11 @@
+[package]
+name = "chaseos-wifi-pruebas"
+version = "0.1.0"
+edition = "2021"
+description = "Arnes de pruebas WiFi 802.11 de ChaseOS: simulador de radio y AP en el anfitrion, sin hardware"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
