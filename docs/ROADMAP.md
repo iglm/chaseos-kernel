@@ -363,6 +363,25 @@ aplique, prueba en hardware real declarada como tal.
    sin hubs, sin ratón HID, sin persistencia ni IRQ.
    Evidencia
    `evidencia/prueba-qemu-m449-usb-hid-2026-12-24.log`.
+6j. ✅ M-451 teclado USB HID persistente en la terminal
+   (2026-12-24): tras enumerar y verificar el informe boot, el
+   xHCI queda corriendo y la arena no se rebobina; la terminal
+   `chase>` sondea el anillo de eventos sin bloquearse, decodifica
+   cada informe por diferencia contra el anterior (solo teclas
+   nuevas; mantener no repite, soltar no escribe) y entrega los
+   mismos bytes que el PS/2 (shift, enter, borrado, escape,
+   flechas, inicio/fin/suprimir, Ctrl+letra). En QEMU se teclea
+   `eco usb-terminal` entero por el teclado USB y se ejecuta en
+   la terminal; segundo `usb` informa 17 teclas y 0 errores sin
+   re-enumerar; el retiro en caliente se declara y apaga el
+   teclado sin tumbar la terminal. Marcador
+   `CHASEOS_RUST_USB_HID_TERMINAL_OK`. Suite: 71 marcadores
+   derivados, 70 exigibles en QEMU y 1 exento ath9k. Límites
+   honestos: sondeo sin IRQ xHCI todavía, un solo informe
+   buffered durante comandos largos, sin hubs, sin ratón HID,
+   sin caps lock ni repetición automática, memoria DMA retenida
+   hasta apagar. Evidencia
+   `evidencia/prueba-qemu-m451-usb-hid-terminal-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

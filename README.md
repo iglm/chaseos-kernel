@@ -53,9 +53,10 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-447 | Re-consulta recursiva CNAME acotada: si la respuesta trae solo el CNAME sin registro final, nueva consulta por el destino al mismo servidor (tope 4 saltos entre respuestas, sin ciclos, TTL mínimo del camino) | M-447 |
 | M-448 | Reintento DNS acotado ante respuesta perdida: hasta 3 intentos por nombre con id nuevo, espera ~3 s por ticks | M-448 |
 | M-449 | Informe USB HID real: endpoint de interrupción IN configurado (Configure Endpoint), protocolo boot y tecla verificada en QEMU | M-449 |
+| M-451 | Teclado USB HID persistente: tras `usb` el controlador queda vivo y las teclas entran a la terminal `chase>` por sondeo del anillo de eventos | M-451 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
-escritura NVMe/AHCI, TLS, USB HID persistente en la terminal y bulk, gráfico
+escritura NVMe/AHCI, TLS, USB bulk y ratón HID, IRQ xHCI, gráfico
 liviano, IRQ de disco/red, planificación en los AP y Wi-Fi chip
 por chip. El
 detalle etapa por etapa, con medidas y límites, sigue abajo y en
@@ -837,6 +838,28 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   hubs, sin ratón HID, sin estado persistente ni IRQ; el
   controlador se detiene al cerrar el comando como antes.
   Evidencia `evidencia/prueba-qemu-m449-usb-hid-2026-12-24.log`.
+- **Teclado USB HID persistente en la terminal** (M-451, comando
+  `usb`, marcador `CHASEOS_RUST_USB_HID_TERMINAL_OK`): si la
+  enumeración y el informe boot verifican, el controlador ya no
+  se detiene ni la arena se rebobina; el estado xHCI queda vivo y
+  la terminal `chase>` sondea el anillo de eventos sin bloquearse
+  entre tecla y tecla. Cada informe se compara con el anterior y
+  solo las teclas nuevas entran a la terminal (mantener no repite,
+  soltar no escribe), traducidas a los mismos bytes del PS/2:
+  letras con mayúscula por shift, dígitos y símbolos, enter,
+  borrado, escape, flechas, inicio/fin/suprimir y Ctrl+letra. En
+  QEMU la prueba teclea `eco usb-terminal` entero por el teclado
+  USB tras el comando `usb`, el comando se ejecuta en `chase>` y
+  un segundo `usb` informa 17 teclas entregadas y 0 errores sin
+  re-enumerar; al retirar el dispositivo en caliente el kernel lo
+  declara y apaga el teclado USB sin tumbar la terminal. Suite:
+  71 marcadores derivados, 70 exigibles en QEMU y 1 exento ath9k
+  de hardware real. Límites honestos: sondeo en el bucle de la
+  terminal, todavía sin IRQ xHCI; durante un comando largo solo
+  queda buffered un informe en el TRB pendiente; sin hubs, sin
+  ratón HID, sin caps lock ni repetición automática; la memoria
+  DMA del estado persistente queda retenida hasta apagar.
+  Evidencia `evidencia/prueba-qemu-m451-usb-hid-terminal-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

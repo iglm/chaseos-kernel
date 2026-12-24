@@ -14350,6 +14350,230 @@ impl Xhci {
 }
 
 
+// ---------------- teclado USB HID persistente (M-451) ----------------
+// M-449 leyo un informe boot dentro del comando `usb` y luego
+// detuvo el controlador y rebobino la arena. Ahora, si la
+// enumeracion y el informe verifican, el estado queda vivo: el
+// controlador no se detiene, la arena no se rebobina (esos DMA
+// siguen apuntando ahi) y la terminal chase> sondea el anillo de
+// eventos sin bloquearse entre tecla y tecla. Cada informe boot
+// se compara con el anterior y solo las teclas NUEVAS entran a
+// la terminal (mantener una tecla no la repite; soltarla no
+// escribe nada), traducidas a los mismos bytes que entrega el
+// PS/2: letras con mayuscula por shift, enter, borrado, escape,
+// flechas e inicio/fin/suprimir como codigos internos 0x80..0x86
+// y Ctrl+letra como codigo de control. Limites honestos: sondeo
+// en el bucle de la terminal, todavia sin IRQ xHCI; durante un
+// comando largo solo queda buffered un informe en el TRB
+// pendiente (lo demas lo guarda el dispositivo si puede); sin
+// hubs, sin raton HID, sin caps lock ni repeticion automatica;
+// si el dispositivo se retira o el endpoint falla, se declara
+// una vez y el teclado USB se apaga sin tumbar la terminal. Un
+// segundo `usb` con el teclado vivo informa estado en vez de
+// re-enumerar encima del estado persistente.
+static mut USB_HID_ACTIVE: bool = false;
+static mut USB_HID_OP: u64 = 0;
+static mut USB_HID_RUNTIME: u64 = 0;
+static mut USB_HID_DOORBELL: u64 = 0;
+static mut USB_HID_SLOT: u32 = 0;
+static mut USB_HID_DCI: u32 = 0;
+static mut USB_HID_EVT_RING: *mut u8 = ptr::null_mut();
+static mut USB_HID_EVT_IDX: usize = 0;
+static mut USB_HID_EVT_CYCLE: u32 = 1;
+static mut USB_HID_RING: *mut u8 = ptr::null_mut();
+static mut USB_HID_IDX: usize = 0;
+static mut USB_HID_CYCLE: u32 = 1;
+static mut USB_HID_BUF: *mut u8 = ptr::null_mut();
+static mut USB_HID_PENDING: bool = false;
+static mut USB_HID_PENDING_TRB: u64 = 0;
+static mut USB_HID_PREV: [u8; 6] = [0; 6];
+static mut USB_HID_QUEUE: [u8; 16] = [0; 16];
+static mut USB_HID_Q_HEAD: usize = 0;
+static mut USB_HID_Q_TAIL: usize = 0;
+static mut USB_HID_TERMINAL_KEYS: u64 = 0;
+static mut USB_HID_ERRORS: u64 = 0;
+static mut USB_HID_MARKER_SENT: bool = false;
+
+// Encola el siguiente TRB normal de 8 bytes en el anillo del
+// endpoint de interrupcion y toca el timbre de la ranura. El
+// enlace de cierre (indice 63) se reescribe con el ciclo vigente
+// al dar la vuelta, igual que en los anillos de comando y EP0.
+unsafe fn usb_hid_enqueue() {
+    if USB_HID_IDX >= 63 {
+        xhci_trb_write(
+            USB_HID_RING,
+            63,
+            USB_HID_RING as u64,
+            0,
+            (6 << 10) | (1 << 1) | USB_HID_CYCLE,
+        );
+        USB_HID_IDX = 0;
+        USB_HID_CYCLE ^= 1;
+    }
+    ptr::write_bytes(USB_HID_BUF, 0, 64);
+    USB_HID_PENDING_TRB = USB_HID_RING as u64 + (USB_HID_IDX as u64) * 16;
+    xhci_trb_write(
+        USB_HID_RING,
+        USB_HID_IDX,
+        USB_HID_BUF as u64,
+        8,
+        (1 << 10) | (1 << 5) | USB_HID_CYCLE,
+    );
+    USB_HID_IDX += 1;
+    USB_HID_PENDING = true;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    xhci_w32(USB_HID_DOORBELL + (USB_HID_SLOT as u64) * 4, USB_HID_DCI);
+}
+
+unsafe fn usb_hid_translate(code: u8, modifiers: u8) -> Option<u8> {
+    let shift = modifiers & 0x22 != 0; // shift izquierdo/derecho
+    let ctrl = modifiers & 0x11 != 0; // ctrl izquierdo/derecho
+    if ctrl && (0x04..=0x1D).contains(&code) {
+        return Some(code - 0x04 + 1); // Ctrl-A..Ctrl-Z = 1..26
+    }
+    let ch = match code {
+        0x04..=0x1D => {
+            let lower = b'a' + (code - 0x04);
+            if shift { lower.to_ascii_uppercase() } else { lower }
+        }
+        0x1E..=0x26 => {
+            if shift {
+                [b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*', b'(']
+                    [(code - 0x1E) as usize]
+            } else {
+                b'1' + (code - 0x1E)
+            }
+        }
+        0x27 => if shift { b')' } else { b'0' },
+        0x28 => b'\r',
+        0x29 => 0x1b,
+        0x2A => 0x08,
+        0x2B => b'\t',
+        0x2C => b' ',
+        0x2D => if shift { b'_' } else { b'-' },
+        0x2E => if shift { b'+' } else { b'=' },
+        0x2F => if shift { b'{' } else { b'[' },
+        0x30 => if shift { b'}' } else { b']' },
+        0x31 => if shift { b'|' } else { b'\\' },
+        0x33 => if shift { b':' } else { b';' },
+        0x34 => if shift { b'"' } else { b'\'' },
+        0x35 => if shift { b'~' } else { b'`' },
+        0x36 => if shift { b'<' } else { b',' },
+        0x37 => if shift { b'>' } else { b'.' },
+        0x38 => if shift { b'?' } else { b'/' },
+        0x4A => 0x84, // inicio
+        0x4C => 0x86, // suprimir
+        0x4D => 0x85, // fin
+        0x4F => 0x83, // flecha derecha
+        0x50 => 0x82, // flecha izquierda
+        0x51 => 0x81, // flecha abajo
+        0x52 => 0x80, // flecha arriba
+        _ => return None,
+    };
+    Some(ch)
+}
+
+// Sondeo no bloqueante: consume los eventos que ya esten en el
+// anillo y vuelve de una si no hay ninguno. Un informe bueno se
+// decodifica por diferencia y se encola el siguiente TRB; un
+// error de transferencia o un cambio de puerto apaga el teclado
+// USB declarándolo una sola vez (retirado en caliente incluido).
+unsafe fn usb_hid_poll() {
+    if !USB_HID_ACTIVE {
+        return;
+    }
+    loop {
+        let trb = USB_HID_EVT_RING.add(USB_HID_EVT_IDX * 16);
+        let control = ptr::read_volatile(trb.add(12) as *const u32);
+        if control & 1 != USB_HID_EVT_CYCLE {
+            return; // sin evento: la terminal sigue su bucle
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let param = ptr::read_volatile(trb as *const u64);
+        let status = ptr::read_volatile(trb.add(8) as *const u32);
+        USB_HID_EVT_IDX += 1;
+        if USB_HID_EVT_IDX >= 64 {
+            USB_HID_EVT_IDX = 0;
+            USB_HID_EVT_CYCLE ^= 1;
+        }
+        xhci_w64(
+            USB_HID_RUNTIME + 0x38,
+            (USB_HID_EVT_RING as u64 + (USB_HID_EVT_IDX as u64) * 16) | (1 << 3),
+        );
+        xhci_w32(USB_HID_RUNTIME + 0x20, 1); // IMAN.IP: limpiar
+        xhci_w32(USB_HID_OP + 0x04, 1 << 3); // USBSTS.EINT: limpiar
+        let kind = (control >> 10) & 0x3F;
+        let code = status >> 24;
+        if kind == 34 {
+            USB_HID_ACTIVE = false;
+            USB_HID_PENDING = false;
+            print("\nusb hid: cambio de puerto ");
+            print_u64(param >> 24);
+            print(", teclado USB apagado; repite usb para re-enumerar\n");
+            print_prompt();
+            return;
+        }
+        if kind != 32 || !USB_HID_PENDING || param != USB_HID_PENDING_TRB {
+            USB_HID_ERRORS += 1;
+            continue; // evento ajeno: contar y seguir sondeando
+        }
+        USB_HID_PENDING = false;
+        let residual = status & 0x00FF_FFFF;
+        let got = 8u32.saturating_sub(residual);
+        if (code != 1 && code != 13) || got < 3 {
+            USB_HID_ERRORS += 1;
+            USB_HID_ACTIVE = false;
+            print("\nusb hid: informe fallo codigo ");
+            print_u64(code as u64);
+            print(", teclado USB apagado; repite usb para re-enumerar\n");
+            print_prompt();
+            return;
+        }
+        let modifiers = ptr::read_volatile(USB_HID_BUF);
+        let mut keys = [0u8; 6];
+        for i in 0..6 {
+            keys[i] = ptr::read_volatile(USB_HID_BUF.add(2 + i));
+        }
+        let prev = USB_HID_PREV;
+        for &key in keys.iter() {
+            // 0 = hueco, 1 = rollover (demasiadas teclas): ninguno
+            // escribe. Solo teclas que no estaban en el informe
+            // anterior: mantener no repite, soltar no escribe.
+            if key <= 1 || prev.contains(&key) {
+                continue;
+            }
+            if let Some(byte) = usb_hid_translate(key, modifiers) {
+                if USB_HID_Q_HEAD.wrapping_sub(USB_HID_Q_TAIL) < 16 {
+                    let slot = USB_HID_Q_HEAD & 15;
+                    USB_HID_QUEUE[slot] = byte;
+                    USB_HID_Q_HEAD = USB_HID_Q_HEAD.wrapping_add(1);
+                    USB_HID_TERMINAL_KEYS += 1;
+                } else {
+                    USB_HID_ERRORS += 1; // cola llena: contado, no pisado
+                }
+            }
+        }
+        USB_HID_PREV = keys;
+        usb_hid_enqueue();
+    }
+}
+
+unsafe fn usb_hid_read_byte() -> Option<u8> {
+    if USB_HID_Q_HEAD == USB_HID_Q_TAIL {
+        usb_hid_poll();
+    }
+    if USB_HID_Q_HEAD == USB_HID_Q_TAIL {
+        return None;
+    }
+    let byte = USB_HID_QUEUE[USB_HID_Q_TAIL & 15];
+    USB_HID_Q_TAIL = USB_HID_Q_TAIL.wrapping_add(1);
+    if !USB_HID_MARKER_SENT {
+        USB_HID_MARKER_SENT = true;
+        serial_write("CHASEOS_RUST_USB_HID_TERMINAL_OK\n");
+    }
+    Some(byte)
+}
+
 // Reubica un BAR MMIO xHCI que el firmware dejo fuera del mapa
 // identidad (4 GiB o mas sin ventana, o 512 GiB o mas) a un hueco
 // libre bajo 4 GiB: sondea el tamano del BAR con MEM apagado,
@@ -14485,6 +14709,19 @@ unsafe fn xhci_relocate_bar(
 }
 
 unsafe fn report_usb() {
+    // M-451: con el teclado USB ya vivo en la terminal, repetir
+    // `usb` informa estado; re-enumerar encima pisaria el estado
+    // persistente y sus DMA. Si se apago (retiro o error), la
+    // enumeracion completa de abajo vuelve a correr.
+    if USB_HID_ACTIVE {
+        print("usb hid persistente: teclado USB conectado a la terminal chase>\n");
+        print("usb hid teclas entregadas a la terminal: ");
+        print_u64(USB_HID_TERMINAL_KEYS);
+        print(", errores contados: ");
+        print_u64(USB_HID_ERRORS);
+        print("\n");
+        return;
+    }
     // Descubrimiento PCI: clase 0C (bus serial), subclase 03
     // (USB), interfaz de programacion 30 (xHCI).
     let mut found: Option<(u32, u32, u32, u32)> = None;
@@ -15352,23 +15589,53 @@ unsafe fn report_usb() {
         }
         print(" modificadores ");
         print_hex(modificadores as u64, 2);
-        print(" (informe real por interrupcion, aun sin meterla a la terminal)\n");
+        print(" (informe real por interrupcion)\n");
+        // M-451: el estado queda vivo para la terminal. Se guarda
+        // todo lo que el sondeo necesita (anillos, indices, ciclos,
+        // ranura, DCI) y el informe actual como "anterior" para
+        // que soltar esta tecla no escriba y mantenerla no repita;
+        // el siguiente TRB queda encolado de una.
+        USB_HID_OP = op;
+        USB_HID_RUNTIME = xhci.runtime;
+        USB_HID_DOORBELL = xhci.doorbell;
+        USB_HID_SLOT = slot;
+        USB_HID_DCI = dci;
+        USB_HID_EVT_RING = evt_ring;
+        USB_HID_EVT_IDX = xhci.evt_idx;
+        USB_HID_EVT_CYCLE = xhci.evt_cycle;
+        USB_HID_RING = hid_ring;
+        USB_HID_IDX = hid_idx;
+        USB_HID_CYCLE = 1;
+        USB_HID_BUF = hid_buf;
+        for i in 0..6 {
+            USB_HID_PREV[i] = ptr::read_volatile(hid_buf.add(2 + i));
+        }
+        USB_HID_Q_HEAD = 0;
+        USB_HID_Q_TAIL = 0;
+        usb_hid_enqueue();
+        USB_HID_ACTIVE = true;
         hid_ok = true;
         true
     };
 
-    // Cierre por comando como los demas drivers de esta etapa:
-    // detener el controlador antes de devolver la arena para que
+    // M-451: si el HID verifico, el controlador queda corriendo
+    // y la arena NO se rebobina: los anillos y contextos DMA del
+    // estado persistente viven ahi y la terminal los sondea. El
+    // precio declarado es que esa memoria queda retenida hasta
+    // apagar; re-enumerar tras un retiro reserva de nuevo. Solo
+    // el camino de fallo detiene y devuelve la arena, para que
     // ningun DMA apunte a memoria reusada.
-    if op != 0 && xhci_r32(op) & 1 != 0 {
-        xhci_w32(op, xhci_r32(op) & !1);
-        let _ = xhci_wait_reg(op + 0x04, 1, 1);
-    }
-    if let Some(mark) = mark {
-        arena_rewind(mark);
+    if !(ok && hid_ok) {
+        if op != 0 && xhci_r32(op) & 1 != 0 {
+            xhci_w32(op, xhci_r32(op) & !1);
+            let _ = xhci_wait_reg(op + 0x04, 1, 1);
+        }
+        if let Some(mark) = mark {
+            arena_rewind(mark);
+        }
     }
     if ok {
-        print("xhci detenido tras enumerar e informe HID: estado persistente e IRQ quedan para la etapa siguiente\n");
+        print("usb hid persistente: teclado USB conectado a la terminal chase> por sondeo del anillo de eventos (sin IRQ xHCI todavia)\n");
         serial_write("CHASEOS_RUST_XHCI_OK\n");
         if hid_ok {
             serial_write("CHASEOS_RUST_USB_HID_OK\n");
@@ -15429,8 +15696,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng), consola GOP con scroll/ANSI/historial (consola), SMP MADT INIT/SIPI con AP aparcados (smp), cargador CHX1 desde FAT (cargador/cargar)\n");
-    print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 + teclado HID persistente a la terminal (usb), virtio-rng legacy + RDRAND/RDSEED (rng), consola GOP con scroll/ANSI/historial (consola), SMP MADT INIT/SIPI con AP aparcados (smp), cargador CHX1 desde FAT (cargador/cargar)\n");
+    print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), USB bulk y raton HID, IRQ xHCI, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -15861,7 +16128,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
-    print("  usb       xHCI: PCI, anillos, ranura y enumeracion EP0\n");
+    print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
     print("  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
@@ -16128,7 +16395,10 @@ unsafe fn shell() -> ! {
     }
 
     loop {
-        let byte = match serial_read_byte().or_else(|| ps2_read_byte()) {
+        let byte = match serial_read_byte()
+            .or_else(|| ps2_read_byte())
+            .or_else(|| usb_hid_read_byte())
+        {
             Some(b) => b,
             None => {
                 // M-442: redibujar la consola GOP en reposo
