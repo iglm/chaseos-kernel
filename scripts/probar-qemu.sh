@@ -137,7 +137,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -149,4 +149,4 @@ awk '/ticks APIC por segundo RTC:/{n++; v=$6} END{
   }
   print "segunda medicion tras calibrar: " v " ticks/s (meta 1000)"
 }' "$TMP/serial.log"
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 10b"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 10c"

@@ -1,0 +1,178 @@
+   Compiling chaseos-kernel v0.4.0 (/home/hatch/workspace/chaseos-nucleo-hibrido-2026-12-23/kernel-rust)
+    Finished `release` profile [optimized] target(s) in 1.73s
+imagen FAT16 de prueba: datos en sector 161 HOLA.TXT 1500 bytes clusters 2->5
+qemu-system-x86_64: terminating on signal 15 from pid 37339 (sh)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x3,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+ChaseOS nucleo hibrido etapa 10c
+Rust no_std, cero crates, Chase init.
+paginacion propia instalada cr3=0x000000000d8da000 ventanas altas=0
+ChaseOS nucleo hibrido etapa 10c
+Sin Linux ni Windows debajo: Rust habla con el hardware,
+Chase es el init. Escribe ayuda y pulsa Enter.
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+chase> CHASEOS_RUST_TERMINAL_OK
+a ayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  disco     disco virtio-blk: lee sector 0 por DMA
+  fat       FAT12/16 solo lectura: raiz y HOLA.TXT
+  red       virtio-net: MAC, ARP, ping ICMP y DHCP DORA
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
+  excepcion prueba IDT propia con int3
+  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
+  temporizador ticks APIC por interrupcion
+  teclado   teclado PS/2 por IRQ1 y su contador
+  calibrar  mide APIC contra RTC y fija 1000 Hz
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  limpiar   limpia la pantalla
+  reiniciar / apagar
+chase> init
+Chase init (PID 1 conceptual) supervisa:
+  consola GOP + serial COM1 ... ok
+  teclado PS/2 por IRQ1 ....... ok (comando teclado)
+  asignador de memoria ........ ok
+  GDT propia (0x08/0x10) ...... ok
+  paginacion propia 4 GiB ..... comando paginacion
+  IDT propia (int3) ........... ok
+  temporizador APIC (IRQ) ..... ok
+  calibracion APIC vs RTC ..... comando calibrar
+  reloj RTC + escaneo PCI ..... ok
+  disco virtio-blk legacy ..... comando disco
+  FAT12/16 solo lectura ....... comando fat
+  red virtio-net legacy ....... comando red (ARP + ping + DHCP)
+  agente Chase en Go .......... espera espacio de usuario
+CHASEOS_RUST_INIT_OK
+chase> memoria
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+chase> asignador
+asignador: 1 MiB reservado, patron verificado byte a byte: OK
+CHASEOS_RUST_ALLOC_OK
+chase> cpu
+CPU fabricante: AuthenticAMD
+chase> pci
+pci 0:0.0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1.0 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2.0 vendedor 0x1af4 dispositivo 0x1000 clase 0x0200 virtio
+pci 0:3.0 vendedor 0x1af4 dispositivo 0x1001 clase 0x0100 virtio
+pci 0:31.0 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+pci 0:31.2 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
+dispositivos PCI encontrados: 7
+CHASEOS_RUST_PCI_OK
+chase> reloj
+reloj RTC: 2026-12-24 05:15:20 UTC (segun CMOS)
+CHASEOS_RUST_RTC_OK
+chase> drivers
+drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP (red)
+siguientes: TCP, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip
+sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico
+chase> disco
+disco virtio-blk legacy pci 0:3.0 io 0x6000 capacidad MiB 16 cola 256 host-features 0x71006ed4
+sector 0 leido por DMA, usado idx 1 bytes 513 marca "CHASEOS-DISCO-ETAPA9" en desplazamiento 62
+CHASEOS_RUST_VIRTIO_BLK_OK
+chase> fat
+disco virtio-blk legacy pci 0:3.0 io 0x6000 capacidad MiB 16 cola 256 host-features 0x71006ed4
+fat16 solo lectura: sectores/cluster 2 FAT en sector 1 raiz en sector 129 datos en sector 161 clusters 16303
+  CHASEOS (etiqueta de volumen)
+  HOLA.TXT cluster 2 bytes 1500
+  LEEME.TXT cluster 3 bytes 62
+contenido HOLA.TXT: "CHASEOS-FAT-ETAPA9B hola desde el kernel propio de ChaseOS. primer cluster del archivo, leido po"
+fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters, entradas raiz 2
+CHASEOS_RUST_FAT_OK
+chase> red
+red virtio-net legacy pci 0:2.0 io 0x60e0 mac 52:54:00:12:34:56 colas rx 256 tx 256 host-features 0x79bf8064
+arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx usado bytes 0
+arp respuesta: 10.0.2.2 esta en 52:55:0a:00:02:02, rx usado bytes 74
+icmp echo enviado a 10.0.2.2 desde 10.0.2.15 id 0x4348 secuencia 1, tx usado bytes 0
+icmp echo respuesta de 10.0.2.2, rx usado bytes 84
+dhcp discover broadcast udp 68->67 xid 0x43484350, tx usado si
+dhcp oferta: ip 10.0.2.15 mascara 255.255.255.0 puerta 10.0.2.2 dns 10.0.2.3 servidor 10.0.2.2 arriendo s 86400
+dhcp request broadcast pidiendo la ip ofertada, tx usado si
+dhcp ack: ip 10.0.2.15 confirmada por servidor 10.0.2.2 arriendo s 86400
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+chase> tareas
+tareas cooperativas, 9 rodajas:
+  rodaja 1: tarea reloj paso 1
+  rodaja 2: tarea memoria paso 1
+  rodaja 3: tarea consola paso 1
+  rodaja 4: tarea reloj paso 2
+  rodaja 5: tarea memoria paso 2
+  rodaja 6: tarea consola paso 2
+  rodaja 7: tarea reloj paso 3
+  rodaja 8: tarea memoria paso 3
+  rodaja 9: tarea consola paso 3
+CHASEOS_RUST_TASKS_OK
+chase> gdt
+gdtr limite 39 base 0x000000000d8d7000
+selectores cs=0x0008 ds=0x0010 ss=0x0010 tr=0x0018
+descriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 con IST1 para #DF
+CHASEOS_RUST_GDT_OK
+chase> paginacion
+paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad
+cr3 0x000000000d8da000 cr0 0x0000000080010033 cr4 0x0000000000000668
+0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)
+framebuffer GOP 0x0000000080000000 bajo 4 GiB, cubierto por identidad, ventanas altas 0
+CHASEOS_RUST_PAGING_OK
+chase> teclado
+teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara 0xfd esclavo 0x30 mascara 0xff
+interrupciones de teclado contadas: 7, ultimo scancode 0xaa, descartadas por anillo lleno: 0, espurias PIC: 0
+CHASEOS_RUST_PS2_IRQ_OK
+chase> temporizador
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10070435 Hz estimados 1007043500, cuenta actual 8642476
+ticks APIC: 1793 -> 1796 (delta 3)
+CHASEOS_RUST_APIC_TIMER_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 98 (cuenta actual 10070435, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 986902 aplicada al APIC
+bus APIC estimado: 986 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 1013 (cuenta actual 986902, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 999731 aplicada al APIC
+bus APIC estimado: 999 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> excepcion
+idtr limite 4095 base 0x000000000d8d7180 handler 0x000000000d8cd092
+int3 atendida por IDT propia: contador 0 -> 1
+CHASEOS_RUST_IDT_OK
+chase> eco hola-chaseos-hibrido
+hola-chaseos-hibrido
+chase> version
+ChaseOS nucleo hibrido etapa 10c: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping ICMP y DHCP, sin Linux ni
+Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+chase> fallo
+disparando #UD a proposito...
+
+EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000d8d18b0
+CHASEOS_RUST_EXCEPTION_OK
+nucleo detenido con diagnostico; reinicia el equipo.
+segunda medicion tras calibrar: 1013 ticks/s (meta 1000)
+PRUEBA QEMU OK: nucleo hibrido etapa 10c

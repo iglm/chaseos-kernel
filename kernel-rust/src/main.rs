@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 10b (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 10c (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -32,13 +32,14 @@
 //! real de ida y vuelta contra el gateway de QEMU (etapa 10a,
 //! M-404, comando `red`) y sobre esa MAC aprendida un ping
 //! IPv4/ICMP propio, cero crates, con checksums propios y
-//! respuesta eco verificada (etapa 10b, M-405).
+//! respuesta eco verificada (etapa 10b, M-405) y DHCP/UDP
+//! propio con DORA completo verificado (etapa 10c, M-406).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
-//! escritura), red solo virtio-net legacy con ARP e IPv4/ICMP
-//! minimo (sin DHCP/UDP/TCP todavia y sin Wi-Fi), sin procesos
+//! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
+//! y DHCP/UDP minimo (sin TCP todavia y sin Wi-Fi), sin procesos
 //! de usuario. Marcadores
 //! solo cuando son verdad.
 
@@ -2641,7 +2642,7 @@ unsafe fn report_fat() {
     }
 }
 
-// ---------------- red virtio-net legacy (etapas 10a/10b, M-404/M-405) ----------------
+// ---------------- red virtio-net legacy (etapas 10a/10b/10c, M-404/M-405/M-406) ----------------
 // Mismo transporte legacy PCI que el disco: vendedor 0x1AF4,
 // dispositivo 0x1000, BAR0 de E/S y registros +0x00..+0x13.
 // La config de red vive en +0x14: MAC de 6 bytes si el
@@ -2658,8 +2659,11 @@ unsafe fn report_fat() {
 // propio (checksums IPv4 e ICMP calculados aqui, cero crates);
 // solo hay CHASEOS_RUST_ICMP_OK si el echo reply vuelve con
 // MAC, IP, identificador, secuencia y payload coherentes y
-// checksums validos. Sin DHCP/UDP/TCP todavia y sin Wi-Fi:
-// Debian cubre el hardware real.
+// checksums validos. Etapa 10c (M-406): DHCP/UDP propio con
+// DORA completo (Discover/Offer/Request/Ack) sobre la misma
+// cola; solo hay CHASEOS_RUST_DHCP_OK si el Ack confirma la
+// IP ofertada con mascara, puerta, DNS y arriendo. Sin TCP
+// todavia y sin Wi-Fi: Debian cubre el hardware real.
 
 struct NetQueue {
     queue: *mut u8,
@@ -2766,6 +2770,285 @@ unsafe fn print_mac(mac: &[u8; 6]) {
             let ch = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
             print(core::str::from_utf8_unchecked(&[ch]));
         }
+    }
+}
+
+unsafe fn print_ip(ip: &[u8; 4]) {
+    for i in 0..4 {
+        if i > 0 {
+            print(".");
+        }
+        print_u64(ip[i] as u64);
+    }
+}
+
+// Etapa 10c (M-406): DHCP/UDP propio minimo, cero crates.
+// Discover y Request salen broadcast (Ethernet FF:..:FF,
+// IPv4 0.0.0.0 -> 255.255.255.255, UDP 68 -> 67) con
+// checksums IPv4 y UDP calculados aqui (el UDP incluye el
+// pseudo-encabezado). Offer y Ack solo valen si vuelven con
+// op=2, el mismo xid, nuestra MAC en chaddr, cookie magica y
+// opciones coherentes; el marcador exige DORA completo.
+struct DhcpReply {
+    msg: u8,
+    yiaddr: [u8; 4],
+    server: [u8; 4],
+    mask: [u8; 4],
+    router: [u8; 4],
+    dns: [u8; 4],
+    lease: u32,
+}
+
+unsafe fn dhcp_send(
+    tx: &NetQueue,
+    io: u16,
+    tx_idx: u16,
+    mac: &[u8; 6],
+    xid: u32,
+    msg: u8,
+    requested: Option<[u8; 4]>,
+    server: Option<[u8; 4]>,
+) -> bool {
+    // Opciones: tipo (53), lista pedida (55: mascara, puerta,
+    // DNS, arriendo) y fin (255); el Request suma IP pedida
+    // (50) e identificador de servidor (54).
+    let opt_len = if requested.is_some() { 22 } else { 10 };
+    let udp_len = 8 + 240 + opt_len;
+    let frame_len = 14 + 20 + udp_len;
+    let f = tx.buffer.add(10);
+    for i in 0..frame_len {
+        ptr::write_volatile(f.add(i), 0);
+    }
+    for i in 0..6 {
+        ptr::write_volatile(f.add(i), 0xFF);
+        ptr::write_volatile(f.add(6 + i), mac[i]);
+    }
+    ptr::write_volatile(f.add(12), 0x08);
+    ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+    let ip = f.add(14);
+    ptr::write_volatile(ip, 0x45);
+    ptr::write_volatile(ip.add(2), ((20 + udp_len) >> 8) as u8);
+    ptr::write_volatile(ip.add(3), (20 + udp_len) as u8);
+    ptr::write_volatile(ip.add(4), 0x43); // id "CH"
+    ptr::write_volatile(ip.add(5), 0x48);
+    ptr::write_volatile(ip.add(6), 0x40); // DF
+    ptr::write_volatile(ip.add(8), 64); // TTL
+    ptr::write_volatile(ip.add(9), 17); // UDP
+    for i in 0..4 {
+        ptr::write_volatile(ip.add(16 + i), 0xFF); // destino broadcast
+    }
+    let ip_csum = ip_checksum(ip, 20);
+    ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+    ptr::write_volatile(ip.add(11), ip_csum as u8);
+    let udp = ip.add(20);
+    ptr::write_volatile(udp.add(1), 68); // puerto cliente
+    ptr::write_volatile(udp.add(3), 67); // puerto servidor
+    ptr::write_volatile(udp.add(4), (udp_len >> 8) as u8);
+    ptr::write_volatile(udp.add(5), udp_len as u8);
+    let bootp = udp.add(8);
+    ptr::write_volatile(bootp, 1); // op solicitud
+    ptr::write_volatile(bootp.add(1), 1); // htype Ethernet
+    ptr::write_volatile(bootp.add(2), 6); // hlen
+    for i in 0..4 {
+        ptr::write_volatile(bootp.add(4 + i), (xid >> (24 - 8 * i)) as u8);
+    }
+    ptr::write_volatile(bootp.add(10), 0x80); // banderas: broadcast
+    for i in 0..6 {
+        ptr::write_volatile(bootp.add(28 + i), mac[i]); // chaddr
+    }
+    for (i, b) in [99u8, 130, 83, 99].iter().enumerate() {
+        ptr::write_volatile(bootp.add(236 + i), *b); // cookie magica
+    }
+    let opt = bootp.add(240);
+    let mut o = 0usize;
+    ptr::write_volatile(opt.add(o), 53);
+    ptr::write_volatile(opt.add(o + 1), 1);
+    ptr::write_volatile(opt.add(o + 2), msg);
+    o += 3;
+    if let Some(ip_req) = requested {
+        ptr::write_volatile(opt.add(o), 50);
+        ptr::write_volatile(opt.add(o + 1), 4);
+        for i in 0..4 {
+            ptr::write_volatile(opt.add(o + 2 + i), ip_req[i]);
+        }
+        o += 6;
+    }
+    if let Some(srv) = server {
+        ptr::write_volatile(opt.add(o), 54);
+        ptr::write_volatile(opt.add(o + 1), 4);
+        for i in 0..4 {
+            ptr::write_volatile(opt.add(o + 2 + i), srv[i]);
+        }
+        o += 6;
+    }
+    ptr::write_volatile(opt.add(o), 55);
+    ptr::write_volatile(opt.add(o + 1), 4);
+    for (i, b) in [1u8, 3, 6, 51].iter().enumerate() {
+        ptr::write_volatile(opt.add(o + 2 + i), *b);
+    }
+    o += 6;
+    ptr::write_volatile(opt.add(o), 255);
+    // Checksum UDP con pseudo-encabezado (origen 0.0.0.0,
+    // destino 255.255.255.255, protocolo 17, longitud UDP).
+    let mut sum: u32 = 0xFFFF + 0xFFFF + 17 + udp_len as u32;
+    let mut i = 0usize;
+    while i + 1 < udp_len {
+        sum += ((ptr::read_volatile(udp.add(i)) as u32) << 8)
+            | ptr::read_volatile(udp.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < udp_len {
+        sum += (ptr::read_volatile(udp.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let udp_csum = !(sum as u16);
+    ptr::write_volatile(udp.add(6), (udp_csum >> 8) as u8);
+    ptr::write_volatile(udp.add(7), udp_csum as u8);
+    ptr::write_volatile(tx.queue.add(8) as *mut u32, (10 + frame_len) as u32);
+    net_repost(tx, io, 1, tx_idx);
+    net_wait_used(tx, tx_idx).is_some()
+}
+
+unsafe fn dhcp_parse(r: *mut u8, len: u32, mac: &[u8; 6], xid: u32) -> Option<DhcpReply> {
+    if len < 10 + 14 + 20 + 8 + 240 {
+        return None;
+    }
+    if ptr::read_volatile(r.add(12)) != 0x08 || ptr::read_volatile(r.add(13)) != 0x00 {
+        return None;
+    }
+    let mut dst_ok = true;
+    let mut bcast = true;
+    for i in 0..6 {
+        if ptr::read_volatile(r.add(i)) != mac[i] {
+            dst_ok = false;
+        }
+        if ptr::read_volatile(r.add(i)) != 0xFF {
+            bcast = false;
+        }
+    }
+    if !dst_ok && !bcast {
+        return None;
+    }
+    let ip = r.add(14);
+    let ihl = (ptr::read_volatile(ip) & 0x0F) as usize * 4;
+    if ptr::read_volatile(ip) >> 4 != 4 || ihl < 20 || ptr::read_volatile(ip.add(9)) != 17 {
+        return None;
+    }
+    let ip_total = ((ptr::read_volatile(ip.add(2)) as usize) << 8)
+        | ptr::read_volatile(ip.add(3)) as usize;
+    if ip_total < ihl + 8 + 240 || 14 + ip_total > (len - 10) as usize {
+        return None;
+    }
+    if ip_checksum(ip, ihl) != 0 {
+        return None;
+    }
+    let udp = ip.add(ihl);
+    let src_port = ((ptr::read_volatile(udp) as u16) << 8) | ptr::read_volatile(udp.add(1)) as u16;
+    let dst_port =
+        ((ptr::read_volatile(udp.add(2)) as u16) << 8) | ptr::read_volatile(udp.add(3)) as u16;
+    let udp_len =
+        ((ptr::read_volatile(udp.add(4)) as usize) << 8) | ptr::read_volatile(udp.add(5)) as usize;
+    if src_port != 67 || dst_port != 68 || udp_len < 8 + 240 || ihl + udp_len > ip_total {
+        return None;
+    }
+    let bootp = udp.add(8);
+    if ptr::read_volatile(bootp) != 2
+        || ptr::read_volatile(bootp.add(1)) != 1
+        || ptr::read_volatile(bootp.add(2)) != 6
+    {
+        return None;
+    }
+    let mut rx_xid: u32 = 0;
+    for i in 0..4 {
+        rx_xid = (rx_xid << 8) | ptr::read_volatile(bootp.add(4 + i)) as u32;
+    }
+    if rx_xid != xid {
+        return None;
+    }
+    for i in 0..6 {
+        if ptr::read_volatile(bootp.add(28 + i)) != mac[i] {
+            return None;
+        }
+    }
+    for (i, b) in [99u8, 130, 83, 99].iter().enumerate() {
+        if ptr::read_volatile(bootp.add(236 + i)) != *b {
+            return None;
+        }
+    }
+    let mut reply = DhcpReply {
+        msg: 0,
+        yiaddr: [0; 4],
+        server: [0; 4],
+        mask: [0; 4],
+        router: [0; 4],
+        dns: [0; 4],
+        lease: 0,
+    };
+    for i in 0..4 {
+        reply.yiaddr[i] = ptr::read_volatile(bootp.add(16 + i));
+    }
+    if reply.yiaddr == [0, 0, 0, 0] {
+        return None;
+    }
+    let opt = bootp.add(240);
+    let opt_end = udp_len - 8 - 240;
+    let mut o = 0usize;
+    while o < opt_end {
+        let code = ptr::read_volatile(opt.add(o));
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            o += 1;
+            continue;
+        }
+        if o + 1 >= opt_end {
+            return None;
+        }
+        let olen = ptr::read_volatile(opt.add(o + 1)) as usize;
+        if o + 2 + olen > opt_end {
+            return None;
+        }
+        let v = opt.add(o + 2);
+        match code {
+            53 if olen == 1 => reply.msg = ptr::read_volatile(v),
+            1 if olen >= 4 => {
+                for i in 0..4 {
+                    reply.mask[i] = ptr::read_volatile(v.add(i));
+                }
+            }
+            3 if olen >= 4 => {
+                for i in 0..4 {
+                    reply.router[i] = ptr::read_volatile(v.add(i));
+                }
+            }
+            6 if olen >= 4 => {
+                for i in 0..4 {
+                    reply.dns[i] = ptr::read_volatile(v.add(i));
+                }
+            }
+            54 if olen >= 4 => {
+                for i in 0..4 {
+                    reply.server[i] = ptr::read_volatile(v.add(i));
+                }
+            }
+            51 if olen == 4 => {
+                let mut lease: u32 = 0;
+                for i in 0..4 {
+                    lease = (lease << 8) | ptr::read_volatile(v.add(i)) as u32;
+                }
+                reply.lease = lease;
+            }
+            _ => {}
+        }
+        o += 2 + olen;
+    }
+    if reply.msg == 2 || reply.msg == 5 {
+        Some(reply)
+    } else {
+        None
     }
 }
 
@@ -3045,6 +3328,106 @@ unsafe fn report_net() {
             print("red virtio-net: el echo ICMP no verifico, sin OK de etapa 10b\n");
         }
     }
+    // Etapa 10c (M-406): DHCP DORA completo sobre UDP propio.
+    // Los anillos van en el indice 2 tras ARP (1) e ICMP (2);
+    // Discover/Offer usan el 3 y Request/Ack el 4, con hasta 4
+    // tramas ajenas toleradas por fase republicando el RX.
+    let mut dhcp_ok = false;
+    if ok {
+        let xid: u32 = 0x4348_4350; // "CHCP"
+        let mut rx_idx: u16 = 3;
+        let mut tx_idx: u16 = 3;
+        net_repost(&rx, io, 0, rx_idx);
+        let discover_tx = dhcp_send(&tx, io, tx_idx, &mac, xid, 1, None, None);
+        tx_idx += 1;
+        print("dhcp discover broadcast udp 68->67 xid 0x43484350, tx usado ");
+        print(if discover_tx { "si" } else { "no" });
+        print("\n");
+        let mut offer: Option<DhcpReply> = None;
+        if discover_tx {
+            for _ in 0..4 {
+                match net_wait_used(&rx, rx_idx) {
+                    Some(len) => {
+                        let parsed = dhcp_parse(rx.buffer.add(10), len, &mac, xid);
+                        rx_idx += 1;
+                        if let Some(rep) = parsed {
+                            if rep.msg == 2 {
+                                offer = Some(rep);
+                                break;
+                            }
+                        }
+                        net_repost(&rx, io, 0, rx_idx);
+                    }
+                    None => break,
+                }
+            }
+        }
+        if let Some(off) = &offer {
+            print("dhcp oferta: ip ");
+            print_ip(&off.yiaddr);
+            print(" mascara ");
+            print_ip(&off.mask);
+            print(" puerta ");
+            print_ip(&off.router);
+            print(" dns ");
+            print_ip(&off.dns);
+            print(" servidor ");
+            print_ip(&off.server);
+            print(" arriendo s ");
+            print_u64(off.lease as u64);
+            print("\n");
+            net_repost(&rx, io, 0, rx_idx);
+            let request_tx = dhcp_send(
+                &tx,
+                io,
+                tx_idx,
+                &mac,
+                xid,
+                3,
+                Some(off.yiaddr),
+                Some(off.server),
+            );
+            tx_idx += 1;
+            print("dhcp request broadcast pidiendo la ip ofertada, tx usado ");
+            print(if request_tx { "si" } else { "no" });
+            print("\n");
+            if request_tx {
+                for _ in 0..4 {
+                    match net_wait_used(&rx, rx_idx) {
+                        Some(len) => {
+                            let parsed = dhcp_parse(rx.buffer.add(10), len, &mac, xid);
+                            rx_idx += 1;
+                            if let Some(ack) = parsed {
+                                if ack.msg == 5 {
+                                    print("dhcp ack: ip ");
+                                    print_ip(&ack.yiaddr);
+                                    print(" confirmada por servidor ");
+                                    print_ip(&ack.server);
+                                    print(" arriendo s ");
+                                    print_u64(ack.lease as u64);
+                                    print("\n");
+                                    dhcp_ok = ack.yiaddr == off.yiaddr
+                                        && ack.server == off.server
+                                        && ack.server != [0, 0, 0, 0]
+                                        && ack.mask != [0, 0, 0, 0]
+                                        && ack.router != [0, 0, 0, 0]
+                                        && ack.dns != [0, 0, 0, 0]
+                                        && ack.lease > 0;
+                                    break;
+                                }
+                            }
+                            net_repost(&rx, io, 0, rx_idx);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        let _ = tx_idx;
+        if !dhcp_ok {
+            print("red virtio-net: el DORA DHCP no verifico, sin OK de etapa 10c\n");
+        }
+    }
     // Reiniciar el dispositivo antes de devolver la memoria de
     // las colas a la arena: ningun DMA debe apuntar a memoria
     // que el siguiente comando reutilice.
@@ -3055,6 +3438,9 @@ unsafe fn report_net() {
     }
     if icmp_ok {
         serial_write("CHASEOS_RUST_ICMP_OK\n");
+    }
+    if dhcp_ok {
+        serial_write("CHASEOS_RUST_DHCP_OK\n");
     }
 }
 
@@ -3073,7 +3459,7 @@ unsafe fn report_init() {
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
-    print("  red virtio-net legacy ....... comando red (ARP + ping ICMP)\n");
+    print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -3099,8 +3485,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP (red)\n");
-    print("siguientes: DHCP/UDP/TCP, escritura FAT con diario, USB HID, NVMe/AHCI\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP (red)\n");
+    print("siguientes: TCP, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -3200,7 +3586,7 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
-    print("  red       virtio-net: MAC, ARP real y ping ICMP propio\n");
+    print("  red       virtio-net: MAC, ARP, ping ICMP y DHCP DORA\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -3263,7 +3649,7 @@ unsafe fn execute(line: &[u8]) {
         report_disk();
     } else if eq(cmd, "fat") || eq(cmd, "archivos") {
         report_fat();
-    } else if eq(cmd, "red") || eq(cmd, "net") {
+    } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") {
         report_net();
     } else if eq(cmd, "tareas") {
         run_tasks();
@@ -3308,9 +3694,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 10b: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 10c: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP y ping ICMP, sin Linux ni\n");
+        print("lectura, red virtio-net con ARP, ping ICMP y DHCP, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -3433,7 +3819,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10b\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10c\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -3558,7 +3944,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 10b\n");
+        print("ChaseOS nucleo hibrido etapa 10c\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

@@ -9,9 +9,9 @@ kernel, es Chase**. El núcleo en Rust habla con el hardware; Chase
 en Go es el init y el agente, y usa API en la nube o modelo local
 con auxiliares según el equipo.
 
-## Estado real, verificado en QEMU (2026-12-23)
+## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **34.816
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **37.888
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -71,8 +71,20 @@ con auxiliares según el equipo.
   echo reply de 10.0.2.2 vuelve verificando MAC origen/destino,
   IP origen/destino, protocolo, identificador, secuencia,
   payload byte a byte y ambos checksums en cero al re-sumar.
-  En QEMU: respuesta de 84 bytes por DMA. Sin DHCP/UDP/TCP
-  todavía y sin Wi-Fi.
+  En QEMU: respuesta de 84 bytes por DMA.
+- **DHCP/UDP propio con DORA completo** (etapa 10c, M-406,
+  mismo comando `red` o `dhcp`, marcador
+  `CHASEOS_RUST_DHCP_OK`): Discover y Request broadcast
+  (Ethernet `FF:FF:FF:FF:FF:FF`, IPv4 `0.0.0.0` →
+  `255.255.255.255`, UDP 68 → 67) con checksums IPv4 y UDP
+  calculados en el kernel (el UDP con pseudo-encabezado),
+  opciones 53/50/54/55 y cookie mágica; Offer y Ack solo
+  valen con `op=2`, el mismo `xid` `0x43484350`, nuestra MAC
+  en `chaddr` y opciones coherentes, y el marcador exige que
+  el Ack confirme la IP ofertada con máscara, puerta, DNS y
+  arriendo. En QEMU: oferta y Ack de `10.0.2.15`, máscara
+  `255.255.255.0`, puerta y servidor `10.0.2.2`, DNS
+  `10.0.2.3`, arriendo 86400 s. Sin TCP todavía y sin Wi-Fi.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -105,7 +117,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa10b-2026-12-23.log` (la prueba
+  `evidencia/prueba-qemu-etapa10c-2026-12-24.log` (la prueba
   inyecta teclas PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
@@ -137,7 +149,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
-virtio-net legacy con ARP e IPv4/ICMP mínimo (sin DHCP, UDP,
+virtio-net legacy con ARP, IPv4/ICMP y DHCP/UDP mínimo (sin
 TCP ni Wi-Fi todavía),
 sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto

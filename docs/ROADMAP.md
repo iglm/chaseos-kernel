@@ -50,7 +50,13 @@ aplique, prueba en hardware real declarada como tal.
    crates sobre esa MAC aprendida — echo request con checksums
    propios y echo reply verificado en MAC/IP/id/secuencia/
    payload/checksums (`CHASEOS_RUST_ICMP_OK`, respuesta de
-   84 bytes en QEMU). Falta: DHCP/UDP y luego TCP (cosechar
+   84 bytes en QEMU). ✅ Etapa 10c (2026-12-24, M-406):
+   DHCP/UDP propio cero crates con DORA completo
+   (Discover/Offer/Request/Ack broadcast, checksums IPv4 y
+   UDP con pseudo-encabezado, xid y chaddr verificados,
+   `CHASEOS_RUST_DHCP_OK`): en QEMU, IP 10.0.2.15, máscara
+   255.255.255.0, puerta/servidor 10.0.2.2, DNS 10.0.2.3,
+   arriendo 86400 s. Falta: TCP (cosechar
    smoltcp 0BSD con crédito o mínimo propio), IRQ de red,
    e1000e/r8169 para hardware real y luego Wi-Fi chip por chip.
 6. Procesos y llamadas al sistema mínimas; primer programa de
