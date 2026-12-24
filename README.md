@@ -161,11 +161,29 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   DNS local determinista unido al hub de QEMU por socket, que
   ve la trama Ethernet real de la consulta a `10.0.2.3:53` y
   responde con una trama Ethernet/IP/UDP/DNS real
-  (`example.com -> 93.184.215.14`, TTL 300, dato determinista
-  de la prueba). En hardware real el DNS vendrá del DHCP de
-  la red y responderá un servidor real. Sin caché, sin
-  registros AAAA/CNAME todavía y sin reintentos: una consulta
-  verificada por corrida de `red`.
+  (`example.com -> 93.184.215.14`, dato determinista de la
+  prueba). En hardware real el DNS vendrá del DHCP de la red
+  y responderá un servidor real.
+- **Caché DNS con TTL y AAAA** (M-442, mismo comando `red`,
+  marcador `CHASEOS_RUST_DNS_CACHE_OK`): caché en memoria
+  acotada a 8 entradas (nombre en formato de cable de hasta
+  64 bytes, dirección de 4 o 16 bytes) con vencimiento por
+  ticks APIC (100 Hz al arrancar, 1000 Hz tras `calibrar`);
+  TTL 0 no se guarda, el TTL se topa a un día y al llenarse
+  sale la entrada que antes vence. La corrida de `red`
+  demuestra el ciclo entero: consulta A por UDP (TTL 2 s en
+  la prueba, corto a propósito), segunda consulta A resuelta
+  desde caché sin trama UDP, espera del vencimiento por ticks
+  con desalojo, reconsulta A por la red, consulta AAAA
+  (tipo 28) parseada siguiendo el puntero de compresión
+  (`2001:0db8:4344:0000:0000:0000:0000:0001`, TTL 120, dato
+  determinista del respondedor local) y su acierto de caché.
+  El respondedor de la prueba cuenta las consultas que salen
+  por la red y exige exactamente A, A tras vencimiento y
+  AAAA: si la caché no sirviera, habría más tramas. Sin
+  CNAME, sin reintentos y sin concurrencia todavía (la caché
+  solo la toca el comando `red` en anillo 0); evidencia en
+  `evidencia/prueba-qemu-m442-dns-2026-12-24.log`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
@@ -709,9 +727,10 @@ mapa, código propio RX en la misma dirección virtual; sin
 ASLR ni espacios virtuales distintos todavía), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
-mínimo de una conexión y cliente DNS A mínimo, más Intel
-e1000/e1000e mínimo con ARP e ICMP por sondeo sin IRQ (sin
-DHCP/TCP sobre e1000, sin TLS ni Wi-Fi todavía),
+mínimo de una conexión y cliente DNS A/AAAA con caché TTL
+acotada, más Intel e1000/e1000e mínimo con ARP e ICMP por
+sondeo sin IRQ (sin DHCP/TCP sobre e1000, sin TLS ni Wi-Fi
+todavía),
 audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y
 sondeo acotado de respaldo (sin IOAPIC/MSI ni HDA/USB audio
 todavía), USB solo enumeración xHCI de un dispositivo en

@@ -143,6 +143,12 @@
 //! descriptores con DMA y sondeo sin IRQ; ARP e ICMP reales
 //! contra el gateway de QEMU reusando el checksum de la pila
 //! IPv4 existente.
+//! Tambien cache
+//! DNS con TTL y AAAA (M-442, sobre la etapa 10e): cache en
+//! memoria acotada a 8 entradas con vencimiento por ticks APIC,
+//! segunda consulta A resuelta sin trama UDP, vencimiento real
+//! y reconsulta por red, y registro AAAA parseado siguiendo el
+//! puntero de compresion, todo en el comando `red`.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -7054,7 +7060,17 @@ unsafe fn net_wait_used(q: &NetQueue, expected: u16) -> Option<u32> {
         && APIC_TICKS.load(Ordering::Relaxed) < deadline
         && spins < 500_000_000
     {
-        asm!("pause", options(nomem, nostack));
+        // M-442: con APIC, dormir con hlt hasta el siguiente
+        // tick en vez de quemar el tope de vueltas con pause.
+        // Bajo carga del anfitrion (carriles QEMU en paralelo)
+        // 500M pause se agotaban en segundos de pared antes de
+        // que el par respondiera, aunque el plazo en ticks no
+        // habia vencido: el plazo manda, no las vueltas.
+        if APIC_OK.load(Ordering::Relaxed) {
+            asm!("hlt", options(nomem, nostack));
+        } else {
+            asm!("pause", options(nomem, nostack));
+        }
         spins += 1;
     }
     if ptr::read_volatile(used.add(2) as *const u16) < expected {
@@ -7598,8 +7614,12 @@ unsafe fn dns_send(
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
     dns_ip: &[u8; 4],
+    qtype: u16,
+    id: u16,
 ) -> bool {
-    // Pregunta: example.com, tipo A (1), clase IN (1).
+    // Pregunta: example.com, tipo A (1) o AAAA (28, M-442),
+    // clase IN (1). El id varia por consulta para que una
+    // respuesta vieja no se cuele como respuesta de otra.
     let qname: &[u8] = b"\x07example\x03com\x00";
     let dns_len = 12 + qname.len() + 4;
     let udp_len = 8 + dns_len;
@@ -7637,14 +7657,15 @@ unsafe fn dns_send(
     ptr::write_volatile(udp.add(4), (udp_len >> 8) as u8);
     ptr::write_volatile(udp.add(5), udp_len as u8);
     let dns = udp.add(8);
-    ptr::write_volatile(dns, (DNS_ID >> 8) as u8);
-    ptr::write_volatile(dns.add(1), DNS_ID as u8);
+    ptr::write_volatile(dns, (id >> 8) as u8);
+    ptr::write_volatile(dns.add(1), id as u8);
     ptr::write_volatile(dns.add(2), 0x01); // RD: recursion deseada
     ptr::write_volatile(dns.add(5), 1); // QDCOUNT = 1
     for i in 0..qname.len() {
         ptr::write_volatile(dns.add(12 + i), qname[i]);
     }
-    ptr::write_volatile(dns.add(12 + qname.len() + 1), 1); // QTYPE A
+    ptr::write_volatile(dns.add(12 + qname.len()), (qtype >> 8) as u8);
+    ptr::write_volatile(dns.add(12 + qname.len() + 1), qtype as u8); // QTYPE
     ptr::write_volatile(dns.add(12 + qname.len() + 3), 1); // QCLASS IN
     // Checksum UDP con pseudo-encabezado, como en DHCP/TCP.
     let mut sum: u32 = 17 + udp_len as u32;
@@ -7738,7 +7759,16 @@ unsafe fn dns_parse(
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
     dns_ip: &[u8; 4],
-) -> Option<([u8; 4], u32, u16)> {
+    qtype: u16,
+    id: u16,
+) -> Option<([u8; 16], u8, u32, u16)> {
+    // Solo A (4 bytes) y AAAA (16 bytes, M-442): otro tipo no
+    // se parsea ni se guarda en cache.
+    let want_rdlen: usize = match qtype {
+        1 => 4,
+        28 => 16,
+        _ => return None,
+    };
     if len < 10 + 14 + 20 + 8 + 12 {
         return None;
     }
@@ -7819,7 +7849,7 @@ unsafe fn dns_parse(
         ((ptr::read_volatile(msg.add(off)) as u16) << 8)
             | ptr::read_volatile(msg.add(off + 1)) as u16
     };
-    if be16(0) != DNS_ID {
+    if be16(0) != id {
         return None;
     }
     let flags = be16(2);
@@ -7831,7 +7861,8 @@ unsafe fn dns_parse(
     if qd != 1 || an == 0 {
         return None;
     }
-    // La pregunta debe ser la nuestra: example.com A IN.
+    // La pregunta debe ser la nuestra: example.com, el qtype
+    // pedido (A o AAAA) y clase IN.
     let qname: &[u8] = b"\x07example\x03com\x00";
     if msg_len < 12 + qname.len() + 4 {
         return None;
@@ -7842,11 +7873,12 @@ unsafe fn dns_parse(
         }
     }
     let mut off = 12 + qname.len();
-    if be16(off) != 1 || be16(off + 2) != 1 {
+    if be16(off) != qtype || be16(off + 2) != 1 {
         return None;
     }
     off += 4;
-    // Recorrer respuestas hasta el primer registro A.
+    // Recorrer respuestas hasta el primer registro del tipo
+    // pedido; el nombre puede venir comprimido (puntero).
     for _ in 0..an {
         off = dns_skip_name(msg, msg_len, off)?;
         if off + 10 > msg_len {
@@ -7860,21 +7892,265 @@ unsafe fn dns_parse(
         if off + rdlen > msg_len {
             return None;
         }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            let addr = [
-                ptr::read_volatile(msg.add(off)),
-                ptr::read_volatile(msg.add(off + 1)),
-                ptr::read_volatile(msg.add(off + 2)),
-                ptr::read_volatile(msg.add(off + 3)),
-            ];
-            if addr == [0, 0, 0, 0] {
+        if rtype == qtype && rclass == 1 && rdlen == want_rdlen {
+            let mut addr = [0u8; 16];
+            let mut nonzero = false;
+            for i in 0..rdlen {
+                addr[i] = ptr::read_volatile(msg.add(off + i));
+                if addr[i] != 0 {
+                    nonzero = true;
+                }
+            }
+            if !nonzero {
                 return None;
             }
-            return Some((addr, ttl, an));
+            return Some((addr, rdlen as u8, ttl, an));
         }
         off += rdlen;
     }
     None
+}
+
+// M-442: cache DNS en memoria acotada con TTL por ticks APIC,
+// sobre el cliente de la etapa 10e. Ocho entradas fijas, nombre
+// en formato de cable de hasta 64 bytes, direccion de 4 (A) o
+// 16 (AAAA) bytes y tick de vencimiento. TTL 0 no se guarda
+// (significa "no cachear") y el TTL se topa a un dia para que
+// un servidor no fije una entrada casi eterna. Al llenarse se
+// desaloja la entrada que antes vence; una entrada vencida se
+// desaloja al consultarla. Sin APIC no hay reloj de ticks y no
+// se guarda nada: no se finge una expiracion. Solo la toca el
+// comando `red` (anillo 0, sin IRQ de red todavia), por eso un
+// arreglo estatico basta; si llega concurrencia, toca candado.
+const DNS_CACHE_SLOTS: usize = 8;
+const DNS_CACHE_NAME_MAX: usize = 64;
+const DNS_TTL_MAX_S: u32 = 86_400;
+
+#[derive(Clone, Copy)]
+struct DnsCacheEntry {
+    valid: bool,
+    qtype: u16,
+    name_len: u8,
+    name: [u8; DNS_CACHE_NAME_MAX],
+    addr: [u8; 16],
+    addr_len: u8,
+    expiry_tick: u64,
+    ttl_s: u32,
+    hits: u32,
+}
+
+const DNS_CACHE_EMPTY: DnsCacheEntry = DnsCacheEntry {
+    valid: false,
+    qtype: 0,
+    name_len: 0,
+    name: [0; DNS_CACHE_NAME_MAX],
+    addr: [0; 16],
+    addr_len: 0,
+    expiry_tick: 0,
+    ttl_s: 0,
+    hits: 0,
+};
+
+static mut DNS_CACHE: [DnsCacheEntry; DNS_CACHE_SLOTS] =
+    [DNS_CACHE_EMPTY; DNS_CACHE_SLOTS];
+static mut DNS_CACHE_EVICTIONS: u64 = 0;
+
+// Ticks por segundo del temporizador APIC: al arrancar se
+// calibra contra el PIT a ~100 Hz (periodo de 10 ms) y el
+// comando `calibrar` lo fija a 1000 Hz contra el RTC, dejando
+// APIC_CALIBRATED_COUNT distinto de cero. Es la misma cuenta
+// que usan dormir/esperar; la cache la declara, no la inventa.
+unsafe fn dns_ticks_per_second() -> u64 {
+    if APIC_CALIBRATED_COUNT != 0 {
+        1000
+    } else {
+        100
+    }
+}
+
+unsafe fn dns_cache_occupancy() -> u64 {
+    let mut n = 0u64;
+    for i in 0..DNS_CACHE_SLOTS {
+        if DNS_CACHE[i].valid {
+            n += 1;
+        }
+    }
+    n
+}
+
+// Consulta la cache en el tick `now`. Devuelve direccion,
+// longitud, TTL restante en segundos (redondeado hacia arriba),
+// tick de vencimiento y aciertos acumulados de la entrada. Una
+// entrada vencida se desaloja aqui mismo y cuenta como fallo.
+unsafe fn dns_cache_lookup(
+    name: &[u8],
+    qtype: u16,
+    now: u64,
+) -> Option<([u8; 16], u8, u32, u64, u32)> {
+    if name.len() > DNS_CACHE_NAME_MAX {
+        return None;
+    }
+    for i in 0..DNS_CACHE_SLOTS {
+        let e = &mut DNS_CACHE[i];
+        if !e.valid || e.qtype != qtype || e.name_len as usize != name.len() {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..name.len() {
+            if e.name[j] != name[j] {
+                same = false;
+            }
+        }
+        if !same {
+            continue;
+        }
+        if now >= e.expiry_tick {
+            e.valid = false;
+            DNS_CACHE_EVICTIONS += 1;
+            return None;
+        }
+        e.hits += 1;
+        let hz = dns_ticks_per_second();
+        let remaining = ((e.expiry_tick - now) + hz - 1) / hz;
+        return Some((e.addr, e.addr_len, remaining as u32, e.expiry_tick, e.hits));
+    }
+    None
+}
+
+// Guarda una respuesta verificada y devuelve su tick de
+// vencimiento, o None si no se debe cachear (TTL 0, nombre
+// largo o sin APIC). Reemplaza la misma clave si ya existia.
+unsafe fn dns_cache_store(
+    name: &[u8],
+    qtype: u16,
+    addr: &[u8; 16],
+    addr_len: u8,
+    ttl_s: u32,
+    now: u64,
+) -> Option<u64> {
+    if ttl_s == 0
+        || name.len() > DNS_CACHE_NAME_MAX
+        || !APIC_OK.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let ttl = ttl_s.min(DNS_TTL_MAX_S);
+    let expiry = now + ttl as u64 * dns_ticks_per_second();
+    let mut slot: Option<usize> = None;
+    let mut earliest: usize = 0;
+    for i in 0..DNS_CACHE_SLOTS {
+        let e = &DNS_CACHE[i];
+        if e.valid && e.qtype == qtype && e.name_len as usize == name.len() {
+            let mut same = true;
+            for j in 0..name.len() {
+                if e.name[j] != name[j] {
+                    same = false;
+                }
+            }
+            if same {
+                slot = Some(i);
+                break;
+            }
+        }
+        if slot.is_none() && !e.valid {
+            slot = Some(i);
+        }
+        if DNS_CACHE[i].expiry_tick < DNS_CACHE[earliest].expiry_tick {
+            earliest = i;
+        }
+    }
+    let idx = match slot {
+        Some(i) => i,
+        None => {
+            // Cache llena: sale la que antes vence.
+            DNS_CACHE_EVICTIONS += 1;
+            earliest
+        }
+    };
+    let e = &mut DNS_CACHE[idx];
+    e.valid = true;
+    e.qtype = qtype;
+    e.name_len = name.len() as u8;
+    e.name = [0; DNS_CACHE_NAME_MAX];
+    for j in 0..name.len() {
+        e.name[j] = name[j];
+    }
+    e.addr = *addr;
+    e.addr_len = addr_len;
+    e.expiry_tick = expiry;
+    e.ttl_s = ttl;
+    e.hits = 0;
+    Some(expiry)
+}
+
+unsafe fn print_ipv6(addr: &[u8; 16]) {
+    // Ocho grupos hexadecimales de 4 digitos, sin compresion
+    // "::": forma valida y sin ambiguedad para la evidencia.
+    for g in 0..8 {
+        if g > 0 {
+            print(":");
+        }
+        // Sin el "0x" de print_hex: grupo IPv6 pelado.
+        for byte in [addr[g * 2], addr[g * 2 + 1]] {
+            for shift in [4, 0] {
+                let nibble = (byte >> shift) & 0xF;
+                let ch = if nibble < 10 {
+                    b'0' + nibble
+                } else {
+                    b'a' + nibble - 10
+                };
+                print(core::str::from_utf8_unchecked(&[ch]));
+            }
+        }
+    }
+}
+
+// Una consulta DNS completa por la red (sin cache): republica
+// RX, envia la trama UDP y espera hasta 8 tramas una respuesta
+// que dns_parse verifique entera. Devuelve (tx usado, parseo).
+#[allow(clippy::too_many_arguments)]
+unsafe fn dns_query_network(
+    tx: &NetQueue,
+    rx: &NetQueue,
+    io: u16,
+    rx_idx: &mut u16,
+    tx_idx: &mut u16,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dns_ip: &[u8; 4],
+    qtype: u16,
+    id: u16,
+) -> (bool, Option<([u8; 16], u8, u32, u16)>) {
+    net_repost(rx, io, 0, *rx_idx);
+    let tx_ok = dns_send(tx, io, *tx_idx, mac, gateway_mac, src_ip, dns_ip, qtype, id);
+    *tx_idx += 1;
+    if !tx_ok {
+        return (false, None);
+    }
+    for _ in 0..8 {
+        match net_wait_used(rx, *rx_idx) {
+            Some(len) => {
+                let parsed = dns_parse(
+                    rx.buffer.add(10),
+                    len,
+                    mac,
+                    gateway_mac,
+                    src_ip,
+                    dns_ip,
+                    qtype,
+                    id,
+                );
+                *rx_idx += 1;
+                if parsed.is_some() {
+                    return (true, parsed);
+                }
+                net_repost(rx, io, 0, *rx_idx);
+            }
+            None => break,
+        }
+    }
+    (true, None)
 }
 
 unsafe fn report_net() {
@@ -8160,6 +8436,7 @@ unsafe fn report_net() {
     let mut dhcp_ok = false;
     let mut tcp_ok = false;
     let mut dns_ok = false;
+    let mut dns_cache_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -8454,44 +8731,242 @@ unsafe fn report_net() {
                                         if !tcp_ok {
                                             print("red virtio-net: la conexion TCP no verifico, sin OK de etapa 10d\n");
                                         }
-                                        // Etapa 10e (M-417): DNS
-                                        // propio al servidor del
-                                        // arriendo, tras el TCP.
-                                        net_repost(&rx, io, 0, rx_idx);
-                                        let dns_tx = dns_send(
-                                            &tx, io, tx_idx, &mac, &gateway_mac,
-                                            &src_ip, &ack.dns,
-                                        );
-                                        tx_idx += 1;
-                                        print("dns consulta A example.com a ");
-                                        print_ip(&ack.dns);
-                                        print(" udp 0x4344->53, tx usado ");
-                                        print(if dns_tx { "si" } else { "no" });
-                                        print("\n");
-                                        if dns_tx {
-                                            for _ in 0..8 {
-                                                match net_wait_used(&rx, rx_idx) {
-                                                    Some(len) => {
-                                                        let parsed = dns_parse(
-                                                            rx.buffer.add(10), len, &mac,
-                                                            &gateway_mac, &src_ip, &ack.dns,
-                                                        );
-                                                        rx_idx += 1;
-                                                        if let Some((addr, ttl, answers)) = parsed {
-                                                            print("dns respuesta: example.com -> ");
-                                                            print_ip(&addr);
-                                                            print(" ttl s ");
-                                                            print_u64(ttl as u64);
-                                                            print(" respuestas ");
-                                                            print_u64(answers as u64);
-                                                            print("\n");
-                                                            dns_ok = true;
-                                                            break;
-                                                        }
-                                                        net_repost(&rx, io, 0, rx_idx);
-                                                    }
-                                                    None => break,
+                                        // Etapa 10e (M-417) + cache
+                                        // con TTL y AAAA (M-442):
+                                        // 1) A por UDP (o acierto
+                                        // vigente si `red` se repite),
+                                        // 2) segunda consulta A desde
+                                        // cache sin trama UDP, 3) se
+                                        // espera el vencimiento por
+                                        // ticks y se reconsulta por
+                                        // red, 4) AAAA por UDP con
+                                        // nombre comprimido y su
+                                        // acierto de cache. El
+                                        // marcador M-442 exige las
+                                        // cuatro piezas verificadas.
+                                        let qname: &[u8] = b"\x07example\x03com\x00";
+                                        let mut dns_addr_a: Option<[u8; 4]> = None;
+                                        let mut dns_expiry_a: u64 = 0;
+                                        let now0 = APIC_TICKS.load(Ordering::Relaxed);
+                                        if let Some((addr, _alen, rest, expiry, hits)) =
+                                            dns_cache_lookup(qname, 1, now0)
+                                        {
+                                            let a = [addr[0], addr[1], addr[2], addr[3]];
+                                            print("dns cache: acierto vigente A example.com -> ");
+                                            print_ip(&a);
+                                            print(" ttl restante s ");
+                                            print_u64(rest as u64);
+                                            print(" aciertos ");
+                                            print_u64(hits as u64);
+                                            print(" sin trama UDP\n");
+                                            dns_addr_a = Some(a);
+                                            dns_expiry_a = expiry;
+                                            dns_ok = true;
+                                        } else {
+                                            print("dns cache: sin entrada vigente A example.com, consulta por UDP\n");
+                                            print("dns consulta A example.com a ");
+                                            print_ip(&ack.dns);
+                                            print(" udp 0x4344->53\n");
+                                            let (dns_tx, parsed) = dns_query_network(
+                                                &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                1, DNS_ID,
+                                            );
+                                            print("dns consulta A tx usado ");
+                                            print(if dns_tx { "si" } else { "no" });
+                                            print("\n");
+                                            if let Some((addr, alen, ttl, answers)) = parsed {
+                                                let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                print("dns respuesta: example.com -> ");
+                                                print_ip(&a);
+                                                print(" ttl s ");
+                                                print_u64(ttl as u64);
+                                                print(" respuestas ");
+                                                print_u64(answers as u64);
+                                                print("\n");
+                                                dns_ok = true;
+                                                dns_addr_a = Some(a);
+                                                if let Some(expiry) = dns_cache_store(
+                                                    qname, 1, &addr, alen, ttl,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                ) {
+                                                    dns_expiry_a = expiry;
+                                                    print("dns cache: guardado A example.com ttl s ");
+                                                    print_u64(ttl as u64);
+                                                    print(" vence tick ");
+                                                    print_u64(expiry);
+                                                    print(" ocupacion ");
+                                                    print_u64(dns_cache_occupancy());
+                                                    print("/8\n");
                                                 }
+                                            }
+                                        }
+                                        if dns_ok {
+                                            // Segunda consulta: debe
+                                            // salir de cache, misma IP
+                                            // y sin enviar trama (el
+                                            // indice TX no se mueve).
+                                            let tx_before = tx_idx;
+                                            let mut hit_ok = false;
+                                            if let Some((addr, _alen, rest, expiry, hits)) =
+                                                dns_cache_lookup(
+                                                    qname, 1,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                )
+                                            {
+                                                let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                hit_ok = Some(a) == dns_addr_a
+                                                    && tx_idx == tx_before;
+                                                dns_expiry_a = expiry;
+                                                print("dns cache: segunda consulta A example.com resuelta desde cache -> ");
+                                                print_ip(&a);
+                                                print(" ttl restante s ");
+                                                print_u64(rest as u64);
+                                                print(" aciertos ");
+                                                print_u64(hits as u64);
+                                                print(" sin trama UDP (tx sin cambio)\n");
+                                            }
+                                            if !hit_ok {
+                                                print("dns cache: la segunda consulta no salio de cache\n");
+                                            }
+                                            // Vencimiento real por
+                                            // ticks: esperar a pasar el
+                                            // tick de expiracion (TTL
+                                            // corto en la prueba) y
+                                            // comprobar el desalojo.
+                                            let mut expiry_ok = false;
+                                            let mut refetch_ok = false;
+                                            if hit_ok
+                                                && dns_expiry_a > 0
+                                                && APIC_OK.load(Ordering::Relaxed)
+                                            {
+                                                print("dns cache: esperando vencimiento por ticks APIC hasta tick ");
+                                                print_u64(dns_expiry_a);
+                                                print("\n");
+                                                let mut spins: u64 = 0;
+                                                while APIC_TICKS.load(Ordering::Relaxed)
+                                                    <= dns_expiry_a
+                                                    && spins < 500_000_000
+                                                {
+                                                    asm!("hlt", options(nomem, nostack));
+                                                    spins += 1;
+                                                }
+                                                let vencida = dns_cache_lookup(
+                                                    qname, 1,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                );
+                                                expiry_ok = vencida.is_none()
+                                                    && APIC_TICKS.load(Ordering::Relaxed)
+                                                        > dns_expiry_a;
+                                                print("dns cache: entrada A vencida por ticks en tick ");
+                                                print_u64(APIC_TICKS.load(Ordering::Relaxed));
+                                                print(" desalojos ");
+                                                print_u64(DNS_CACHE_EVICTIONS);
+                                                print(", tercera consulta sale por UDP\n");
+                                                if expiry_ok {
+                                                    print("dns consulta A example.com a ");
+                                                    print_ip(&ack.dns);
+                                                    print(" udp 0x4344->53 tras vencimiento\n");
+                                                    let (_tx2, parsed2) = dns_query_network(
+                                                        &tx, &rx, io, &mut rx_idx,
+                                                        &mut tx_idx, &mac, &gateway_mac,
+                                                        &src_ip, &ack.dns, 1, DNS_ID + 1,
+                                                    );
+                                                    if let Some((addr, alen, ttl, _an)) = parsed2 {
+                                                        let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                        refetch_ok = Some(a) == dns_addr_a;
+                                                        print("dns respuesta tras vencimiento: example.com -> ");
+                                                        print_ip(&a);
+                                                        print(" ttl s ");
+                                                        print_u64(ttl as u64);
+                                                        print("\n");
+                                                        let _ = dns_cache_store(
+                                                            qname, 1, &addr, alen, ttl,
+                                                            APIC_TICKS.load(Ordering::Relaxed),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            // AAAA (tipo 28): acierto
+                                            // vigente o consulta por
+                                            // UDP parseando el nombre
+                                            // comprimido, y luego su
+                                            // propio acierto de cache.
+                                            let mut aaaa_ok = false;
+                                            let mut aaaa_hit_ok = false;
+                                            if let Some((addr, _alen, rest, _exp, hits)) =
+                                                dns_cache_lookup(
+                                                    qname, 28,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                )
+                                            {
+                                                print("dns cache: acierto vigente AAAA example.com -> ");
+                                                print_ipv6(&addr);
+                                                print(" ttl restante s ");
+                                                print_u64(rest as u64);
+                                                print(" aciertos ");
+                                                print_u64(hits as u64);
+                                                print(" sin trama UDP\n");
+                                                aaaa_ok = true;
+                                                aaaa_hit_ok = true;
+                                            } else {
+                                                print("dns consulta AAAA example.com a ");
+                                                print_ip(&ack.dns);
+                                                print(" udp 0x4344->53\n");
+                                                let (aaaa_tx, parsed_aaaa) = dns_query_network(
+                                                    &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                    &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                    28, DNS_ID + 2,
+                                                );
+                                                print("dns consulta AAAA tx usado ");
+                                                print(if aaaa_tx { "si" } else { "no" });
+                                                print("\n");
+                                                if let Some((addr, alen, ttl, answers)) =
+                                                    parsed_aaaa
+                                                {
+                                                    print("dns respuesta AAAA: example.com -> ");
+                                                    print_ipv6(&addr);
+                                                    print(" ttl s ");
+                                                    print_u64(ttl as u64);
+                                                    print(" respuestas ");
+                                                    print_u64(answers as u64);
+                                                    print(" nombre comprimido verificado\n");
+                                                    aaaa_ok = alen == 16 && ttl > 0;
+                                                    if aaaa_ok {
+                                                        let _ = dns_cache_store(
+                                                            qname, 28, &addr, alen, ttl,
+                                                            APIC_TICKS.load(Ordering::Relaxed),
+                                                        );
+                                                        print("dns cache: guardado AAAA example.com ocupacion ");
+                                                        print_u64(dns_cache_occupancy());
+                                                        print("/8\n");
+                                                        let tx_before_aaaa = tx_idx;
+                                                        if let Some((caddr, _l, rest, _e, hits)) =
+                                                            dns_cache_lookup(
+                                                                qname, 28,
+                                                                APIC_TICKS.load(Ordering::Relaxed),
+                                                            )
+                                                        {
+                                                            aaaa_hit_ok = caddr == addr
+                                                                && tx_idx == tx_before_aaaa;
+                                                            print("dns cache: segunda consulta AAAA example.com resuelta desde cache -> ");
+                                                            print_ipv6(&caddr);
+                                                            print(" ttl restante s ");
+                                                            print_u64(rest as u64);
+                                                            print(" aciertos ");
+                                                            print_u64(hits as u64);
+                                                            print(" sin trama UDP\n");
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            dns_cache_ok = hit_ok
+                                                && expiry_ok
+                                                && refetch_ok
+                                                && aaaa_ok
+                                                && aaaa_hit_ok;
+                                            if !dns_cache_ok {
+                                                print("red virtio-net: la cache DNS con TTL/AAAA no verifico, sin OK M-442\n");
                                             }
                                         }
                                         if !dns_ok {
@@ -8532,6 +9007,9 @@ unsafe fn report_net() {
     }
     if dns_ok {
         serial_write("CHASEOS_RUST_DNS_OK\n");
+    }
+    if dns_cache_ok {
+        serial_write("CHASEOS_RUST_DNS_CACHE_OK\n");
     }
 }
 

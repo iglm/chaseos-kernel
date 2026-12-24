@@ -36,6 +36,10 @@ cp "$ROOT/kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi" \
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 [ -f "$CODE" ] || { echo "OVMF no encontrado (paquete ovmf)" >&2; exit 1; }
 TMP=$(mktemp -d)
+# Puertos locales configurables (M-442): carriles en paralelo en
+# la misma maquina no deben pisarse el 18080/19001 por defecto.
+TCP_PORT=${CHASEOS_TCP_PORT:-18080}
+DNS_PORT=${CHASEOS_DNS_PORT:-19001}
 QPID=""; CPID=""; SPID=""; DPID=""
 cleanup() {
   [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true
@@ -143,7 +147,8 @@ conn.close()
 srv.close()
 PYTCP
 SPID=$!
-# Etapa 10e (M-417): respondedor DNS determinista en el hub
+# Etapa 10e (M-417) + M-442 (cache TTL y AAAA): respondedor
+# DNS determinista en el hub
 # de QEMU. El UDP saliente de esta VM esta bloqueado (medido:
 # Operation not permitted al nameserver del anfitrion), asi
 # que el proxy DNS de la red de usuario no puede resolver
@@ -198,12 +203,29 @@ while True:
     dns = udp[8:ulen]
     open(tmp + "/dns-request.log", "wb").write(dns)
     guest_mac, guest_ip = frame[6:12], ip[12:16]
-    # Respuesta DNS: QR+RD+RA, qd=1 an=1, nombre comprimido,
-    # A 93.184.215.14 (dato determinista de la prueba), TTL 300.
+    # QTYPE tras el nombre de la pregunta (etiquetas hasta 0).
+    qoff = 12
+    while dns[qoff] != 0:
+        qoff += 1 + dns[qoff]
+    qtype = struct.unpack(">H", dns[qoff + 1:qoff + 3])[0]
+    # Conteo por tipo: la prueba exige A, A tras vencimiento y
+    # AAAA por la red, y ninguna trama para los aciertos de
+    # cache (si la cache no sirviera, habria mas consultas).
+    with open(tmp + "/dns-count.log", "a") as fh:
+        fh.write({1: "A", 28: "AAAA"}.get(qtype, str(qtype)) + "\n")
+    # Respuesta DNS: QR+RD+RA, qd=1 an=1, nombre comprimido.
+    # A 93.184.215.14 con TTL 2 s (corto a proposito: el kernel
+    # demuestra el vencimiento por ticks y reconsulta) y AAAA
+    # 2001:db8:4344::1 con TTL 120 s; datos deterministas de la
+    # prueba, no resolucion real.
     resp_dns = dns[0:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
     resp_dns += dns[12:]
-    resp_dns += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 300, 4)
-    resp_dns += bytes([93, 184, 215, 14])
+    if qtype == 28:
+        resp_dns += b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 120, 16)
+        resp_dns += bytes([0x20, 0x01, 0x0d, 0xb8, 0x43, 0x44] + [0] * 9 + [1])
+    else:
+        resp_dns += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 2, 4)
+        resp_dns += bytes([93, 184, 215, 14])
     resp_udp_len = 8 + len(resp_dns)
     resp_ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + resp_udp_len,
                           0x4344, 0x4000, 64, 17, 0)
@@ -216,7 +238,9 @@ while True:
     resp_frame = guest_mac + bytes([0x52, 0x55, 0x0A, 0, 2, 3]) + b"\x08\x00"
     resp_frame += resp_ip + resp_udp
     conn.sendall(struct.pack(">I", len(resp_frame)) + resp_frame)
-    break
+    # Sin break (M-442): siguen la reconsulta A tras el
+    # vencimiento y la consulta AAAA; el proceso muere con la
+    # limpieza de la prueba.
 srv.close()
 PYDNS
 DPID=$!
@@ -305,7 +329,12 @@ i=0
 while ! grep -q 'nucleo detenido con diagnostico' "$TMP/serial.log" 2>/dev/null && [ $i -lt 600 ]; do
   sleep 0.2; i=$((i+1))
 done
-sleep 1
+# Esperar la ultima marca (excepcion) en vez de un sleep fijo:
+# bajo carga el kernel procesa la cola serial mas despacio.
+i=0
+while ! grep -q 'EXCEPCION CPU vector 6' "$TMP/serial.log" 2>/dev/null && [ $i -lt 600 ]; do
+  i=$((i+1)); sleep 0.2
+done
 kill "$QPID" 2>/dev/null || true
 QPID=""
 # Esperar a que el cat del FIFO serial termine de vaciar al
@@ -322,7 +351,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 55" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "dns consulta A example.com a 10.0.2.3" "dns respuesta: example.com -> 93.184.215.14" "ttl s" CHASEOS_RUST_DNS_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "audio AC97 irq pci linea" "armada si" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "pcm salida irq: interrupciones dma salida" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "audio AC97 irq: salida" CHASEOS_RUST_AC97_IRQ_OK "usb xhci pci" "clase 0x0c0330" "xhci capacidad: version" "xhci operacion: usbcmd" "habilitado si" "xhci enable slot codigo 1" "xhci address device codigo 1" "usb descriptor dispositivo codigo 1" "usb descriptor configuracion total" "interfaz0 clase 3" "usb enumerado:" "set_configuration 1 codigo 1" CHASEOS_RUST_XHCI_OK "syscall int 0x80 vector 128" "syscall escribir: hola desde la puerta int 0x80" "syscall escribir devolvio bytes" "syscall ticks APIC" "syscall version 0x000c0014" "syscall desconocida 999 devolvio -38" "syscall escribir longitud invalida devolvio -22" "syscall dormir 20 ticks devolvio" "syscall dormir invalido devolvio -22" "syscall pid desde anillo 0 devolvio 0" "syscall estado pid 0 devolvio -22" "syscall estado pid inventado devolvio -3" "syscall esperar pid 0 devolvio -22" "syscall esperar pid inventado devolvio -3" "syscall prioridad desde anillo 0 devolvio 0" "syscall prioridad ajustar desde anillo 0 devolvio -22" "syscall ticks cpu desde anillo 0 devolvio 0" "syscall ceder desde anillo 0 devolvio 0" CHASEOS_RUST_SYSCALL_OK "usuario anillo 3: codigo RX pagina 4 KiB" "datos RW+NX" "usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si" "usuario datos RW+NX escritos y releidos desde anillo 3" CHASEOS_RUST_USER_NX_OK "usuario anillo 3: hola por int 0x80" "usuario proceso pid" "usuario salio codigo 42" "llamadas " "cs puerta 0x002b" CHASEOS_RUST_USER_RING3_OK "usuario punteros fuera de rango devolvieron -14 verificados" CHASEOS_RUST_USER_PTR_OK "usuario dormir 50 ticks verificado desde anillo 3" CHASEOS_RUST_USER_SLEEP_OK "#PF de usuario error" "programa terminado, nucleo sigue" "usuario fallo de pagina recuperado: programa terminado codigo 139" "usuario nucleo vivo tras #PF de usuario: version 0x000c0014" CHASEOS_RUST_USER_PF_OK "#UD de usuario" "usuario instruccion invalida recuperada: programa terminado codigo 132" "vector 6" "usuario nucleo vivo tras #UD de usuario: version 0x000c0014" CHASEOS_RUST_USER_UD_OK "usuario tabla de procesos" "estado 2 salida 42 llamadas " "estado 2 salida 139 llamadas 0" "estado 2 salida 132 llamadas 0" CHASEOS_RUST_USER_PID_OK "usuario estado pid" CHASEOS_RUST_USER_STATE_OK "usuario esperar pid" "devolvio salida 42" "devolvio salida 139" "devolvio salida 132" CHASEOS_RUST_USER_WAIT_OK "usuario ceder pid" "cesiones 2" CHASEOS_RUST_USER_YIELD_OK "usuario prioridad pid" "prioridad 3 (nacio 1, ajustada a 3 por llamada 10)" CHASEOS_RUST_USER_PRIO_SET_OK "usuario ticks cpu pid" "contados en anillo 3, llamada 11" CHASEOS_RUST_USER_CPU_TICKS_OK "usuario planificador orden ABABAB" "cambios 5" "salidas 41/43" CHASEOS_RUST_USER_SCHED_OK "usuario mapa propio cr3" "cambios cr3" CHASEOS_RUST_USER_MAP_OK "usuario codigo propio fisico" "misma direccion virtual rx" CHASEOS_RUST_USER_CODE_OK "usuario preempcion orden CDCDCD" "preempciones" "salidas 45/47 cesiones 0/0" CHASEOS_RUST_USER_PREEMPT_OK "usuario preempcion3 orden CDECDECDE" "salidas 45/47/49 cesiones 0/0/0" CHASEOS_RUST_USER_PREEMPT3_OK "usuario ronda ticks cpu C" CHASEOS_RUST_USER_PRIO_OK "usuario envejecimiento 4/1/1 espera maxima" CHASEOS_RUST_USER_AGING_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6" ; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 55" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "dns consulta A example.com a 10.0.2.3" "dns respuesta: example.com -> 93.184.215.14" "ttl s" CHASEOS_RUST_DNS_OK "dns cache: sin entrada vigente A example.com" "dns cache: guardado A example.com ttl s 2" "dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14" "sin trama UDP (tx sin cambio)" "dns cache: esperando vencimiento por ticks APIC" "dns cache: entrada A vencida por ticks" "dns respuesta tras vencimiento: example.com -> 93.184.215.14" "dns consulta AAAA example.com a 10.0.2.3" "dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001" "nombre comprimido verificado" "dns cache: segunda consulta AAAA example.com resuelta desde cache" CHASEOS_RUST_DNS_CACHE_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "audio AC97 irq pci linea" "armada si" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "pcm salida irq: interrupciones dma salida" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "audio AC97 irq: salida" CHASEOS_RUST_AC97_IRQ_OK "usb xhci pci" "clase 0x0c0330" "xhci capacidad: version" "xhci operacion: usbcmd" "habilitado si" "xhci enable slot codigo 1" "xhci address device codigo 1" "usb descriptor dispositivo codigo 1" "usb descriptor configuracion total" "interfaz0 clase 3" "usb enumerado:" "set_configuration 1 codigo 1" CHASEOS_RUST_XHCI_OK "syscall int 0x80 vector 128" "syscall escribir: hola desde la puerta int 0x80" "syscall escribir devolvio bytes" "syscall ticks APIC" "syscall version 0x000c0014" "syscall desconocida 999 devolvio -38" "syscall escribir longitud invalida devolvio -22" "syscall dormir 20 ticks devolvio" "syscall dormir invalido devolvio -22" "syscall pid desde anillo 0 devolvio 0" "syscall estado pid 0 devolvio -22" "syscall estado pid inventado devolvio -3" "syscall esperar pid 0 devolvio -22" "syscall esperar pid inventado devolvio -3" "syscall prioridad desde anillo 0 devolvio 0" "syscall prioridad ajustar desde anillo 0 devolvio -22" "syscall ticks cpu desde anillo 0 devolvio 0" "syscall ceder desde anillo 0 devolvio 0" CHASEOS_RUST_SYSCALL_OK "usuario anillo 3: codigo RX pagina 4 KiB" "datos RW+NX" "usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si" "usuario datos RW+NX escritos y releidos desde anillo 3" CHASEOS_RUST_USER_NX_OK "usuario anillo 3: hola por int 0x80" "usuario proceso pid" "usuario salio codigo 42" "llamadas " "cs puerta 0x002b" CHASEOS_RUST_USER_RING3_OK "usuario punteros fuera de rango devolvieron -14 verificados" CHASEOS_RUST_USER_PTR_OK "usuario dormir 50 ticks verificado desde anillo 3" CHASEOS_RUST_USER_SLEEP_OK "#PF de usuario error" "programa terminado, nucleo sigue" "usuario fallo de pagina recuperado: programa terminado codigo 139" "usuario nucleo vivo tras #PF de usuario: version 0x000c0014" CHASEOS_RUST_USER_PF_OK "#UD de usuario" "usuario instruccion invalida recuperada: programa terminado codigo 132" "vector 6" "usuario nucleo vivo tras #UD de usuario: version 0x000c0014" CHASEOS_RUST_USER_UD_OK "usuario tabla de procesos" "estado 2 salida 42 llamadas " "estado 2 salida 139 llamadas 0" "estado 2 salida 132 llamadas 0" CHASEOS_RUST_USER_PID_OK "usuario estado pid" CHASEOS_RUST_USER_STATE_OK "usuario esperar pid" "devolvio salida 42" "devolvio salida 139" "devolvio salida 132" CHASEOS_RUST_USER_WAIT_OK "usuario ceder pid" "cesiones 2" CHASEOS_RUST_USER_YIELD_OK "usuario prioridad pid" "prioridad 3 (nacio 1, ajustada a 3 por llamada 10)" CHASEOS_RUST_USER_PRIO_SET_OK "usuario ticks cpu pid" "contados en anillo 3, llamada 11" CHASEOS_RUST_USER_CPU_TICKS_OK "usuario planificador orden ABABAB" "cambios 5" "salidas 41/43" CHASEOS_RUST_USER_SCHED_OK "usuario mapa propio cr3" "cambios cr3" CHASEOS_RUST_USER_MAP_OK "usuario codigo propio fisico" "misma direccion virtual rx" CHASEOS_RUST_USER_CODE_OK "usuario preempcion orden CDCDCD" "preempciones" "salidas 45/47 cesiones 0/0" CHASEOS_RUST_USER_PREEMPT_OK "usuario preempcion3 orden CDECDECDE" "salidas 45/47/49 cesiones 0/0/0" CHASEOS_RUST_USER_PREEMPT3_OK "usuario ronda ticks cpu C" CHASEOS_RUST_USER_PRIO_OK "usuario envejecimiento 4/1/1 espera maxima" CHASEOS_RUST_USER_AGING_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6" ; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -342,6 +371,10 @@ awk -v min="${CHASEOS_TICKS_MIN:-900}" -v max="${CHASEOS_TICKS_MAX:-1100}" \
 }' "$TMP/serial.log"
 python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert b'example' in d and d[2] & 1, d" "$TMP/dns-request.log" || { echo "FALLO: el servidor DNS local no recibio la consulta del kernel" >&2; exit 1; }
 echo "servidor DNS local recibio la consulta A del kernel"
+# M-442: exactamente A + A tras vencimiento + AAAA por la red;
+# las segundas consultas salieron de cache sin trama UDP.
+python3 -c "import sys; d=open(sys.argv[1]).read().split(); assert d == ['A', 'A', 'AAAA'], d" "$TMP/dns-count.log" || { echo "FALLO: conteo DNS por la red no es A,A,AAAA (cache no demostrada)" >&2; exit 1; }
+echo "conteo DNS por la red: A, A tras vencimiento, AAAA (aciertos de cache sin trama)"
 grep -q "GET / HTTP/1.0" "$TMP/tcp-request.log" || {
   echo "FALLO: el servidor local no recibio el GET del kernel" >&2; exit 1; }
 echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
@@ -351,4 +384,4 @@ echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
 # tope); none entrega silencio de entrada y descarta la
 # salida, asi el DMA completa en ambos sentidos y la evidencia
 # es el fin de buffer verificado por el kernel en los dos.
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 12t + usb xhci + SMP (-smp 2) + IRQ AC97 M-442"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 12t + usb xhci + SMP (-smp 2) + IRQ AC97 + cache DNS TTL/AAAA M-442"
