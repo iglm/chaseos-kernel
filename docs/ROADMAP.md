@@ -536,6 +536,23 @@ aplique, prueba en hardware real declarada como tal.
    Límites: solo panel y lista cerrada, un clic encolado,
    sin doble clic ni arrastre, sin hubs. Evidencia
    `evidencia/prueba-qemu-m467-usb-mouse-click-2026-12-24.log`.
+6v. ✅ M-468 desconexión en caliente del teclado USB
+   (2026-12-24): el cambio de puerto del teclado sin CCS lo
+   apaga solo a él (sin repetición ni TRB nuevo; TRB o
+   SET_REPORT fallados con el puerto vacío cuentan como
+   retiro, no error), pero el anillo de eventos, la IRQ xHCI
+   y el sondeo siguen vivos solo para el ratón USB y el
+   cursor GOP. Con el puerto vacío, `usb` informa estado con
+   informes del ratón tras el retiro; con CCS de vuelta se
+   declara y `usb` re-enumera completo. En QEMU
+   `device_del usbkbd`: puerto 5, 3 informes del ratón tras
+   retirar el teclado, cursor 106/106, 133 teclas USB
+   0 errores, 289 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_HID_HOTUNPLUG_OK`. Suite: 83 derivados,
+   82 exigibles, 1 exento ath9k, sin ensanche (1006 ticks/s).
+   Límites: sin re-enumeración en caliente del teclado
+   todavía, sin hubs. Evidencia
+   `evidencia/prueba-qemu-m468-usb-hid-hotunplug-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

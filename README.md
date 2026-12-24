@@ -1122,6 +1122,28 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   encolado a la vez, sin doble clic ni arrastre, sin hubs,
   sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m467-usb-mouse-click-2026-12-24.log`.
+- **Desconexión en caliente del teclado USB** (M-468,
+  marcador `CHASEOS_RUST_USB_HID_HOTUNPLUG_OK`): retirar el
+  teclado ya no tumba el ratón USB ni el cursor GOP. El
+  cambio de puerto se distingue por puerto: el del teclado
+  sin CCS lo apaga solo a él (sin repetición ni TRB nuevo,
+  también si el TRB o el SET_REPORT de luces fallan con el
+  puerto ya vacío), pero el anillo de eventos y la IRQ xHCI
+  siguen vivos y el sondeo continúa solo para el ratón. Con
+  el puerto aún vacío, repetir `usb` informa el estado con
+  los informes del ratón tras el retiro en vez de re-enumerar
+  encima; si el teclado vuelve con CCS se declara y repetir
+  `usb` re-enumera completo como antes. En QEMU
+  `device_del usbkbd`: puerto 5 anunciado, 3 informes del
+  ratón tras retirar el teclado, cursor 106/106 releyendo el
+  framebuffer, 133 teclas USB con 0 errores y 289
+  interrupciones xHCI con 0 ajenas. Suite: 83 marcadores
+  derivados, 82 exigibles en QEMU y 1 exento ath9k, sin
+  ensanche de calibración (segunda medición 1006 ticks/s).
+  Límites honestos: sin re-enumeración en caliente del
+  teclado todavía (eso es el siguiente paso), sin hubs, sin
+  WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m468-usb-hid-hotunplug-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
