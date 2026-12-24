@@ -7071,6 +7071,77 @@ unsafe fn report_wifi_ath9k() {
     }
 }
 
+// ---------------- WiFi MT7921 deteccion (M-444 carril 3) ----------------
+// Solo deteccion por espacio de configuracion PCI: identidad
+// de la familia MT7921/MT7922/MT7920 (vendedor 14c3, mas 0b48
+// en algunos MT7922), clase y BAR0. No se escribe ningun
+// registro MMIO ni se descarga firmware: QEMU no emula esta
+// tarjeta y sobre hardware real esos pasos exigen primero el
+// firmware verificado por huella (crate wifi-mt7921, docs/
+// WIFI-MT7921.md). Fingir el arranque aqui seria un OK falso.
+unsafe fn report_wifi_mt7921() {
+    let mut encontradas: u64 = 0;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let vendor = id & 0xFFFF;
+                let device = (id >> 16) & 0xFFFF;
+                let chip = match (vendor, device) {
+                    (0x14C3, 0x7961) => Some("MT7921"),
+                    (0x14C3, 0x0608) => Some("MT7921K (RZ608)"),
+                    (0x14C3, 0x7922) | (0x0B48, 0x7922) | (0x14C3, 0x0616) => {
+                        Some("MT7922 (RZ616)")
+                    }
+                    (0x14C3, 0x7920) => Some("MT7920"),
+                    _ => None,
+                };
+                if let Some(nombre) = chip {
+                    let class = (pci_read(bus, dev, func, 0x08) >> 16) & 0xFFFF;
+                    let bar0 = pci_read(bus, dev, func, 0x10);
+                    encontradas += 1;
+                    print("wifi mediatek ");
+                    print(nombre);
+                    print(" pci ");
+                    print_u64(bus as u64);
+                    print(":");
+                    print_u64(dev as u64);
+                    print(".");
+                    print_u64(func as u64);
+                    print(" vendedor ");
+                    print_hex(vendor as u64, 4);
+                    print(" dispositivo ");
+                    print_hex(device as u64, 4);
+                    print(" clase ");
+                    print_hex(class as u64, 4);
+                    print(" bar0 ");
+                    print_hex(bar0 as u64, 8);
+                    print("\n");
+                }
+            }
+        }
+    }
+    print("wifi mt7921: tarjetas mediatek encontradas ");
+    print_u64(encontradas);
+    print("\n");
+    if encontradas == 0 {
+        print("wifi mt7921: sin tarjeta en este equipo (QEMU no la emula);\n");
+        print("deteccion lista, firmware y escaneo esperan hardware real\n");
+    } else {
+        print("wifi mt7921: siguiente paso, firmware de la ESP verificado\n");
+        print("por huella SHA-256 antes de tocar registros del chip\n");
+    }
+    // El marcador declara solo lo probado: el escaneo PCI de
+    // identidad corrio completo. No declara WiFi funcionando.
+    serial_write("CHASEOS_RUST_WIFI_MT7921_SCAN_OK\n");
+}
+
 unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
     let addr = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
     outl(0xCF8, addr);

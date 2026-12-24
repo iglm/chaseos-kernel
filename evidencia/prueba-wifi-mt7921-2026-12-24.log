@@ -1,0 +1,22 @@
+M-444 carril 3 WiFi MT7921 evidencia 2026-12-24
+base main 93745d2 rama m444-wifi-mt7921
+--- cargo test wifi-mt7921
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test arranque_solo_avanza_con_evidencia_y_sin_saltos ... ok
+test anillo_lleno_vacio_y_vuelta ... ok
+test beacon_parseado_con_seguridad ... ok
+test identidad_pci_y_usb_no_se_confunden ... ok
+test manifiesto_por_chip_y_orden_de_carga ... ok
+test plan_de_escaneo_por_chip ... ok
+test probe_request_bien_formado ... ok
+test troceo_de_descarga ... ok
+test puerta_de_firmware_rechaza_lo_que_debe ... ok
+test sha256_vectores_oficiales ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+--- cargo build --release kernel-rust (x86_64-unknown-uefi)
+    Finished `release` profile [optimized] target(s) in 0.01s
+-rwxrwx--- 2 root root 72192 Dec 24 16:01 kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi
+--- QEMU: sin OVMF en esta VM
+ls: cannot access '/usr/share/OVMF/': No such file or directory
+/bin/bash: line 23: qemu-system-x86_64: command not found

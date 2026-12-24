@@ -3,3 +3,5 @@
 kernel-rust/target/
 kernel-rust/esp/
 drivers/*/target/
+wifi-mt7921/target/
+pruebas/*/target/

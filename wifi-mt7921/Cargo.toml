@@ -1,0 +1,12 @@
+[package]
+name = "chaseos-wifi-mt7921"
+version = "0.1.0"
+edition = "2021"
+description = "ChaseOS WiFi MT7921 (MediaTek): deteccion, manifiesto de firmware, anillos y escaneo 802.11, no_std cero crates"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
