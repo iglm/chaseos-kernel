@@ -157,8 +157,10 @@
 //! Tambien cache
 //! DNS con TTL y AAAA (M-442, sobre la etapa 10e): cache en
 //! memoria acotada a 8 entradas con vencimiento por ticks APIC,
-//! y cadena CNAME acotada (M-445, maximo 4 saltos, sin DNAME,
-//! alias sin cachear) seguida en el parseo de la respuesta,
+//! y cadena CNAME acotada (M-445, maximo 4 saltos, sin DNAME)
+//! seguida en el parseo de la respuesta, con el alias cacheado
+//! por su TTL efectivo (M-446: minimo de cadena y registro
+//! final) y segunda consulta del alias sin trama UDP,
 //! segunda consulta A resuelta sin trama UDP, vencimiento real
 //! y reconsulta por red, y registro AAAA parseado siguiendo el
 //! puntero de compresion, todo en el comando `red`.
@@ -11659,6 +11661,7 @@ unsafe fn report_net() {
     let mut dns_ok = false;
     let mut dns_cache_ok = false;
     let mut dns_cname_ok = false;
+    let mut dns_cname_cache_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -12202,70 +12205,142 @@ unsafe fn report_net() {
                                             if !dns_cache_ok {
                                                 print("red virtio-net: la cache DNS con TTL/AAAA no verifico, sin OK M-442\n");
                                             }
-                                            // Cadena CNAME (M-445):
-                                            // consulta A de un alias
-                                            // y seguimiento acotado
-                                            // del CNAME hasta el A
-                                            // final en la misma
-                                            // respuesta. El alias no
-                                            // se cachea (declarado):
-                                            // cada `red` lo vuelve a
-                                            // consultar por UDP. El
-                                            // marcador exige 1 salto
-                                            // verificado hasta
-                                            // example.com con su A.
+                                            // Cadena CNAME (M-445) +
+                                            // alias cacheado (M-446):
+                                            // 1) acierto vigente del
+                                            // alias sin trama UDP, o
+                                            // 2) consulta A del alias
+                                            // siguiendo la cadena
+                                            // acotada hasta el A final
+                                            // en la misma respuesta,
+                                            // guardando el resultado
+                                            // bajo el nombre del alias
+                                            // con el TTL efectivo que
+                                            // dns_parse ya devuelve
+                                            // (minimo de la cadena y
+                                            // del registro final: si
+                                            // el CNAME vence antes,
+                                            // la entrada vence con
+                                            // el), y 3) segunda
+                                            // consulta del alias desde
+                                            // cache sin trama UDP (el
+                                            // indice TX no se mueve).
+                                            // El marcador M-445 exige
+                                            // 1 salto verificado hasta
+                                            // example.com con su A (o
+                                            // su acierto vigente) y el
+                                            // de M-446 exige el
+                                            // acierto de cache del
+                                            // alias con la misma IP.
                                             let alias_qname: &[u8] =
                                                 b"\x05alias\x07example\x03com\x00";
-                                            print("dns consulta A alias.example.com a ");
-                                            print_ip(&ack.dns);
-                                            print(" udp 0x4344->53 cname\n");
-                                            let (cname_tx, parsed_cname) = dns_query_network(
-                                                &tx, &rx, io, &mut rx_idx, &mut tx_idx,
-                                                &mac, &gateway_mac, &src_ip, &ack.dns,
-                                                alias_qname, 1, DNS_ID + 3,
-                                            );
-                                            print("dns consulta A alias.example.com tx usado ");
-                                            print(if cname_tx { "si" } else { "no" });
-                                            print("\n");
-                                            if let Some((
-                                                addr,
-                                                alen,
-                                                ttl,
-                                                answers,
-                                                hops,
-                                                final_name,
-                                                final_len,
-                                            )) = parsed_cname
+                                            let tx_before_alias = tx_idx;
+                                            if let Some((addr, _alen, rest, _exp, hits)) =
+                                                dns_cache_lookup(
+                                                    alias_qname, 1,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                )
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                print("dns cname: alias.example.com -> ");
-                                                print_dns_wire_name(
-                                                    &final_name[..final_len as usize],
-                                                );
-                                                print(" (");
-                                                print_u64(hops as u64);
-                                                print(if hops == 1 {
-                                                    " salto) resuelto A -> "
-                                                } else {
-                                                    " saltos) resuelto A -> "
-                                                });
+                                                print("dns cache: acierto vigente A alias.example.com -> ");
                                                 print_ip(&a);
-                                                print(" ttl s ");
-                                                print_u64(ttl as u64);
-                                                print(" respuestas ");
-                                                print_u64(answers as u64);
-                                                print(" alias sin cachear\n");
-                                                dns_cname_ok = hops == 1
-                                                    && alen == 4
-                                                    && ttl > 0
-                                                    && answers >= 2
-                                                    && dns_name_eq_wire(
+                                                print(" ttl restante s ");
+                                                print_u64(rest as u64);
+                                                print(" aciertos ");
+                                                print_u64(hits as u64);
+                                                print(" sin trama UDP\n");
+                                                dns_cname_ok = true;
+                                                dns_cname_cache_ok =
+                                                    tx_idx == tx_before_alias && rest > 0;
+                                            } else {
+                                                print("dns consulta A alias.example.com a ");
+                                                print_ip(&ack.dns);
+                                                print(" udp 0x4344->53 cname\n");
+                                                let (cname_tx, parsed_cname) = dns_query_network(
+                                                    &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                    &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                    alias_qname, 1, DNS_ID + 3,
+                                                );
+                                                print("dns consulta A alias.example.com tx usado ");
+                                                print(if cname_tx { "si" } else { "no" });
+                                                print("\n");
+                                                if let Some((
+                                                    addr,
+                                                    alen,
+                                                    ttl,
+                                                    answers,
+                                                    hops,
+                                                    final_name,
+                                                    final_len,
+                                                )) = parsed_cname
+                                                {
+                                                    let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                    print("dns cname: alias.example.com -> ");
+                                                    print_dns_wire_name(
                                                         &final_name[..final_len as usize],
-                                                        qname,
                                                     );
+                                                    print(" (");
+                                                    print_u64(hops as u64);
+                                                    print(if hops == 1 {
+                                                        " salto) resuelto A -> "
+                                                    } else {
+                                                        " saltos) resuelto A -> "
+                                                    });
+                                                    print_ip(&a);
+                                                    print(" ttl s ");
+                                                    print_u64(ttl as u64);
+                                                    print(" respuestas ");
+                                                    print_u64(answers as u64);
+                                                    print(" alias cacheado\n");
+                                                    dns_cname_ok = hops == 1
+                                                        && alen == 4
+                                                        && ttl > 0
+                                                        && answers >= 2
+                                                        && dns_name_eq_wire(
+                                                            &final_name[..final_len as usize],
+                                                            qname,
+                                                        );
+                                                    if dns_cname_ok {
+                                                        if let Some(expiry) = dns_cache_store(
+                                                            alias_qname, 1, &addr, alen, ttl,
+                                                            APIC_TICKS.load(Ordering::Relaxed),
+                                                        ) {
+                                                            print("dns cache: guardado A alias.example.com ttl efectivo s ");
+                                                            print_u64(ttl as u64);
+                                                            print(" vence tick ");
+                                                            print_u64(expiry);
+                                                            print(" ocupacion ");
+                                                            print_u64(dns_cache_occupancy());
+                                                            print("/8\n");
+                                                            let tx_before_hit = tx_idx;
+                                                            if let Some((caddr, _l, rest, _e, hits)) =
+                                                                dns_cache_lookup(
+                                                                    alias_qname, 1,
+                                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                                )
+                                                            {
+                                                                dns_cname_cache_ok =
+                                                                    caddr == addr
+                                                                    && tx_idx == tx_before_hit
+                                                                    && rest > 0
+                                                                    && rest <= ttl;
+                                                                print("dns cache: segunda consulta A alias.example.com resuelta desde cache -> ");
+                                                                print_ip(&a);
+                                                                print(" ttl restante s ");
+                                                                print_u64(rest as u64);
+                                                                print(" aciertos ");
+                                                                print_u64(hits as u64);
+                                                                print(" sin trama UDP (tx sin cambio)\n");
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                             if !dns_cname_ok {
                                                 print("red virtio-net: la cadena CNAME no verifico, sin OK M-445\n");
+                                            }
+                                            if !dns_cname_cache_ok {
+                                                print("red virtio-net: el alias CNAME no salio de cache, sin OK M-446\n");
                                             }
                                         }
                                         if !dns_ok {
@@ -12312,6 +12387,9 @@ unsafe fn report_net() {
     }
     if dns_cname_ok {
         serial_write("CHASEOS_RUST_DNS_CNAME_OK\n");
+    }
+    if dns_cname_cache_ok {
+        serial_write("CHASEOS_RUST_DNS_CNAME_CACHE_OK\n");
     }
 }
 

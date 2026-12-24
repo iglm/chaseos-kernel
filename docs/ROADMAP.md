@@ -100,7 +100,8 @@ aplique, prueba en hardware real declarada como tal.
    el guestfwd del TCP; en hardware real responderá el DNS
    del DHCP de la red. Caché DNS TTL/AAAA y e1000/e1000e
    ARP/ICMP llegaron en M-442 (ver punto 6b) y la cadena
-   CNAME acotada en M-445 (ver punto 6e). Falta:
+   CNAME acotada en M-445 (ver punto 6e) y su alias cacheado
+   con TTL efectivo en M-446 (ver punto 6f). Falta:
    retransmisión/ventana TCP, TLS, IRQ de red, DHCP/TCP sobre
    e1000, r8169 y luego Wi-Fi chip por chip.
 6. 🟡 Procesos y llamadas al sistema mínimas; primer programa
@@ -291,10 +292,26 @@ aplique, prueba en hardware real declarada como tal.
    red A, A tras vencimiento, AAAA y A-CNAME. La suite pasa
    a derivar 66 marcadores del fuente (65 exigibles en QEMU
    y 1 exento ath9k de hardware real). Límites honestos: el
-   alias no se cachea, sin DNAME, sin re-consulta recursiva
-   si falta el registro final en la respuesta y sin WiFi
-   real todavía (virtio-net en QEMU). Evidencia
+   alias no se cacheaba (superado en 6f), sin DNAME, sin
+   re-consulta recursiva si falta el registro final en la
+   respuesta y sin WiFi real todavía (virtio-net en QEMU).
+   Evidencia
    `evidencia/prueba-qemu-m445-dns-cname-2026-12-24.log`.
+6f. ✅ M-446 alias CNAME cacheado (2026-12-24): el resultado
+   de la cadena se guarda bajo el nombre del alias con el
+   TTL efectivo (mínimo de cadena y registro final), la
+   segunda consulta del alias sale de caché sin trama UDP
+   con el índice TX verificado sin cambio y un `red`
+   repetido con entrada vigente no sale a la red; al vencer
+   se reconsulta y se re-sigue la cadena. Marcador
+   `CHASEOS_RUST_DNS_CNAME_CACHE_OK`; conteo por la red
+   intacto (A, A tras vencimiento, AAAA, A-CNAME). Suite:
+   67 marcadores derivados, 66 exigibles en QEMU y 1 exento
+   ath9k de hardware real. Límites honestos: se cachea el
+   resultado bajo el alias, no la cadena ni el nombre
+   final; sin DNAME, sin re-consulta recursiva y sin WiFi
+   real todavía. Evidencia
+   `evidencia/prueba-qemu-m446-dns-cname-cache-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

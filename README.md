@@ -48,7 +48,8 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | 12v / M-443 | Argumentos al cargador CHX1: `cargar PROG.CHX <args>` y llamada 13 acotada con validación de rango, versión `0x000C0016` | M-443 |
 | 12u / M-442 | Integración de 16 carriles: USB xHCI, SMP, IRQ AC'97, caché DNS, escritura FAT acotada, e1000/e1000e, NVMe/AHCI lectura, RNG + llamada 12, ASLR, ronda de 6, cargador CHX1, cursor GOP, consola GOP con historial | M-442 |
 | M-444 | WiFi integrado: pila 802.11 común, escaneo por familia (ath9k/mt7921/iwlwifi) y red 802.11-Ethernet/DHCP simulada, sin WiFi real todavía | M-444 |
-| M-445 | DNS CNAME acotado: cadena de hasta 4 saltos seguida en la respuesta, sin DNAME y sin cachear el alias | M-445 |
+| M-445 | DNS CNAME acotado: cadena de hasta 4 saltos seguida en la respuesta, sin DNAME | M-445 |
+| M-446 | Alias CNAME cacheado con TTL efectivo (mínimo de cadena y registro final) y segunda consulta del alias sin trama UDP | M-446 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, informes USB HID y bulk, gráfico
@@ -214,8 +215,8 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   93.184.215.14` y solo emite el marcador si checksums, id,
   pregunta y cadena verifican enteros. El conteo por la red
   pasa a A, A tras vencimiento, AAAA y A-CNAME. Límites
-  honestos: el alias no se cachea (cada `red` lo reconsulta
-  por UDP, declarado en la propia línea), sin DNAME, sin
+  honestos de esa etapa (el alias sin cachear) quedaron
+  superados en M-446 (ver abajo); siguen sin DNAME, sin
   re-consulta recursiva si la respuesta trae solo el CNAME
   sin el registro final y sin WiFi real todavía (esto corre
   sobre virtio-net en QEMU; ChaseOS Debian sigue cubriendo el
@@ -224,6 +225,33 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   QEMU y 1 exento declarado (`CHASEOS_RUST_ATH9K_DETECT_OK`,
   solo hardware ath9k real). Evidencia en
   `evidencia/prueba-qemu-m445-dns-cname-2026-12-24.log`.
+- **Alias CNAME cacheado** (M-446, mismo comando `red`,
+  marcador `CHASEOS_RUST_DNS_CNAME_CACHE_OK`): el resultado
+  de seguir la cadena se guarda en la caché DNS bajo el
+  nombre del alias (`alias.example.com`, tipo A) con el TTL
+  efectivo que `dns_parse` ya devuelve, es decir el mínimo
+  entre los TTL de la cadena CNAME y el del registro final,
+  de modo que si el alias vence antes que el destino la
+  entrada vence con él y no se sirve una dirección con un
+  alias ya vencido. La segunda consulta del alias sale de
+  caché sin trama UDP (índice TX sin cambio, verificado) y
+  un `red` repetido con la entrada vigente también resuelve
+  el alias sin salir a la red; vencida la entrada, la
+  consulta vuelve por UDP y re-sigue la cadena. En QEMU el
+  respondedor contesta CNAME y A final con TTL 120, el
+  kernel imprime `dns cache: guardado A alias.example.com
+  ttl efectivo s 120` y `dns cache: segunda consulta A
+  alias.example.com resuelta desde cache -> 93.184.215.14`,
+  y el conteo por la red sigue siendo exactamente A, A tras
+  vencimiento, AAAA y A-CNAME: la segunda consulta del alias
+  no generó trama. Límites honestos: se cachea el resultado
+  bajo el alias, no la cadena (no se guarda el nombre final
+  ni se revalida el destino por separado), sin DNAME, sin
+  re-consulta recursiva si falta el registro final y sin
+  WiFi real todavía. La suite deriva 67 marcadores del
+  fuente: 66 exigibles en QEMU y 1 exento ath9k de hardware
+  real. Evidencia en
+  `evidencia/prueba-qemu-m446-dns-cname-cache-2026-12-24.log`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
@@ -1036,8 +1064,9 @@ de un clúster en la raíz; sin FAT general) más NVMe y
 SATA/AHCI de solo lectura, red
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A/AAAA con caché TTL
-acotada y cadena CNAME de hasta 4 saltos sin DNAME ni alias
-cacheado (M-445), más Intel e1000/e1000e mínimo con ARP e ICMP por
+acotada y cadena CNAME de hasta 4 saltos sin DNAME, con el
+alias cacheado por su TTL efectivo (M-445/M-446), más Intel
+e1000/e1000e mínimo con ARP e ICMP por
 sondeo sin IRQ (sin DHCP/TCP sobre e1000, sin TLS ni Wi-Fi
 todavía), cursor GOP por software sin aceleración gráfica,
 audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y
