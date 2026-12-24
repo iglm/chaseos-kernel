@@ -14370,7 +14370,12 @@ impl Xhci {
 // declarado. Limites honestos: durante un
 // comando largo solo queda buffered un informe en el TRB
 // pendiente (lo demas lo guarda el dispositivo si puede); sin
-// hubs, sin raton HID, sin caps lock ni repeticion automatica;
+// hubs, sin raton HID ni repeticion automatica; M-453 suma
+// caps lock: la tecla 0x39 alterna el estado (letras con
+// shift XOR caps, digitos intactos) y la luz se manda por
+// SET_REPORT de salida por EP0 antes de re-encolar el TRB de
+// interrupcion, asi el anillo de eventos solo trae el estado
+// de esa transferencia y no hay que demultiplexar informes;
 // si el dispositivo se retira o el endpoint falla, se declara
 // una vez y el teclado USB se apaga sin tumbar la terminal. Un
 // segundo `usb` con el teclado vivo informa estado en vez de
@@ -14397,6 +14402,19 @@ static mut USB_HID_Q_TAIL: usize = 0;
 static mut USB_HID_TERMINAL_KEYS: u64 = 0;
 static mut USB_HID_ERRORS: u64 = 0;
 static mut USB_HID_MARKER_SENT: bool = false;
+// M-453: caps lock + LED por SET_REPORT. Se persiste el anillo
+// EP0 con su indice/ciclo, la interfaz HID y un bufer DMA de
+// 1 byte util para el informe de salida (bit 1 = caps).
+static mut USB_HID_EP0_RING: *mut u8 = ptr::null_mut();
+static mut USB_HID_EP0_IDX: usize = 0;
+static mut USB_HID_EP0_CYCLE: u32 = 1;
+static mut USB_HID_IFACE: u8 = 0;
+static mut USB_HID_LED_BUF: *mut u8 = ptr::null_mut();
+static mut USB_HID_CAPS: bool = false;
+static mut USB_HID_CAPS_TOGGLES: u64 = 0;
+static mut USB_HID_LED_OK: u64 = 0;
+static mut USB_HID_LED_ERRORS: u64 = 0;
+static mut USB_HID_PORT_GONE: bool = false;
 // M-452: IRQ xHCI por INTx. El manejador no toca el anillo de
 // eventos (eso lo hace la terminal al despertar): solo cuenta,
 // limpia la fuente de nivel y manda EOI, como el del AC'97.
@@ -14662,7 +14680,13 @@ unsafe fn usb_hid_translate(code: u8, modifiers: u8) -> Option<u8> {
     let ch = match code {
         0x04..=0x1D => {
             let lower = b'a' + (code - 0x04);
-            if shift { lower.to_ascii_uppercase() } else { lower }
+            // M-453: caps lock solo afecta letras y se combina
+            // con shift en XOR, como un teclado real.
+            if shift != USB_HID_CAPS {
+                lower.to_ascii_uppercase()
+            } else {
+                lower
+            }
         }
         0x1E..=0x26 => {
             if shift {
@@ -14699,6 +14723,106 @@ unsafe fn usb_hid_translate(code: u8, modifiers: u8) -> Option<u8> {
         _ => return None,
     };
     Some(ch)
+}
+
+// M-453: manda el estado de luces por SET_REPORT (clase HID,
+// informe de salida tipo 2 id 0, 1 byte: bit 1 = caps lock)
+// por el EP0 persistente. Se llama desde el sondeo tras
+// consumir el informe que trajo la tecla caps y ANTES de
+// re-encolar el TRB de interrupcion: sin TRB de informe
+// pendiente, el unico evento de transferencia esperado es el
+// estado de esta, y un cambio de puerto en el camino se marca
+// en USB_HID_PORT_GONE para que el sondeo apague el teclado
+// al volver. Espera acotada por ticks y vueltas; un fallo se
+// cuenta y se declara, no tumba la terminal ni finge la luz.
+unsafe fn usb_hid_set_led() {
+    if USB_HID_EP0_RING.is_null() || USB_HID_LED_BUF.is_null() {
+        USB_HID_LED_ERRORS += 1;
+        return;
+    }
+    ptr::write_volatile(USB_HID_LED_BUF, if USB_HID_CAPS { 0x02 } else { 0x00 });
+    let setup: [u8; 8] = [0x21, 0x09, 0x00, 0x02, USB_HID_IFACE, 0, 1, 0];
+    let mut status_addr: u64 = 0;
+    // SETUP (TRT = datos OUT), DATA de 1 byte y STATUS IN con IOC.
+    for (param, status, control) in [
+        (u64::from_le_bytes(setup), 8u32, (2u32 << 10) | (1 << 6) | (2 << 16)),
+        (USB_HID_LED_BUF as u64, 1u32, 3u32 << 10),
+        (0u64, 0u32, (4u32 << 10) | (1 << 5) | (1 << 16)),
+    ] {
+        if USB_HID_EP0_IDX >= 63 {
+            xhci_trb_write(
+                USB_HID_EP0_RING,
+                63,
+                USB_HID_EP0_RING as u64,
+                0,
+                (6 << 10) | (1 << 1) | USB_HID_EP0_CYCLE,
+            );
+            USB_HID_EP0_IDX = 0;
+            USB_HID_EP0_CYCLE ^= 1;
+        }
+        status_addr = USB_HID_EP0_RING as u64 + (USB_HID_EP0_IDX as u64) * 16;
+        xhci_trb_write(
+            USB_HID_EP0_RING,
+            USB_HID_EP0_IDX,
+            param,
+            status,
+            control | USB_HID_EP0_CYCLE,
+        );
+        USB_HID_EP0_IDX += 1;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    xhci_w32(USB_HID_DOORBELL + (USB_HID_SLOT as u64) * 4, 1);
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 500;
+    let mut spins: u64 = 0;
+    loop {
+        let trb = USB_HID_EVT_RING.add(USB_HID_EVT_IDX * 16);
+        let control = ptr::read_volatile(trb.add(12) as *const u32);
+        if control & 1 != USB_HID_EVT_CYCLE {
+            if spins >= 50_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
+                USB_HID_LED_ERRORS += 1;
+                print("usb hid caps: SET_REPORT sin evento, luz no verificada\n");
+                return;
+            }
+            asm!("pause", options(nomem, nostack));
+            spins += 1;
+            continue;
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let param = ptr::read_volatile(trb as *const u64);
+        let status = ptr::read_volatile(trb.add(8) as *const u32);
+        USB_HID_EVT_IDX += 1;
+        if USB_HID_EVT_IDX >= 64 {
+            USB_HID_EVT_IDX = 0;
+            USB_HID_EVT_CYCLE ^= 1;
+        }
+        xhci_w64(
+            USB_HID_RUNTIME + 0x38,
+            (USB_HID_EVT_RING as u64 + (USB_HID_EVT_IDX as u64) * 16) | (1 << 3),
+        );
+        xhci_w32(USB_HID_RUNTIME + 0x20, 1);
+        xhci_w32(USB_HID_OP + 0x04, 1 << 3);
+        let kind = (control >> 10) & 0x3F;
+        let code = status >> 24;
+        if kind == 34 {
+            USB_HID_PORT_GONE = true;
+            continue;
+        }
+        if kind == 32 && param == status_addr {
+            if code == 1 {
+                USB_HID_LED_OK += 1;
+                print("usb hid caps lock ");
+                print(if USB_HID_CAPS { "si" } else { "no" });
+                print(", LED por SET_REPORT codigo 1\n");
+            } else {
+                USB_HID_LED_ERRORS += 1;
+                print("usb hid caps: SET_REPORT codigo ");
+                print_u64(code as u64);
+                print(", luz no verificada\n");
+            }
+            return;
+        }
+        USB_HID_ERRORS += 1; // evento ajeno en la espera: contado
+    }
 }
 
 // Sondeo no bloqueante: consume los eventos que ya esten en el
@@ -14773,11 +14897,21 @@ unsafe fn usb_hid_poll() {
             keys[i] = ptr::read_volatile(USB_HID_BUF.add(2 + i));
         }
         let prev = USB_HID_PREV;
+        let mut led_pending = false;
         for &key in keys.iter() {
             // 0 = hueco, 1 = rollover (demasiadas teclas): ninguno
             // escribe. Solo teclas que no estaban en el informe
             // anterior: mantener no repite, soltar no escribe.
             if key <= 1 || prev.contains(&key) {
+                continue;
+            }
+            if key == 0x39 {
+                // M-453: caps lock alterna al pulsar (soltar no
+                // alterna, por la diferencia contra el anterior)
+                // y no escribe byte en la terminal.
+                USB_HID_CAPS = !USB_HID_CAPS;
+                USB_HID_CAPS_TOGGLES += 1;
+                led_pending = true;
                 continue;
             }
             if let Some(byte) = usb_hid_translate(key, modifiers) {
@@ -14792,6 +14926,18 @@ unsafe fn usb_hid_poll() {
             }
         }
         USB_HID_PREV = keys;
+        if led_pending {
+            // Antes de re-encolar el informe: ver usb_hid_set_led.
+            usb_hid_set_led();
+            if USB_HID_PORT_GONE {
+                USB_HID_PORT_GONE = false;
+                xhci_irq_disable();
+                USB_HID_ACTIVE = false;
+                print("\nusb hid: cambio de puerto durante SET_REPORT, teclado USB apagado; repite usb para re-enumerar\n");
+                print_prompt();
+                return;
+            }
+        }
         usb_hid_enqueue();
         if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
             xhci_w32(USB_HID_RUNTIME + 0x20, 0b10); // IE otra vez
@@ -14961,6 +15107,18 @@ unsafe fn report_usb() {
         print(", errores contados: ");
         print_u64(USB_HID_ERRORS);
         print("\n");
+        print("usb hid caps lock ");
+        print(if USB_HID_CAPS { "si" } else { "no" });
+        print(", alternancias ");
+        print_u64(USB_HID_CAPS_TOGGLES);
+        print(", LED SET_REPORT verificados ");
+        print_u64(USB_HID_LED_OK);
+        print(", errores LED ");
+        print_u64(USB_HID_LED_ERRORS);
+        print("\n");
+        if USB_HID_CAPS_TOGGLES >= 2 && USB_HID_LED_OK >= 2 && !USB_HID_CAPS {
+            serial_write("CHASEOS_RUST_USB_HID_CAPS_OK\n");
+        }
         if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
             print("usb hid irq xhci linea ");
             print_u64(XHCI_IRQ_LINE.load(Ordering::Relaxed));
@@ -15871,6 +16029,16 @@ unsafe fn report_usb() {
         }
         USB_HID_Q_HEAD = 0;
         USB_HID_Q_TAIL = 0;
+        USB_HID_EP0_RING = ep0_ring;
+        USB_HID_EP0_IDX = xhci.ep0_idx;
+        USB_HID_EP0_CYCLE = xhci.ep0_cycle;
+        USB_HID_IFACE = iface_num;
+        USB_HID_LED_BUF = buffer;
+        USB_HID_CAPS = false;
+        USB_HID_CAPS_TOGGLES = 0;
+        USB_HID_LED_OK = 0;
+        USB_HID_LED_ERRORS = 0;
+        USB_HID_PORT_GONE = false;
             let irq_armed = xhci_irq_arm(bus, dev, func, op, xhci.runtime);
         print("usb hid irq xhci linea ");
         print_u64(XHCI_IRQ_LINE.load(Ordering::Relaxed));

@@ -393,6 +393,18 @@ aplique, prueba en hardware real declarada como tal.
    `CHASEOS_RUST_USB_HID_IRQ_OK`. Suite: 72 derivados, 71
    exigibles, 1 exento ath9k. Evidencia
    `evidencia/prueba-qemu-m452-usb-hid-irq-2026-12-24.log`.
+6l. ✅ M-453 caps lock del teclado USB (2026-12-24): tecla
+   `0x39` alterna estado al pulsar, letras con shift XOR caps,
+   dígitos intactos y LED por `SET_REPORT` de salida por el
+   EP0 persistente antes de re-encolar el TRB de interrupción
+   (sin demultiplexar informes en la espera). En QEMU `ECO
+   CAPS` con caps activo y `eco caps-off` ejecutado al
+   apagarlo; 39 teclas, 0 errores, 2 alternancias, 2 LED
+   código 1, 0 errores LED, 83 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_HID_CAPS_OK`. Suite: 73 derivados, 72
+   exigibles, 1 exento ath9k. Límites: solo luz de caps, sin
+   hubs, sin ratón HID ni repetición automática. Evidencia
+   `evidencia/prueba-qemu-m453-usb-hid-caps-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
