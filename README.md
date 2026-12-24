@@ -610,6 +610,27 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   drivers por comando; estado persistente con IRQ es el paso
   siguiente. Sigue sin Wi-Fi en el kernel propio y ChaseOS
   Debian sigue siendo el usable.
+- **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
+  `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
+  propio, cero crates, para el 82540EM (PCI `8086:100e`, el
+  `e1000` de QEMU) y el 82574L (`8086:10d3`, el `e1000e`), por
+  BAR0 MMIO con MAC leída de la EEPROM (82540EM, contrastada con
+  RAL/RAH) o de RAL/RAH (82574L), anillos RX/TX de 32
+  descriptores legacy con DMA y buffers de 2048 bytes, enlace
+  negociado y sondeo acotado por ticks APIC sin IRQ de red.
+  Tráfico real contra la red de usuario de QEMU reusando el
+  checksum de la pila IPv4 existente: ARP broadcast por
+  10.0.2.2 y ping ICMP al gateway con la MAC aprendida, ambos
+  TX con DD y ambas respuestas verificadas por el anillo RX.
+  Medido en QEMU en los dos chips, sin virtio-net presente:
+  MAC `52:54:00:12:34:57`, enlace a 1000 Mb/s, ARP respuesta
+  64 bytes e ICMP respuesta 74 bytes. Límite honesto: sin IRQ
+  de red y sin DHCP/TCP/DNS sobre e1000 todavía (eso vive hoy
+  sobre virtio-net); la pila no está abstraída tras una
+  interfaz de enlace común, así que el siguiente paso es esa
+  abstracción o replicar DORA sobre este controlador. Prueba:
+  `sh scripts/probar-qemu-e1000.sh`, registro en
+  `evidencia/prueba-qemu-e1000-2026-12-24.log`.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12t-m442-usb-2026-12-24.log` (la
@@ -686,10 +707,11 @@ Paginación identidad con mapa propio por proceso en la ronda
 (etapa 12t: datos y código físico ajenos supervisor en cada
 mapa, código propio RX en la misma dirección virtual; sin
 ASLR ni espacios virtuales distintos todavía), disco solo virtio-blk legacy en QEMU con FAT
-de solo lectura (sin escritura ni NVMe/AHCI), red solo
+de solo lectura (sin escritura ni NVMe/AHCI), red
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
-mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
-Wi-Fi todavía),
+mínimo de una conexión y cliente DNS A mínimo, más Intel
+e1000/e1000e mínimo con ARP e ICMP por sondeo sin IRQ (sin
+DHCP/TCP sobre e1000, sin TLS ni Wi-Fi todavía),
 audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y
 sondeo acotado de respaldo (sin IOAPIC/MSI ni HDA/USB audio
 todavía), USB solo enumeración xHCI de un dispositivo en

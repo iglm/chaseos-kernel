@@ -137,11 +137,20 @@
 //! CHASEOS_RUST_SMP_OK solo sale si todos los AP del MADT
 //! reportaron; con un solo nucleo se declara sin marcador.
 //!
+//! Red cableada Intel e1000/e1000e propia (M-442 carril 11,
+//! comando `e1000`): 82540EM 8086:100e y 82574L 8086:10d3 por
+//! MMIO con MAC de EEPROM/RAL-RAH, anillos RX/TX de 32
+//! descriptores con DMA y sondeo sin IRQ; ARP e ICMP reales
+//! contra el gateway de QEMU reusando el checksum de la pila
+//! IPv4 existente.
+//!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
-//! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
-//! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
+//! escritura), red virtio-net legacy con ARP, IPv4/ICMP
+//! y DHCP/UDP y TCP minimo mas e1000/e1000e minimo con ARP e
+//! ICMP por sondeo (sin IRQ de red, sin DHCP/TCP sobre e1000
+//! todavia, sin TLS y sin Wi-Fi), audio
 //! solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y sondeo de
 //! respaldo (sin IOAPIC/MSI todavia y sin HDA ni USB audio),
 //! USB solo enumeracion xHCI de un dispositivo en el puerto
@@ -8526,6 +8535,625 @@ unsafe fn report_net() {
     }
 }
 
+// ---------------- red cableada Intel e1000/e1000e (M-442 carril 11) ----------------
+// Controlador minimo propio, cero crates, para la familia Intel
+// 82540EM (PCI 8086:100e, el `e1000` de QEMU) y 82574L
+// (8086:10d3, el `e1000e` de QEMU), que comparten el mapa de
+// registros clasico e1000: BAR0 MMIO, CTRL/STATUS, anillos de
+// descriptores RX/TX legacy de 16 bytes con DMA y registros
+// RAL/RAH para la MAC. Sin IRQ todavia: interrupciones del
+// dispositivo enmascaradas (IMC) y sondeo acotado por ticks
+// APIC, igual que virtio-net y AC'97 en esta etapa. La pila
+// existente no esta abstraida tras una interfaz de enlace (vive
+// dentro de report_net atada a las colas virtio), asi que esta
+// prueba reusa lo reutilizable sin reescribirla: escaneo PCI,
+// arena, print_mac/print_ip y el checksum IPv4/ICMP propio
+// (ip_checksum); la construccion y validacion de tramas ARP e
+// ICMP sigue el mismo criterio de la etapa 10a/10b. Trafico
+// real contra la red de usuario de QEMU: ARP broadcast por
+// 10.0.2.2 desde 10.0.2.15 y, con la MAC aprendida, ping
+// IPv4/ICMP al gateway. Solo hay CHASEOS_RUST_E1000_OK si la
+// MAC es valida, el enlace sube, ambos TX completan (DD) y
+// ambas respuestas vuelven por el anillo RX verificadas.
+
+const E1000_RX_COUNT: usize = 32;
+const E1000_TX_COUNT: usize = 32;
+const E1000_BUF_SIZE: usize = 2048;
+
+struct E1000 {
+    mmio: u64,
+    device_id: u32,
+    mac: [u8; 6],
+    rx_ring: *mut u8,
+    tx_ring: *mut u8,
+    rx_bufs: *mut u8,
+    tx_bufs: *mut u8,
+    rx_cur: usize,
+    tx_cur: usize,
+}
+
+unsafe fn e1000_read(dev: &E1000, offset: u64) -> u32 {
+    ptr::read_volatile((dev.mmio + offset) as *const u32)
+}
+
+unsafe fn e1000_write(dev: &E1000, offset: u64, value: u32) {
+    ptr::write_volatile((dev.mmio + offset) as *mut u32, value);
+}
+
+// Lectura de EEPROM en el formato del 82540EM: EERD (0x0014)
+// con START en el bit 0, direccion en los bits 15:8, DONE en
+// el bit 4 y dato en los bits 31:16. Las palabras 0, 1 y 2
+// guardan la MAC en orden little-endian. En el 82574L el
+// formato de EERD cambia, asi que alli la MAC se toma de
+// RAL/RAH (que el hardware carga desde la NVM al reiniciar)
+// y no se afirma una lectura de EEPROM no verificada.
+unsafe fn e1000_eeprom_word(mmio: u64, addr: u32) -> Option<u16> {
+    let eerd = (mmio + 0x0014) as *mut u32;
+    ptr::write_volatile(eerd, (addr << 8) | 1);
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 1000;
+    let mut spins: u64 = 0;
+    loop {
+        let value = ptr::read_volatile(eerd as *const u32);
+        if value & 0x10 != 0 {
+            return Some((value >> 16) as u16);
+        }
+        spins += 1;
+        if spins >= 100_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
+            return None;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+fn e1000_mac_valida(mac: &[u8; 6]) -> bool {
+    // Ni todo ceros ni todo unos, y unicast (bit 0 del primer
+    // octeto en cero): una MAC inventada no pasa esta puerta.
+    mac[0] & 1 == 0 && *mac != [0; 6] && *mac != [0xFF; 6]
+}
+
+// Enviar la trama ya construida en el buffer TX del descriptor
+// corriente: longitud, comando EOP|IFCS|RS (fin de paquete,
+// FCS por hardware y reporte de estado) y avance de TDT; el
+// descriptor solo vale si el hardware marca DD al completar.
+unsafe fn e1000_tx_send(dev: &mut E1000, len: usize) -> Option<usize> {
+    if len == 0 || len > E1000_BUF_SIZE {
+        return None;
+    }
+    let idx = dev.tx_cur;
+    let desc = dev.tx_ring.add(idx * 16);
+    ptr::write_volatile(desc.add(8) as *mut u16, len as u16);
+    ptr::write_volatile(desc.add(10), 0); // CSO: sin offload
+    ptr::write_volatile(desc.add(11), 0x01 | 0x02 | 0x08); // EOP|IFCS|RS
+    ptr::write_volatile(desc.add(12), 0); // estado: lo pone el HW
+    ptr::write_volatile(desc.add(13), 0); // CSS
+    ptr::write_volatile(desc.add(14) as *mut u16, 0);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let next = (idx + 1) % E1000_TX_COUNT;
+    e1000_write(dev, 0x3818, next as u32); // TDT
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
+    let mut spins: u64 = 0;
+    loop {
+        if ptr::read_volatile(desc.add(12)) & 0x01 != 0 {
+            dev.tx_cur = next;
+            return Some(idx);
+        }
+        spins += 1;
+        if spins >= 500_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
+            return None;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+// Esperar la siguiente trama del anillo RX hasta el plazo dado
+// (ticks APIC absolutos). Devuelve puntero, longitud y el
+// indice del descriptor; el llamante inspecciona y libera con
+// e1000_rx_release. Una trama con error o sin EOP se descarta
+// aqui mismo y se sigue esperando: no cuenta como respuesta.
+unsafe fn e1000_rx_poll(dev: &mut E1000, deadline: u64) -> Option<(*mut u8, usize, usize)> {
+    let mut spins: u64 = 0;
+    loop {
+        let idx = dev.rx_cur;
+        let desc = dev.rx_ring.add(idx * 16);
+        let status = ptr::read_volatile(desc.add(12));
+        if status & 0x01 != 0 {
+            // DD: descriptor completado por DMA.
+            let len = ptr::read_volatile(desc.add(8) as *const u16) as usize;
+            let errors = ptr::read_volatile(desc.add(13));
+            if status & 0x02 == 0 || errors != 0 || len == 0 || len > E1000_BUF_SIZE {
+                e1000_rx_release(dev, idx);
+                continue;
+            }
+            return Some((dev.rx_bufs.add(idx * E1000_BUF_SIZE), len, idx));
+        }
+        spins += 1;
+        if spins >= 500_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
+            return None;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn e1000_rx_release(dev: &mut E1000, idx: usize) {
+    // Devolver el descriptor al hardware: limpiar estado y
+    // mover RDT hasta el, que es como el anillo e1000 marca
+    // "este y los anteriores vuelven a estar disponibles".
+    let desc = dev.rx_ring.add(idx * 16);
+    ptr::write_volatile(desc.add(12), 0);
+    ptr::write_volatile(desc.add(13), 0);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    e1000_write(dev, 0x2818, idx as u32); // RDT
+    dev.rx_cur = (idx + 1) % E1000_RX_COUNT;
+}
+
+unsafe fn report_e1000() {
+    // Descubrimiento PCI: Intel 8086:100e (82540EM, e1000) o
+    // 8086:10d3 (82574L, e1000e). Otros chips Intel de red
+    // (igb 82576, I219, Wi-Fi) no se fingen compatibles.
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let device = (id >> 16) & 0xFFFF;
+                if id & 0xFFFF == 0x8086 && (device == 0x100E || device == 0x10D3) {
+                    found = Some((bus, dev, func, device));
+                }
+            }
+        }
+    }
+    let (bus, dev, func, device_id) = match found {
+        Some(v) => v,
+        None => {
+            print("red intel e1000: no encontrada en PCI (8086:100e ni 8086:10d3)\n");
+            print("sin promesa falsa: cada chip de red llega con su controlador probado\n");
+            return;
+        }
+    };
+    // Memoria + bus mastering para MMIO y DMA; INTx apagado en
+    // el comando PCI porque esta etapa sondea, no interrumpe.
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, (cmd | 0x0006 | 0x0400) & !0x0001);
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    if bar0 & 0x1 != 0 {
+        print("red intel e1000: BAR0 no es MMIO, no se soporta asi\n");
+        return;
+    }
+    let mut mmio = (bar0 & !0xF) as u64;
+    if (bar0 >> 1) & 0x3 == 0x2 {
+        // BAR de 64 bits: la mitad alta vive en BAR1.
+        mmio |= (pci_read(bus, dev, func, 0x14) as u64) << 32;
+    }
+    if mmio == 0 || mmio >= 0x1_0000_0000 {
+        // La paginacion propia mapea identidad 0..4 GiB con la
+        // ventana MMIO 3..4 GiB sin cache; un BAR por encima
+        // no es alcanzable todavia y se declara, no se toca.
+        print("red intel e1000: BAR0 MMIO fuera de los 4 GiB mapeados, sin OK\n");
+        return;
+    }
+    let mut nic = E1000 {
+        mmio,
+        device_id,
+        mac: [0; 6],
+        rx_ring: ptr::null_mut(),
+        tx_ring: ptr::null_mut(),
+        rx_bufs: ptr::null_mut(),
+        tx_bufs: ptr::null_mut(),
+        rx_cur: 0,
+        tx_cur: 0,
+    };
+    // MAC antes del reinicio: RAL/RAH tal como el firmware o
+    // QEMU los dejaron y, en el 82540EM, la EEPROM para
+    // contrastarla. Si la EEPROM responde y es valida manda
+    // ella (es la identidad de fabrica); si no, RAL/RAH.
+    let ral = e1000_read(&nic, 0x5400);
+    let rah = e1000_read(&nic, 0x5404);
+    let mac_ral = [
+        ral as u8,
+        (ral >> 8) as u8,
+        (ral >> 16) as u8,
+        (ral >> 24) as u8,
+        rah as u8,
+        (rah >> 8) as u8,
+    ];
+    let mut mac_eeprom: Option<[u8; 6]> = None;
+    if device_id == 0x100E {
+        if let (Some(w0), Some(w1), Some(w2)) = (
+            e1000_eeprom_word(mmio, 0),
+            e1000_eeprom_word(mmio, 1),
+            e1000_eeprom_word(mmio, 2),
+        ) {
+            mac_eeprom = Some([
+                w0 as u8,
+                (w0 >> 8) as u8,
+                w1 as u8,
+                (w1 >> 8) as u8,
+                w2 as u8,
+                (w2 >> 8) as u8,
+            ]);
+        }
+    }
+    let (mac, mac_fuente) = match mac_eeprom {
+        Some(m) if e1000_mac_valida(&m) => (m, "eeprom"),
+        _ if e1000_mac_valida(&mac_ral) => (mac_ral, "ral/rah"),
+        _ => {
+            print("red intel e1000: MAC invalida en EEPROM y en RAL/RAH, no invento una\n");
+            return;
+        }
+    };
+    nic.mac = mac;
+    // Reinicio del dispositivo con interrupciones enmascaradas
+    // antes y despues: ningun IRQ de red entra en esta etapa.
+    e1000_write(&nic, 0x00D8, 0xFFFF_FFFF); // IMC: todo enmascarado
+    let _ = e1000_read(&nic, 0x00C0); // ICR: limpiar pendientes
+    e1000_write(&nic, 0x0000, e1000_read(&nic, 0x0000) | 0x0400_0000); // CTRL.RST
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 1000;
+    let mut spins: u64 = 0;
+    while e1000_read(&nic, 0x0000) & 0x0400_0000 != 0
+        && spins < 100_000_000
+        && APIC_TICKS.load(Ordering::Relaxed) < deadline
+    {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    e1000_write(&nic, 0x00D8, 0xFFFF_FFFF);
+    let _ = e1000_read(&nic, 0x00C0);
+    // Tabla multicast a cero (sin promiscuo: unicast a nuestra
+    // MAC mas broadcast) y filtro de recepcion con la MAC y
+    // su bit de valido (AV) en RAH.
+    for i in 0..128u64 {
+        e1000_write(&nic, 0x5200 + i * 4, 0);
+    }
+    e1000_write(
+        &nic,
+        0x5400,
+        mac[0] as u32 | (mac[1] as u32) << 8 | (mac[2] as u32) << 16 | (mac[3] as u32) << 24,
+    );
+    e1000_write(
+        &nic,
+        0x5404,
+        mac[4] as u32 | (mac[5] as u32) << 8 | 0x8000_0000,
+    );
+    // Enlace: SLU (levantar enlace) + ASDE (autonegociar) +
+    // FD (duplex completo), sin LRST ni gestion VLAN.
+    let ctrl = e1000_read(&nic, 0x0000);
+    e1000_write(
+        &nic,
+        0x0000,
+        (ctrl & !0x0000_0008 & !0x4000_0000) | 0x0000_0040 | 0x0000_0020 | 0x0000_0001,
+    );
+    // Anillos y buffers DMA en la arena, alineados a pagina:
+    // 32 descriptores RX y 32 TX de 16 bytes, buffers de
+    // 2048 bytes por descriptor en ambos sentidos.
+    let mark = arena_mark();
+    nic.rx_ring = arena_alloc((E1000_RX_COUNT * 16) as u64, 4096);
+    nic.tx_ring = arena_alloc((E1000_TX_COUNT * 16) as u64, 4096);
+    nic.rx_bufs = arena_alloc((E1000_RX_COUNT * E1000_BUF_SIZE) as u64, 4096);
+    nic.tx_bufs = arena_alloc((E1000_TX_COUNT * E1000_BUF_SIZE) as u64, 4096);
+    if nic.rx_ring.is_null() || nic.tx_ring.is_null() || nic.rx_bufs.is_null() || nic.tx_bufs.is_null() {
+        print("red intel e1000: sin memoria en la arena para los anillos, sin OK\n");
+        e1000_write(&nic, 0x0100, 0); // RCTL apagado
+        e1000_write(&nic, 0x0400, 0); // TCTL apagado
+        arena_rewind(mark);
+        return;
+    }
+    ptr::write_bytes(nic.rx_ring, 0, E1000_RX_COUNT * 16);
+    ptr::write_bytes(nic.tx_ring, 0, E1000_TX_COUNT * 16);
+    ptr::write_bytes(nic.rx_bufs, 0, E1000_RX_COUNT * E1000_BUF_SIZE);
+    ptr::write_bytes(nic.tx_bufs, 0, E1000_TX_COUNT * E1000_BUF_SIZE);
+    for i in 0..E1000_RX_COUNT {
+        let desc = nic.rx_ring.add(i * 16);
+        ptr::write_volatile(desc as *mut u64, nic.rx_bufs.add(i * E1000_BUF_SIZE) as u64);
+    }
+    for i in 0..E1000_TX_COUNT {
+        let desc = nic.tx_ring.add(i * 16);
+        ptr::write_volatile(desc as *mut u64, nic.tx_bufs.add(i * E1000_BUF_SIZE) as u64);
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // Recepcion: base, longitud, cabeza 0 y cola en el ultimo
+    // descriptor (todo el anillo disponible para el hardware).
+    e1000_write(&nic, 0x2800, nic.rx_ring as u64 as u32); // RDBAL
+    e1000_write(&nic, 0x2804, (nic.rx_ring as u64 >> 32) as u32); // RDBAH
+    e1000_write(&nic, 0x2808, (E1000_RX_COUNT * 16) as u32); // RDLEN
+    e1000_write(&nic, 0x2810, 0); // RDH
+    e1000_write(&nic, 0x2818, (E1000_RX_COUNT - 1) as u32); // RDT
+    e1000_write(&nic, 0x2820, 0); // RDTR: sin retardo de IRQ
+    e1000_write(&nic, 0x282C, 0); // RADV
+    // Transmision: base, longitud, cabeza y cola en 0.
+    e1000_write(&nic, 0x3800, nic.tx_ring as u64 as u32); // TDBAL
+    e1000_write(&nic, 0x3804, (nic.tx_ring as u64 >> 32) as u32); // TDBAH
+    e1000_write(&nic, 0x3808, (E1000_TX_COUNT * 16) as u32); // TDLEN
+    e1000_write(&nic, 0x3810, 0); // TDH
+    e1000_write(&nic, 0x3818, 0); // TDT
+    e1000_write(&nic, 0x3820, 0); // TIDV
+    e1000_write(&nic, 0x382C, 0); // TADV
+    // RCTL: EN + BAM (aceptar broadcast) + buffers de 2048
+    // (BSIZE=00) + SECRC (recortar el FCS al entregar).
+    e1000_write(&nic, 0x0100, 0x0000_0002 | 0x0000_8000 | 0x0400_0000);
+    // TIPG clasico y TCTL: EN + PSP (relleno a trama minima)
+    // + CT=15 + COLD=0x40 (duplex completo).
+    e1000_write(&nic, 0x0410, 0x0060_200A);
+    e1000_write(&nic, 0x0400, 0x0000_0002 | 0x0000_0008 | (15 << 4) | (0x40 << 12));
+    // Esperar enlace (STATUS.LU) con plazo: sin enlace no hay
+    // prueba que valga y se declara como tal.
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
+    let mut spins: u64 = 0;
+    let mut status = e1000_read(&nic, 0x0008);
+    while status & 0x0000_0002 == 0
+        && spins < 500_000_000
+        && APIC_TICKS.load(Ordering::Relaxed) < deadline
+    {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+        status = e1000_read(&nic, 0x0008);
+    }
+    let enlace = status & 0x0000_0002 != 0;
+    let velocidad = match (status >> 6) & 0x3 {
+        0 => 10,
+        1 => 100,
+        _ => 1000,
+    };
+    print("red intel e1000 pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" dispositivo ");
+    print_hex(nic.device_id as u64, 4);
+    print(" mmio ");
+    print_hex(mmio, 8);
+    print(" mac ");
+    print_mac(&mac);
+    print(" fuente ");
+    print(mac_fuente);
+    if let Some(m) = mac_eeprom {
+        print(" eeprom coincide ");
+        print(if m == mac_ral { "si" } else { "no" });
+    }
+    print(" enlace ");
+    print(if enlace { "si" } else { "no" });
+    print(" velocidad Mb/s ");
+    print_u64(velocidad);
+    print(" anillos rx ");
+    print_u64(E1000_RX_COUNT as u64);
+    print(" tx ");
+    print_u64(E1000_TX_COUNT as u64);
+    print(" estado ");
+    print_hex(status as u64, 8);
+    print("\n");
+    // ARP broadcast por el gateway 10.0.2.2 de la red de
+    // usuario de QEMU desde 10.0.2.15, misma pregunta que la
+    // etapa 10a sobre virtio-net, ahora por el anillo TX e1000.
+    let mut arp_ok = false;
+    let mut gateway_mac = [0u8; 6];
+    if enlace {
+        let f = nic.tx_bufs.add(nic.tx_cur * E1000_BUF_SIZE);
+        for i in 0..60usize {
+            ptr::write_volatile(f.add(i), 0);
+        }
+        for i in 0..6 {
+            ptr::write_volatile(f.add(i), 0xFF);
+            ptr::write_volatile(f.add(6 + i), mac[i]);
+            ptr::write_volatile(f.add(22 + i), mac[i]);
+        }
+        ptr::write_volatile(f.add(12), 0x08);
+        ptr::write_volatile(f.add(13), 0x06); // ethertype ARP
+        ptr::write_volatile(f.add(15), 1); // htype Ethernet
+        ptr::write_volatile(f.add(16), 0x08); // ptype IPv4
+        ptr::write_volatile(f.add(18), 6); // hlen
+        ptr::write_volatile(f.add(19), 4); // plen
+        ptr::write_volatile(f.add(21), 1); // oper solicitud
+        for (i, b) in [10u8, 0, 2, 15].iter().enumerate() {
+            ptr::write_volatile(f.add(28 + i), *b);
+        }
+        for (i, b) in [10u8, 0, 2, 2].iter().enumerate() {
+            ptr::write_volatile(f.add(38 + i), *b);
+        }
+        let tx_idx = e1000_tx_send(&mut nic, 60);
+        print("e1000 arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx descriptor ");
+        print_u64(tx_idx.unwrap_or(999) as u64);
+        print(if tx_idx.is_some() { " dd si\n" } else { " dd no\n" });
+        let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
+        while tx_idx.is_some() {
+            match e1000_rx_poll(&mut nic, deadline) {
+                Some((r, len, idx)) => {
+                    let mut rmac = [0u8; 6];
+                    let mut smac = [0u8; 6];
+                    let mut sender = [0u8; 6];
+                    let mut tmac = [0u8; 6];
+                    if len >= 42 {
+                        for i in 0..6 {
+                            rmac[i] = ptr::read_volatile(r.add(i));
+                            smac[i] = ptr::read_volatile(r.add(6 + i));
+                            sender[i] = ptr::read_volatile(r.add(22 + i));
+                            tmac[i] = ptr::read_volatile(r.add(32 + i));
+                        }
+                    }
+                    let sip = if len >= 42 {
+                        [
+                            ptr::read_volatile(r.add(28)),
+                            ptr::read_volatile(r.add(29)),
+                            ptr::read_volatile(r.add(30)),
+                            ptr::read_volatile(r.add(31)),
+                        ]
+                    } else {
+                        [0; 4]
+                    };
+                    let tip = if len >= 42 {
+                        [
+                            ptr::read_volatile(r.add(38)),
+                            ptr::read_volatile(r.add(39)),
+                            ptr::read_volatile(r.add(40)),
+                            ptr::read_volatile(r.add(41)),
+                        ]
+                    } else {
+                        [0; 4]
+                    };
+                    let es_arp = len >= 42
+                        && ptr::read_volatile(r.add(12)) == 0x08
+                        && ptr::read_volatile(r.add(13)) == 0x06
+                        && ptr::read_volatile(r.add(21)) == 2;
+                    if es_arp {
+                        print("e1000 arp respuesta: ");
+                        print_ip(&sip);
+                        print(" esta en ");
+                        print_mac(&smac);
+                        print(", rx bytes ");
+                        print_u64(len as u64);
+                        print(" descriptor ");
+                        print_u64(idx as u64);
+                        print("\n");
+                        gateway_mac = smac;
+                        arp_ok = rmac == mac
+                            && tmac == mac
+                            && sender == smac
+                            && sip == [10, 0, 2, 2]
+                            && tip == [10, 0, 2, 15];
+                    }
+                    e1000_rx_release(&mut nic, idx);
+                    if es_arp {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if !arp_ok {
+            print("red intel e1000: la respuesta ARP no verifico, sin OK\n");
+        }
+    }
+    // Ping IPv4/ICMP al gateway con la MAC aprendida por ARP,
+    // reusando el checksum propio de la pila existente.
+    let mut icmp_ok = false;
+    if arp_ok {
+        let payload: &[u8; 32] = b"CHASEOS-E1000-ICMP-123456789012X";
+        let f = nic.tx_bufs.add(nic.tx_cur * E1000_BUF_SIZE);
+        for i in 0..74usize {
+            ptr::write_volatile(f.add(i), 0);
+        }
+        for i in 0..6 {
+            ptr::write_volatile(f.add(i), gateway_mac[i]);
+            ptr::write_volatile(f.add(6 + i), mac[i]);
+        }
+        ptr::write_volatile(f.add(12), 0x08);
+        ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+        let ip = f.add(14);
+        ptr::write_volatile(ip, 0x45);
+        ptr::write_volatile(ip.add(3), 60); // longitud total IP
+        ptr::write_volatile(ip.add(4), 0x43); // id "CH"
+        ptr::write_volatile(ip.add(5), 0x48);
+        ptr::write_volatile(ip.add(6), 0x40); // DF
+        ptr::write_volatile(ip.add(8), 64); // TTL
+        ptr::write_volatile(ip.add(9), 1); // ICMP
+        for (i, b) in [10u8, 0, 2, 15].iter().enumerate() {
+            ptr::write_volatile(ip.add(12 + i), *b);
+        }
+        for (i, b) in [10u8, 0, 2, 2].iter().enumerate() {
+            ptr::write_volatile(ip.add(16 + i), *b);
+        }
+        let ip_csum = ip_checksum(ip, 20);
+        ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+        ptr::write_volatile(ip.add(11), ip_csum as u8);
+        let icmp = ip.add(20);
+        ptr::write_volatile(icmp, 8); // echo request
+        ptr::write_volatile(icmp.add(4), 0x43); // identificador
+        ptr::write_volatile(icmp.add(5), 0x48);
+        ptr::write_volatile(icmp.add(7), 1); // secuencia 1
+        for i in 0..32usize {
+            ptr::write_volatile(icmp.add(8 + i), payload[i]);
+        }
+        let icmp_csum = ip_checksum(icmp, 40);
+        ptr::write_volatile(icmp.add(2), (icmp_csum >> 8) as u8);
+        ptr::write_volatile(icmp.add(3), icmp_csum as u8);
+        let tx_idx = e1000_tx_send(&mut nic, 74);
+        print("e1000 icmp echo enviado a 10.0.2.2, tx descriptor ");
+        print_u64(tx_idx.unwrap_or(999) as u64);
+        print(if tx_idx.is_some() { " dd si\n" } else { " dd no\n" });
+        let deadline = APIC_TICKS.load(Ordering::Relaxed) + 3000;
+        while tx_idx.is_some() {
+            match e1000_rx_poll(&mut nic, deadline) {
+                Some((r, len, idx)) => {
+                    let es_icmp = len >= 74
+                        && ptr::read_volatile(r.add(12)) == 0x08
+                        && ptr::read_volatile(r.add(13)) == 0x00
+                        && ptr::read_volatile(r.add(14 + 9)) == 1
+                        && ptr::read_volatile(r.add(14 + 20)) == 0;
+                    if es_icmp {
+                        let mut rmac = [0u8; 6];
+                        let mut smac = [0u8; 6];
+                        for i in 0..6 {
+                            rmac[i] = ptr::read_volatile(r.add(i));
+                            smac[i] = ptr::read_volatile(r.add(6 + i));
+                        }
+                        let sip = [
+                            ptr::read_volatile(r.add(14 + 12)),
+                            ptr::read_volatile(r.add(14 + 13)),
+                            ptr::read_volatile(r.add(14 + 14)),
+                            ptr::read_volatile(r.add(14 + 15)),
+                        ];
+                        let tip = [
+                            ptr::read_volatile(r.add(14 + 16)),
+                            ptr::read_volatile(r.add(14 + 17)),
+                            ptr::read_volatile(r.add(14 + 18)),
+                            ptr::read_volatile(r.add(14 + 19)),
+                        ];
+                        let mut payload_ok = true;
+                        for i in 0..32usize {
+                            if ptr::read_volatile(r.add(14 + 20 + 8 + i)) != payload[i] {
+                                payload_ok = false;
+                            }
+                        }
+                        print("e1000 icmp echo respuesta de ");
+                        print_ip(&sip);
+                        print(", rx bytes ");
+                        print_u64(len as u64);
+                        print(" descriptor ");
+                        print_u64(idx as u64);
+                        print("\n");
+                        icmp_ok = rmac == mac
+                            && smac == gateway_mac
+                            && sip == [10, 0, 2, 2]
+                            && tip == [10, 0, 2, 15]
+                            && ptr::read_volatile(r.add(14 + 20 + 4)) == 0x43
+                            && ptr::read_volatile(r.add(14 + 20 + 5)) == 0x48
+                            && ptr::read_volatile(r.add(14 + 20 + 7)) == 1
+                            && payload_ok
+                            && ip_checksum(r.add(14), 20) == 0
+                            && ip_checksum(r.add(14 + 20), 40) == 0;
+                    }
+                    e1000_rx_release(&mut nic, idx);
+                    if es_icmp {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if !icmp_ok {
+            print("red intel e1000: el echo ICMP no verifico, sin OK\n");
+        }
+    }
+    // Apagar RX/TX y reiniciar antes de devolver los anillos a
+    // la arena: ningun DMA debe apuntar a memoria reutilizada.
+    e1000_write(&nic, 0x0100, 0);
+    e1000_write(&nic, 0x0400, 0);
+    e1000_write(&nic, 0x00D8, 0xFFFF_FFFF);
+    e1000_write(&nic, 0x0000, e1000_read(&nic, 0x0000) | 0x0400_0000);
+    arena_rewind(mark);
+    if enlace && arp_ok && icmp_ok {
+        serial_write("CHASEOS_RUST_E1000_OK\n");
+    } else {
+        print("red intel e1000: alguna verificacion no paso, sin OK\n");
+    }
+}
+
 // ---------------- audio AC'97 basico (etapa 11b, M-416) ----------------
 // Prioridad de Lucas: pantalla, teclado/raton, discos, red y
 // audio/microfono basicos, sin impresora. El AC'97 de QEMU
@@ -10230,6 +10858,7 @@ unsafe fn report_init() {
     print("  disco SATA/AHCI ............. comando ahci (solo lectura, M-442)\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)\n");
+    print("  red intel e1000/e1000e ...... comando e1000 (MAC + anillos RX/TX + ARP + ping)\n");
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
     print("  usb xhci .................... comando usb (enumeracion EP0)\n");
     print("  syscall int 0x80 ............ comando syscall (escribir/ticks/version)\n");
@@ -10258,7 +10887,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
     print("siguientes: TLS, escritura FAT con diario, informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
@@ -10362,6 +10991,7 @@ unsafe fn print_help() {
     print("  nvme      disco NVMe fisico solo lectura: Identify y bloque 0\n");
     print("  ahci      disco SATA/AHCI solo lectura: IDENTIFY y sector 0\n");
     print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
+    print("  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -10436,6 +11066,8 @@ unsafe fn execute(line: &[u8]) {
         report_fat();
     } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") || eq(cmd, "tcp") {
         report_net();
+    } else if eq(cmd, "e1000") || eq(cmd, "e1000e") || eq(cmd, "intel") {
+        report_e1000();
     } else if eq(cmd, "tareas") {
         run_tasks();
     } else if eq(cmd, "gdt") {
