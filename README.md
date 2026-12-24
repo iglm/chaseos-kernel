@@ -328,9 +328,27 @@ con auxiliares según el equipo.
   honestos: siguen corriendo de a uno, comparten las dos
   páginas USER y no hay planificador ni mapa propio por
   proceso todavía.
+- **Esperar proceso con plazo** (etapa 12j, M-428, marcador
+  `CHASEOS_RUST_USER_WAIT_OK`): la llamada `8` espera a un
+  pid hasta un plazo en ticks (0..=10000) y devuelve su
+  código de salida si ya terminó o termina dentro del
+  plazo; si el plazo vence y sigue corriendo devuelve
+  `-110`, un pid que no existe devuelve `-3` y pid `0` o
+  plazo mayor de 10000 devuelve `-22`. La espera duerme con
+  `hlt` revisando la tabla en cada tick, sin quemar CPU.
+  El programa de anillo 3 se espera a sí mismo con plazo de
+  30 ticks y exige el `-110` sin colgarse, prueba `-3` y
+  `-22`, y sale 42 con 18 llamadas y versión `0x000C000A`;
+  después el núcleo espera a los tres procesos terminados
+  y recoge 42/139/132 por la misma llamada. Límite honesto:
+  hoy corre un solo proceso a la vez, así que el único
+  corriendo que se puede esperar es uno mismo y vence el
+  plazo; cuando haya planificador, esta misma llamada verá
+  terminar a otro mientras espera. Sigue sin Wi-Fi en el
+  kernel propio; ChaseOS Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12i-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12j-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -362,7 +380,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12i), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12j), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
@@ -371,7 +389,8 @@ audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), puerta syscall `int 0x80` con un primer
 programa en anillo 3 con punteros validados contra su rango,
 páginas W^X, identidad de proceso con pid y tabla y
-consulta de estado por la llamada 7 (etapa 12i), pero sin
+consulta de estado por la llamada 7 y espera con plazo por
+la llamada 8 (etapa 12j), pero sin
 planificador ni mapa propio por proceso
 todavía: el
 binario Go de Chase aún no corre

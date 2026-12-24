@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12i (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12j (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -67,7 +67,9 @@
 //! identidad de proceso (etapa 12h, M-425): pid creciente nunca
 //! reusado y tabla del nucleo, y estado de proceso como llamada
 //! (etapa 12i, M-426): la llamada 7 consulta un pid y devuelve
-//! estado y salida empaquetados, precursor de esperar hijos.
+//! estado y salida empaquetados, y esperar proceso con plazo
+//! (etapa 12j, M-428): la llamada 8 espera a que un pid termine
+//! hasta un plazo en ticks y devuelve su codigo de salida.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -1663,7 +1665,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0009 (etapa 12, revision 9).
+//   3 version: devuelve 0x000C000A (etapa 12, revision 10).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1679,9 +1681,17 @@ unsafe fn idt_init() {
 //     devuelve (estado << 32) | salida, con estado 1 corriendo
 //     y 2 terminado. Pid 0 devuelve -22 y un pid que no existe
 //     o cuyo hueco ya se reciclo devuelve -3 (no existe ese
-//     proceso), nunca un estado inventado. Es el precursor de
-//     esperar hijos: Chase como init podra preguntar como
-//     termino cada proceso; todavia no bloquea esperando.
+//     proceso), nunca un estado inventado.
+//   8 esperar: rdi = pid, rsi = plazo en ticks (0..=10000,
+//     etapa 12j, M-428); devuelve el codigo de salida si el
+//     proceso ya termino o termina dentro del plazo, -110 si
+//     el plazo vence y sigue corriendo, -3 si no existe y
+//     -22 si el pid es 0 o el plazo pasa de 10000. Espera con
+//     hlt revisando la tabla en cada tick, sin quemar CPU.
+//     Limite honesto: hoy corre un solo proceso a la vez, asi
+//     que el unico corriendo que se puede esperar es uno
+//     mismo y vence el plazo; cuando haya planificador, esta
+//     misma llamada vera terminar a otro mientras espera.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1690,7 +1700,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0009;
+const SYSCALL_VERSION: u64 = 0x000C_000A;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1863,6 +1873,53 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 None => (-3i64) as u64,
             }
         }
+        // 8 esperar (etapa 12j, M-428): esperar a un pid con
+        // plazo en ticks. Ya terminado devuelve su salida de
+        // una; corriendo espera con hlt (interrupciones
+        // encendidas, como dormir) revisando la ficha en cada
+        // tick hasta que termine o venza el plazo (-110). Sin
+        // temporizador APIC no se finge la espera: -38, salvo
+        // plazo 0, que es sondeo inmediato y no necesita reloj.
+        8 => {
+            if arg1 == 0 || arg2 > 10_000 {
+                return (-22i64) as u64;
+            }
+            match proc_info(arg1) {
+                None => return (-3i64) as u64,
+                Some((2, exit, _calls)) => return exit,
+                Some(_) => {}
+            }
+            if arg2 == 0 {
+                return (-110i64) as u64;
+            }
+            if !APIC_OK.load(Ordering::Relaxed) {
+                return (-38i64) as u64;
+            }
+            let target = APIC_TICKS.load(Ordering::Relaxed) + arg2;
+            let mut result = (-110i64) as u64;
+            unsafe {
+                asm!("sti", options(nomem, nostack));
+                loop {
+                    match proc_info(arg1) {
+                        Some((2, exit, _calls)) => {
+                            result = exit;
+                            break;
+                        }
+                        None => {
+                            result = (-3i64) as u64;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                    if APIC_TICKS.load(Ordering::Relaxed) >= target {
+                        break;
+                    }
+                    asm!("hlt", options(nomem, nostack));
+                }
+                asm!("cli", options(nomem, nostack));
+            }
+            result
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -1986,6 +2043,16 @@ unsafe fn report_syscall() {
     print("syscall estado pid inventado devolvio ");
     print_i64(state_missing as i64);
     print("\n");
+    // Etapa 12j (M-428): esperar pid 0 es -22 y un pid
+    // inventado es -3; la espera real la verifica `usuario`.
+    let wait_zero = syscall(8, 0, 10);
+    print("syscall esperar pid 0 devolvio ");
+    print_i64(wait_zero as i64);
+    print("\n");
+    let wait_missing = syscall(8, 999_999, 10);
+    print("syscall esperar pid inventado devolvio ");
+    print_i64(wait_missing as i64);
+    print("\n");
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     print("syscall llamadas contadas ");
     print_u64(before);
@@ -2001,7 +2068,9 @@ unsafe fn report_syscall() {
         && kernel_pid == 0
         && state_zero as i64 == -22
         && state_missing as i64 == -3
-        && after == before + 10
+        && wait_zero as i64 == -22
+        && wait_missing as i64 == -3
+        && after == before + 12
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -2062,7 +2131,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0009",
+    "cmp rax, 0x000c000a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2165,6 +2234,30 @@ global_asm!(
     "jne 3f",
     "mov rax, 7",
     "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    // Etapa 12j (M-428): esperarse a si mismo con plazo de
+    // 30 ticks debe vencer con -110 (sigue corriendo: es el
+    // unico proceso, todavia sin planificador) sin colgar, y
+    // esperar un pid inventado o el 0 devuelve -3 y -22.
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov rdi, [rcx + 4120]",
+    "mov rsi, 30",
+    "mov rax, 8",
+    "int 0x80",
+    "cmp rax, -110",
+    "jne 3f",
+    "mov rax, 8",
+    "mov rdi, 999999",
+    "mov rsi, 10",
+    "int 0x80",
+    "cmp rax, -3",
+    "jne 3f",
+    "mov rax, 8",
+    "xor rdi, rdi",
+    "mov rsi, 10",
     "int 0x80",
     "cmp rax, -22",
     "jne 3f",
@@ -2476,7 +2569,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 15 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 18 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -2585,12 +2678,12 @@ unsafe fn report_user() {
     }
     // Etapa 12h (M-425): la tabla debe contar los tres
     // procesos con pids crecientes sin reusar, todos
-    // terminados, salidas 42/139/132 y llamadas 15/0/0 (los
+    // terminados, salidas 42/139/132 y llamadas 18/0/0 (los
     // que murieron por excepcion no alcanzaron a llamar).
     print("usuario tabla de procesos (pid estado salida llamadas):\n");
     let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
     for (pid, want_exit, want_calls) in
-        [(pid_normal, 42u64, 15u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+        [(pid_normal, 42u64, 18u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
     {
         match proc_info(pid) {
             Some((state, exit, calls)) => {
@@ -2641,6 +2734,33 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_STATE_OK\n");
     } else {
         print("usuario estado: la llamada 7 no verifico, sin OK\n");
+    }
+    // Etapa 12j (M-428): esperar desde el nucleo a los tres
+    // ya terminados devuelve su salida de una (42/139/132),
+    // un pid inventado devuelve -3 y un plazo invalido -22.
+    // El programa normal ya probo desde anillo 3 esperarse a
+    // si mismo: plazo vencido -110 sin colgar, -3 y -22.
+    let mut wait_ok = true;
+    for (pid, want_exit) in [(pid_normal, 42u64), (pid_fault, 139), (pid_ud, 132)] {
+        let waited = syscall(8, pid, 0);
+        print("usuario esperar pid ");
+        print_u64(pid);
+        print(" devolvio salida ");
+        print_u64(waited);
+        print("\n");
+        if waited != want_exit {
+            wait_ok = false;
+        }
+    }
+    if syscall(8, 999_999, 10) as i64 != -3
+        || syscall(8, pid_normal, 10_001) as i64 != -22
+    {
+        wait_ok = false;
+    }
+    if wait_ok && state_ok && pid_ok {
+        serial_write("CHASEOS_RUST_USER_WAIT_OK\n");
+    } else {
+        print("usuario esperar: la llamada 8 no verifico, sin OK\n");
     }
 }
 
@@ -6028,7 +6148,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12i: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12j: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

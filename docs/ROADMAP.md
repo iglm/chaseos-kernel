@@ -170,9 +170,21 @@ aplique, prueba en hardware real declarada como tal.
    `0x000C0009`, `CHASEOS_RUST_USER_STATE_OK` en QEMU
    (evidencia `evidencia/prueba-qemu-etapa12i-2026-12-24.log`).
    Es el precursor de esperar hijos; todavia no bloquea
-   esperando. Falta: mapa propio por proceso y
-   planificador preemptivo sobre estos ticks, este dormir
-   y esta tabla.
+   esperando. ✅ Etapa 12j (2026-12-24, M-428): esperar
+   proceso con plazo — la llamada 8 espera a un pid hasta
+   un plazo en ticks (0..=10000) con hlt revisando la tabla
+   en cada tick y devuelve su codigo de salida; plazo
+   vencido con el proceso corriendo devuelve -110, pid que
+   no existe -3, pid 0 o plazo invalido -22. El programa de
+   anillo 3 se espera a si mismo 30 ticks y exige -110 sin
+   colgarse, sale 42 con 18 llamadas, version 0x000C000A, y
+   el nucleo recoge 42/139/132 esperando a los tres
+   terminados, CHASEOS_RUST_USER_WAIT_OK en QEMU (evidencia
+   evidencia/prueba-qemu-etapa12j-2026-12-24.log). Limite:
+   corre uno a la vez, asi que esperar a otro terminando
+   recien se vera con planificador. Falta: mapa propio por
+   proceso y planificador preemptivo sobre estos ticks,
+   este dormir, esta tabla y esta espera.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
