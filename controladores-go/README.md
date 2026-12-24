@@ -17,3 +17,16 @@ Uso: `go test -race ./... && go run .`
 Estado: prototipo verificado con pruebas; el catálogo firmado real
 con lo básico (virtio, HID, AHCI/NVMe, WiFi por familias) es el
 siguiente paso, cada controlador probado en destino.
+
+Seguridad del manifiesto (auditoría Gemini 2026-12-23, A1/M6):
+la forma canónica firmada es JSON v2 con todos los campos de
+seguridad, incluidos `redistributable` y `firmware_blob`;
+alterarlos tras firmar rompe la firma Ed25519 (antes quedaban
+fuera y se podían voltear sin invalidarla). Las firmas de la
+forma v1 ya no valen: hay que re-firmar el catálogo. Un blob de
+firmware solo pasa la puerta de licencias con licencia nombrada
+`LicenseRef-*` (p. ej. la entrada WHENCE de linux-firmware) y
+redistribución permitida. La ruta completa de carga es
+`BuildPlanVerified`, que verifica huella y firma antes de
+planificar; el emparejamiento de IDs es insensible a mayúsculas
+y la clase del manifiesto debe coincidir con la del dispositivo.

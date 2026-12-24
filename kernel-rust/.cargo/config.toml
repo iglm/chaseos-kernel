@@ -1,2 +1,10 @@
 [build]
 target = "x86_64-unknown-uefi"
+# M6 (auditoria Gemini 2026-12-23): el kernel no usa coma
+# flotante ni SSE; desactivarlos evita que el compilador emita
+# instrucciones SIMD que exigen alineacion y estado FXSAVE que
+# el kernel aun no guarda en interrupciones. La zona roja ya
+# viene desactivada en el target UEFI (ABI Win64 no la tiene).
+rustflags = [
+  "-C", "target-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2",
+]

@@ -1,0 +1,4 @@
+# Artefactos de compilacion y ESP de prueba: la evidencia
+# versionada vive en evidencia/, no en target/.
+kernel-rust/target/
+kernel-rust/esp/

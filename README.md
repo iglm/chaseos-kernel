@@ -11,21 +11,39 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **15.360
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **19.456
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
   PS/2, asignador de memoria, **GDT propia** instalada con
-  `lgdt` (código `0x08`, datos `0x10`, etapa 5, M-389), IDT
-  propia probada con `int3` sobre esa GDT y **temporizador
-  local APIC periódico por interrupción** (vector 32, `sti`,
-  etapa 6, M-390: en QEMU los ticks subieron 9665 → 9668
-  durante el comando `temporizador`, ~1 kHz sin calibrar),
-  reloj RTC, escaneo PCI, CPUID, tareas cooperativas y terminal
-  `chase>` con Chase como init.
+  `lgdt` (código `0x08`, datos `0x10`, etapa 5, M-389) con
+  **TSS y pila IST1 para #DF** (selector `0x18`), IDT propia
+  con **manejadores de excepción 0..31** que cuentan el fallo
+  por serial (comando `fallo` dispara #UD y se ve el vector 6,
+  sin triple fault silencioso) y **temporizador local APIC
+  periódico por interrupción** (vector 32, etapa 6, M-390),
+  calibrado contra el PIT al arrancar (~100 Hz) y contra el RTC
+  con el comando `calibrar` (etapa 7, M-395: en QEMU la segunda
+  medición dio 995 ticks/s tras fijar 1000 Hz). La terminal
+  duerme con `hlt` entre ticks en vez de girar sondeando puertos.
+- Blindaje de la auditoría Gemini 2026-12-23 (M-394, hallazgos
+  C1–C4, A1, A6, M5, M6): stubs de interrupción con alineación
+  de 16 bytes y *shadow space* Win64 de 32 bytes, PIC 8259A
+  enmascarado antes de `sti`, mapa de memoria UEFI dinámico con
+  `AllocatePool` (sin techo de 32 KiB), contadores `AtomicU64`,
+  arena con aritmética comprobada y rebobinado, escaneo PCI
+  completo (buses 0..=255 y funciones), serial/RTC con esperas
+  acotadas y lectura BCD/binario, comprobación CPUID de APIC,
+  SSE desactivado en el kernel y CI en GitHub Actions que
+  compila, arranca en QEMU y corre las pruebas Go con `-race`.
+  En `controladores-go`, la firma Ed25519 cubre ahora **todos**
+  los campos de seguridad del manifiesto (JSON canónico v2,
+  incluidos `redistributable` y `firmware_blob`): las firmas
+  viejas quedan inválidas a propósito y el catálogo debe
+  re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa6-2026-12-23.log`.
+  `evidencia/prueba-qemu-etapa7-2026-12-23.log`.
 
 ## Arquitectura híbrida
 

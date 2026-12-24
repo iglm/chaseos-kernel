@@ -1,0 +1,30 @@
+name: CI
+# Parche 4 de la auditoria Gemini 2026-12-23 (M6): sin CI, un
+# commit podia romper el kernel o los controladores sin que
+# nadie lo notara. Este flujo compila el kernel UEFI, lo arranca
+# en QEMU/OVMF con la prueba real de la casa y corre las pruebas
+# Go con detector de carreras.
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  kernel-y-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Instalar QEMU y OVMF
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Compilar kernel Rust UEFI (cero crates)
+        run: cd kernel-rust && cargo build --release
+      - name: Arrancar en QEMU y verificar terminal real
+        run: sh scripts/probar-qemu.sh
+      - name: Controladores Go (pruebas con -race y vet)
+        run: cd controladores-go && go test -race ./... && go vet ./...
+      - name: Chase init Go (compila y vet)
+        run: cd chase-init-go && go build ./... && go vet ./...

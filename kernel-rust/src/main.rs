@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 6 (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 7 (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -14,8 +14,9 @@
 //! asignador bump sobre RAM convencional, GDT propia instalada
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
 //! int3, temporizador local APIC periodico por interrupcion
-//! (vector 32, etapa 6) y tareas cooperativas (la preempcion
-//! llega cuando el planificador use esos ticks).
+//! (vector 32, etapa 6) calibrado contra el RTC a 1000 Hz
+//! (etapa 7, comando `calibrar`) y tareas cooperativas (la
+//! preempcion llega cuando el planificador use esos ticks).
 //!
 //! Limites honestos: sin paginacion propia, sin disco/red/Wi-Fi,
 //! sin sistema de archivos, sin procesos de usuario. Marcadores
@@ -28,6 +29,7 @@ use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type EfiStatus = usize;
 type EfiHandle = *mut c_void;
@@ -56,6 +58,9 @@ type EfiExitBootServices = unsafe extern "efiapi" fn(EfiHandle, usize) -> EfiSta
 type EfiLocateProtocol =
     unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus;
 type EfiResetSystem = unsafe extern "efiapi" fn(usize, EfiStatus, usize, *mut c_void) -> !;
+type EfiAllocatePool = unsafe extern "efiapi" fn(usize, usize, *mut *mut c_void) -> EfiStatus;
+type EfiFreePool = unsafe extern "efiapi" fn(*mut c_void) -> EfiStatus;
+const EFI_BUFFER_TOO_SMALL: EfiStatus = 0x8000_0000_0000_0005;
 
 #[repr(C)]
 struct Guid {
@@ -80,8 +85,8 @@ struct BootServices {
     allocate_pages: *const c_void,
     free_pages: *const c_void,
     get_memory_map: EfiGetMemoryMap,
-    allocate_pool: *const c_void,
-    free_pool: *const c_void,
+    allocate_pool: EfiAllocatePool,
+    free_pool: EfiFreePool,
     create_event: *const c_void,
     set_timer: *const c_void,
     wait_for_event: *const c_void,
@@ -132,7 +137,7 @@ struct RuntimeServices {
 }
 
 #[repr(C)]
-struct SystemTable {
+pub struct SystemTable {
     hdr: TableHeader,
     firmware_vendor: *const u16,
     firmware_revision: u32,
@@ -212,8 +217,44 @@ unsafe fn serial_init() {
 }
 
 unsafe fn serial_putc(byte: u8) {
-    while inb(COM1 + 5) & 0x20 == 0 {}
+    // M5: espera acotada. Sin UART fisico (o con el transmisor
+    // trabado) el kernel no debe colgarse para siempre en un byte.
+    let mut spins: u32 = 0;
+    while inb(COM1 + 5) & 0x20 == 0 {
+        spins += 1;
+        if spins >= 100_000 {
+            return; // byte descartado, el sistema sigue vivo
+        }
+    }
     outb(COM1, byte);
+}
+
+unsafe fn serial_u64(mut value: u64) {
+    if value == 0 {
+        serial_write("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 0;
+    while value > 0 {
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        serial_putc(buf[i]);
+    }
+}
+
+unsafe fn serial_hex(value: u64) {
+    serial_write("0x");
+    let mut shift = 60i32;
+    while shift >= 0 {
+        let nibble = ((value >> shift) & 0xF) as u8;
+        serial_putc(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 });
+        shift -= 4;
+    }
 }
 
 unsafe fn serial_write(text: &str) {
@@ -443,12 +484,43 @@ static mut USABLE_PAGES: u64 = 0;
 static mut LARGEST_PAGES: u64 = 0;
 
 unsafe fn arena_alloc(size: u64, align: u64) -> *mut u8 {
-    let start = (ARENA_BASE + ARENA_USED + align - 1) & !(align - 1);
-    if start + size > ARENA_BASE + ARENA_SIZE {
+    // A6: aritmetica comprobada; un desbordamiento nunca debe
+    // entregar un puntero fuera de la arena.
+    if size == 0 || align == 0 || !align.is_power_of_two() {
         return ptr::null_mut();
     }
-    ARENA_USED = start + size - ARENA_BASE;
+    let end = match ARENA_BASE.checked_add(ARENA_SIZE) {
+        Some(v) => v,
+        None => return ptr::null_mut(),
+    };
+    let cur = match ARENA_BASE.checked_add(ARENA_USED) {
+        Some(v) => v,
+        None => return ptr::null_mut(),
+    };
+    let start = match cur.checked_add(align - 1) {
+        Some(v) => v & !(align - 1),
+        None => return ptr::null_mut(),
+    };
+    let next = match start.checked_add(size) {
+        Some(v) if v <= end => v,
+        _ => return ptr::null_mut(),
+    };
+    ARENA_USED = next - ARENA_BASE;
     start as *mut u8
+}
+
+// Marca/rebobinado del asignador bump: quien reserva temporal
+// (la prueba de 1 MiB) devuelve la arena a su marca, sin fugar
+// memoria en cada ejecucion. Solo vale si nadie retiene punteros
+// a lo reservado despues de la marca.
+unsafe fn arena_mark() -> u64 {
+    ARENA_USED
+}
+
+unsafe fn arena_rewind(mark: u64) {
+    if mark <= ARENA_USED {
+        ARENA_USED = mark;
+    }
 }
 
 unsafe fn report_memory() {
@@ -467,6 +539,7 @@ unsafe fn report_memory() {
 
 unsafe fn test_allocator() {
     let size: u64 = 1024 * 1024;
+    let mark = arena_mark();
     let mem = arena_alloc(size, 4096);
     if mem.is_null() {
         print("asignador: sin memoria en la arena\n");
@@ -486,6 +559,7 @@ unsafe fn test_allocator() {
         }
         i += 1;
     }
+    arena_rewind(mark); // la prueba no fuga 1 MiB por ejecucion
     if ok {
         print("asignador: 1 MiB reservado, patron verificado byte a byte: OK\n");
         serial_write("CHASEOS_RUST_ALLOC_OK\n");
@@ -509,11 +583,59 @@ struct GdtPointer {
     base: u64,
 }
 
-static mut GDT: [u64; 3] = [
+// C2: la GDT crece con un descriptor TSS de 16 bytes (entradas
+// 3 y 4, selector 0x18). El TSS aporta la pila IST1 que usa la
+// puerta de #DF (vector 8): si la pila normal se desborda, el
+// doble fallo aterriza en una pila sana y puede contarse por
+// serial en vez de triple fault y reinicio silencioso.
+static mut GDT: [u64; 5] = [
     0x0000_0000_0000_0000, // nulo, obligatorio
     0x00AF_9A00_0000_FFFF, // codigo: presente, anillo 0, 64 bits (L=1)
     0x00CF_9200_0000_FFFF, // datos: presente, anillo 0, lectura/escritura
+    0,                     // TSS parte baja, se rellena en gdt_init
+    0,                     // TSS parte alta (base >> 32)
 ];
+
+#[repr(C, packed)]
+struct Tss {
+    reserved0: u32,
+    rsp0: u64,
+    rsp1: u64,
+    rsp2: u64,
+    reserved1: u64,
+    ist1: u64,
+    ist2: u64,
+    ist3: u64,
+    ist4: u64,
+    ist5: u64,
+    ist6: u64,
+    ist7: u64,
+    reserved2: u64,
+    reserved3: u16,
+    iomap_base: u16,
+}
+
+#[repr(align(16))]
+struct AlignedStack(#[allow(dead_code)] [u8; 16 * 1024]);
+
+static mut TSS: Tss = Tss {
+    reserved0: 0,
+    rsp0: 0,
+    rsp1: 0,
+    rsp2: 0,
+    reserved1: 0,
+    ist1: 0,
+    ist2: 0,
+    ist3: 0,
+    ist4: 0,
+    ist5: 0,
+    ist6: 0,
+    ist7: 0,
+    reserved2: 0,
+    reserved3: 0,
+    iomap_base: 104,
+};
+static mut DF_STACK: AlignedStack = AlignedStack([0; 16 * 1024]);
 
 global_asm!(
     ".global chase_gdt_reload",
@@ -536,11 +658,24 @@ extern "sysv64" {
 }
 
 unsafe fn gdt_init() {
+    // Pila IST1 del #DF y descriptor TSS (tipo 0x9, presente).
+    let df_top = ptr::addr_of!(DF_STACK) as u64 + 16 * 1024;
+    (*ptr::addr_of_mut!(TSS)).ist1 = df_top;
+    (*ptr::addr_of_mut!(TSS)).rsp0 = df_top;
+    let base = ptr::addr_of!(TSS) as u64;
+    let limit = (core::mem::size_of::<Tss>() - 1) as u64;
+    let low = limit
+        | ((base & 0x00FF_FFFF) << 16)
+        | (0x89u64 << 40) // presente, anillo 0, TSS disponible de 64 bits
+        | (((base >> 24) & 0xFF) << 56);
+    *ptr::addr_of_mut!(GDT[3]) = low;
+    *ptr::addr_of_mut!(GDT[4]) = base >> 32;
     let pointer = GdtPointer {
-        limit: (core::mem::size_of::<[u64; 3]>() - 1) as u16,
+        limit: (core::mem::size_of::<[u64; 5]>() - 1) as u16,
         base: ptr::addr_of!(GDT) as u64,
     };
     chase_gdt_reload(&pointer);
+    asm!("mov ax, 0x18", "ltr ax", out("ax") _, options(nomem, nostack));
 }
 
 unsafe fn report_gdt() {
@@ -551,6 +686,8 @@ unsafe fn report_gdt() {
     let cs: u16;
     let ds: u16;
     let ss: u16;
+    let tr: u16;
+    asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
     asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
     asm!("mov {0:x}, ds", out(reg) ds, options(nomem, nostack, preserves_flags));
     asm!("mov {0:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
@@ -564,8 +701,10 @@ unsafe fn report_gdt() {
     print_hex(ds as u64, 4);
     print(" ss=");
     print_hex(ss as u64, 4);
-    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 (planos, anillo 0)\n");
-    if limit == 23 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 {
+    print(" tr=");
+    print_hex(tr as u64, 4);
+    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 con IST1 para #DF\n");
+    if limit == 39 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 && tr == 0x18 {
         serial_write("CHASEOS_RUST_GDT_OK\n");
     } else {
         print("GDT: FALLO de verificacion\n");
@@ -602,28 +741,368 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry {
     reserved: 0,
 }; 256];
 
-static mut INT3_COUNT: u64 = 0;
+static INT3_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn chase_int3_handler() {
-    unsafe {
-        INT3_COUNT += 1;
-    }
+    INT3_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 global_asm!(
     ".global chase_int3_stub",
     "chase_int3_stub:",
+    // C1: ABI Win64 del target UEFI: pila alineada a 16 bytes
+    // antes de call y 32 bytes de shadow space, para que el
+    // compilador no sobrescriba los registros guardados.
+    "push rbp",
+    "mov rbp, rsp",
     "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
     "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16",
+    "sub rsp, 32",
     "call chase_int3_handler",
+    "lea rsp, [rbp - 72]",
     "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
     "iretq",
 );
 
 extern "C" {
     fn chase_int3_stub();
+}
+
+// C2: manejadores de excepcion 0..31. Cada stub empuja un
+// codigo de error ficticio cuando el CPU no lo empuja, luego el
+// numero de vector, y salta al tronco comun, que llama al
+// manejador Rust con la ABI Win64 respetada (alineacion de 16
+// bytes y shadow space de 32). El manejador cuenta el fallo por
+// serial y detiene el nucleo: nada de triple fault silencioso.
+#[no_mangle]
+extern "C" fn chase_exception_handler(vector: u64, error: u64, rip: u64) {
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+        serial_write("\nEXCEPCION CPU vector ");
+        serial_u64(vector);
+        serial_write(" error ");
+        serial_hex(error);
+        serial_write(" rip ");
+        serial_hex(rip);
+        serial_write("\nCHASEOS_RUST_EXCEPTION_OK\n");
+        serial_write("nucleo detenido con diagnostico; reinicia el equipo.\n");
+        loop {
+            asm!("hlt", options(nomem, nostack));
+        }
+    }
+}
+
+global_asm!(
+    ".global chase_exception_common",
+    "chase_exception_common:",
+    "push rbp",
+    "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    // [rbp+8]=vector, [rbp+16]=error, [rbp+24]=rip interrumpido
+    "mov rcx, [rbp + 8]",
+    "mov rdx, [rbp + 16]",
+    "mov r8, [rbp + 24]",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call chase_exception_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "add rsp, 16",
+    "iretq",
+);
+global_asm!(
+    ".global chase_exc_0",
+    "chase_exc_0:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 0",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_1",
+    "chase_exc_1:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 1",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_2",
+    "chase_exc_2:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 2",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_4",
+    "chase_exc_4:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 4",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_5",
+    "chase_exc_5:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 5",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_6",
+    "chase_exc_6:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 6",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_7",
+    "chase_exc_7:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 7",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_8",
+    "chase_exc_8:",
+    // el CPU ya empujo codigo de error
+    "push 8",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_9",
+    "chase_exc_9:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 9",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_10",
+    "chase_exc_10:",
+    // el CPU ya empujo codigo de error
+    "push 10",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_11",
+    "chase_exc_11:",
+    // el CPU ya empujo codigo de error
+    "push 11",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_12",
+    "chase_exc_12:",
+    // el CPU ya empujo codigo de error
+    "push 12",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_13",
+    "chase_exc_13:",
+    // el CPU ya empujo codigo de error
+    "push 13",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_14",
+    "chase_exc_14:",
+    // el CPU ya empujo codigo de error
+    "push 14",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_15",
+    "chase_exc_15:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 15",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_16",
+    "chase_exc_16:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 16",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_17",
+    "chase_exc_17:",
+    // el CPU ya empujo codigo de error
+    "push 17",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_18",
+    "chase_exc_18:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 18",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_19",
+    "chase_exc_19:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 19",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_20",
+    "chase_exc_20:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 20",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_21",
+    "chase_exc_21:",
+    // el CPU ya empujo codigo de error
+    "push 21",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_22",
+    "chase_exc_22:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 22",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_23",
+    "chase_exc_23:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 23",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_24",
+    "chase_exc_24:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 24",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_25",
+    "chase_exc_25:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 25",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_26",
+    "chase_exc_26:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 26",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_27",
+    "chase_exc_27:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 27",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_28",
+    "chase_exc_28:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 28",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_29",
+    "chase_exc_29:",
+    // el CPU ya empujo codigo de error
+    "push 29",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_30",
+    "chase_exc_30:",
+    // el CPU ya empujo codigo de error
+    "push 30",
+    "jmp chase_exception_common",
+);
+global_asm!(
+    ".global chase_exc_31",
+    "chase_exc_31:",
+    "push 0", // sin codigo de error del CPU: ficticio
+    "push 31",
+    "jmp chase_exception_common",
+);
+extern "C" {
+    fn chase_exc_0();
+    fn chase_exc_1();
+    fn chase_exc_2();
+    fn chase_exc_4();
+    fn chase_exc_5();
+    fn chase_exc_6();
+    fn chase_exc_7();
+    fn chase_exc_8();
+    fn chase_exc_9();
+    fn chase_exc_10();
+    fn chase_exc_11();
+    fn chase_exc_12();
+    fn chase_exc_13();
+    fn chase_exc_14();
+    fn chase_exc_15();
+    fn chase_exc_16();
+    fn chase_exc_17();
+    fn chase_exc_18();
+    fn chase_exc_19();
+    fn chase_exc_20();
+    fn chase_exc_21();
+    fn chase_exc_22();
+    fn chase_exc_23();
+    fn chase_exc_24();
+    fn chase_exc_25();
+    fn chase_exc_26();
+    fn chase_exc_27();
+    fn chase_exc_28();
+    fn chase_exc_29();
+    fn chase_exc_30();
+    fn chase_exc_31();
+}
+
+unsafe fn exception_stub(vector: usize) -> u64 {
+    match vector {
+        0 => chase_exc_0 as *const () as u64,
+        1 => chase_exc_1 as *const () as u64,
+        2 => chase_exc_2 as *const () as u64,
+        4 => chase_exc_4 as *const () as u64,
+        5 => chase_exc_5 as *const () as u64,
+        6 => chase_exc_6 as *const () as u64,
+        7 => chase_exc_7 as *const () as u64,
+        8 => chase_exc_8 as *const () as u64,
+        9 => chase_exc_9 as *const () as u64,
+        10 => chase_exc_10 as *const () as u64,
+        11 => chase_exc_11 as *const () as u64,
+        12 => chase_exc_12 as *const () as u64,
+        13 => chase_exc_13 as *const () as u64,
+        14 => chase_exc_14 as *const () as u64,
+        15 => chase_exc_15 as *const () as u64,
+        16 => chase_exc_16 as *const () as u64,
+        17 => chase_exc_17 as *const () as u64,
+        18 => chase_exc_18 as *const () as u64,
+        19 => chase_exc_19 as *const () as u64,
+        20 => chase_exc_20 as *const () as u64,
+        21 => chase_exc_21 as *const () as u64,
+        22 => chase_exc_22 as *const () as u64,
+        23 => chase_exc_23 as *const () as u64,
+        24 => chase_exc_24 as *const () as u64,
+        25 => chase_exc_25 as *const () as u64,
+        26 => chase_exc_26 as *const () as u64,
+        27 => chase_exc_27 as *const () as u64,
+        28 => chase_exc_28 as *const () as u64,
+        29 => chase_exc_29 as *const () as u64,
+        30 => chase_exc_30 as *const () as u64,
+        31 => chase_exc_31 as *const () as u64,
+        _ => 0,
+    }
 }
 
 unsafe fn set_idt_entry(vector: usize, handler: u64) {
@@ -632,7 +1111,7 @@ unsafe fn set_idt_entry(vector: usize, handler: u64) {
     let entry = &mut *ptr::addr_of_mut!(IDT[vector]);
     entry.offset_low = (handler & 0xFFFF) as u16;
     entry.selector = cs;
-    entry.ist = 0;
+    entry.ist = if vector == 8 { 1 } else { 0 }; // #DF en pila IST1 del TSS
     entry.type_attr = 0x8E; // puerta de interrupcion, presente, anillo 0
     entry.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
     entry.offset_high = (handler >> 32) as u32;
@@ -640,6 +1119,12 @@ unsafe fn set_idt_entry(vector: usize, handler: u64) {
 }
 
 unsafe fn idt_init() {
+    // C2: todos los vectores de excepcion 0..31 con puerta real.
+    for vector in 0..32usize {
+        if vector != 3 {
+            set_idt_entry(vector, exception_stub(vector));
+        }
+    }
     set_idt_entry(3, chase_int3_stub as *const () as u64);
     let pointer = IdtPointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
@@ -656,9 +1141,12 @@ unsafe fn idt_init() {
 // sigue por sondeo hasta su etapa IRQ. Si la CPU esta en modo
 // x2APIC no se finge: se declara y no se enciende nada.
 
-static mut APIC_BASE: u64 = 0;
-static mut APIC_TICKS: u64 = 0;
-static mut APIC_OK: bool = false;
+static APIC_BASE: AtomicU64 = AtomicU64::new(0);
+static APIC_TICKS: AtomicU64 = AtomicU64::new(0);
+static APIC_OK: AtomicBool = AtomicBool::new(false);
+static APIC_HZ_EST: AtomicU64 = AtomicU64::new(0);
+static APIC_INIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static mut APIC_CALIBRATED_COUNT: u32 = 0;
 
 const APIC_EOI: u64 = 0xB0;
 const APIC_SVR: u64 = 0xF0;
@@ -670,18 +1158,18 @@ const APIC_TIMER_VECTOR: u64 = 32;
 const APIC_TIMER_COUNT: u32 = 1_000_000;
 
 unsafe fn apic_read(reg: u64) -> u32 {
-    ptr::read_volatile((ptr::addr_of!(APIC_BASE).read() + reg) as *const u32)
+    ptr::read_volatile((APIC_BASE.load(Ordering::Relaxed) + reg) as *const u32)
 }
 
 unsafe fn apic_write(reg: u64, value: u32) {
-    ptr::write_volatile((ptr::addr_of!(APIC_BASE).read() + reg) as *mut u32, value);
+    ptr::write_volatile((APIC_BASE.load(Ordering::Relaxed) + reg) as *mut u32, value);
 }
 
 #[no_mangle]
 extern "C" fn chase_apic_timer_handler() {
+    APIC_TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
-        APIC_TICKS += 1;
-        if ptr::addr_of!(APIC_BASE).read() != 0 {
+        if APIC_BASE.load(Ordering::Relaxed) != 0 {
             apic_write(APIC_EOI, 0);
         }
     }
@@ -690,11 +1178,18 @@ extern "C" fn chase_apic_timer_handler() {
 global_asm!(
     ".global chase_apic_timer_stub",
     "chase_apic_timer_stub:",
+    // C1: alineacion de 16 bytes y shadow space Win64 de 32.
+    "push rbp",
+    "mov rbp, rsp",
     "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
     "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16",
+    "sub rsp, 32",
     "call chase_apic_timer_handler",
+    "lea rsp, [rbp - 72]",
     "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
     "iretq",
     ".global chase_apic_spurious_stub",
     "chase_apic_spurious_stub:",
@@ -706,8 +1201,55 @@ extern "C" {
     fn chase_apic_spurious_stub();
 }
 
+// C3: enmascarar el PIC 8259A antes de cualquier sti. Sin esto,
+// en hardware real una IRQ0 sin remapear cae en vectores de
+// excepcion del CPU (0x08..0x0F) y mata el arranque.
+unsafe fn pic_disable() {
+    outb(0xA1, 0xFF); // PIC esclavo: todo enmascarado
+    outb(0x21, 0xFF); // PIC maestro: todo enmascarado
+}
+
+// M5: calibracion APIC contra el PIT canal 2 en modo one-shot
+// con divisor propio (11932 ciclos de 1,193182 MHz = 10 ms).
+// El canal 0 no sirve de referencia: el firmware pudo programar
+// cualquier divisor y el contador envuelve antes de tiempo
+// (verificado en QEMU: daba una cuenta 38 veces menor).
+unsafe fn pit_channel2_wait_10ms() -> bool {
+    // Puerta del canal 2 cerrada y altavoz apagado (puerto 0x61).
+    let gate = inb(0x61) & 0xFC;
+    outb(0x61, gate);
+    outb(0x43, 0xB2); // canal 2, acceso bajo/alto, modo 1, binario
+    outb(0x42, (11_932u16 & 0xFF) as u8);
+    outb(0x42, (11_932u16 >> 8) as u8);
+    outb(0x61, gate | 0x01); // abrir puerta: arranca la cuenta
+    let mut spins: u64 = 0;
+    while inb(0x61) & 0x20 == 0 {
+        spins += 1;
+        if spins >= 50_000_000 {
+            return false; // PIT mudo: respaldo declarado
+        }
+    }
+    true
+}
+
 unsafe fn apic_timer_init() {
     asm!("cli", options(nomem, nostack));
+    pic_disable();
+    // M5: comprobar APIC en CPUID.01h:EDX[9] antes de tocar el
+    // MSR 0x1B; sin APIC, rdmsr lanzaria #GP.
+    let edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 1u32 => _,
+        out("ecx") _,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    if edx & (1 << 9) == 0 {
+        return; // sin APIC local: limite honesto, sin sti
+    }
     // IA32_APIC_BASE (MSR 0x1B): bit 11 encendido, bit 10 x2APIC.
     let low: u32;
     let high: u32;
@@ -722,7 +1264,7 @@ unsafe fn apic_timer_init() {
     if msr & (1 << 11) == 0 || msr & (1 << 10) != 0 {
         return; // apagado o x2APIC: limite honesto, sin sti
     }
-    APIC_BASE = msr & 0x000F_FFFF_FFFF_F000;
+    APIC_BASE.store(msr & 0x000F_FFFF_FFFF_F000, Ordering::Relaxed);
     set_idt_entry(APIC_TIMER_VECTOR as usize, chase_apic_timer_stub as *const () as u64);
     set_idt_entry(0xFF, chase_apic_spurious_stub as *const () as u64);
     // Callar las demas fuentes LVT: hoy solo late el temporizador.
@@ -731,28 +1273,48 @@ unsafe fn apic_timer_init() {
     }
     apic_write(APIC_SVR, 0x100 | 0xFF); // APIC encendido, espuria 0xFF
     apic_write(APIC_TIMER_DIVIDE, 0b1011); // divisor 1
+    // M5: calibracion contra el PIT durante ~10 ms (11932 ciclos
+    // de 1,193182 MHz) con el temporizador APIC enmascarado. La
+    // cuenta medida en 10 ms pasa a ser el periodo del tick
+    // (objetivo 100 Hz); si el PIT no responde, respaldo fijo.
+    apic_write(APIC_LVT_TIMER, (APIC_TIMER_VECTOR as u32) | 0x1_0000); // enmascarado
+    apic_write(APIC_TIMER_INIT, 0xFFFF_FFFF);
+    let calibrated: u32 = if pit_channel2_wait_10ms() {
+        0xFFFF_FFFFu32.wrapping_sub(apic_read(APIC_TIMER_CURRENT))
+    } else {
+        0
+    };
+    let init_count = if calibrated > 0 {
+        APIC_HZ_EST.store(calibrated as u64 * 100, Ordering::Relaxed);
+        calibrated
+    } else {
+        APIC_TIMER_COUNT
+    };
     apic_write(APIC_LVT_TIMER, (APIC_TIMER_VECTOR as u32) | 0x2_0000); // periodico
-    apic_write(APIC_TIMER_INIT, APIC_TIMER_COUNT);
-    APIC_OK = true;
+    apic_write(APIC_TIMER_INIT, init_count);
+    APIC_INIT_COUNT.store(init_count as u64, Ordering::Relaxed);
+    APIC_OK.store(true, Ordering::Relaxed);
     asm!("sti", options(nomem, nostack));
 }
 
 unsafe fn report_timer() {
-    if !ptr::addr_of!(APIC_OK).read() {
+    if !APIC_OK.load(Ordering::Relaxed) {
         print("temporizador APIC: no encendido (apagado o x2APIC)\n");
         return;
     }
-    let before = ptr::read_volatile(ptr::addr_of!(APIC_TICKS));
+    let before = APIC_TICKS.load(Ordering::Relaxed);
     let mut spins: u64 = 0;
-    while ptr::read_volatile(ptr::addr_of!(APIC_TICKS)) < before + 3 && spins < 300_000_000 {
+    while APIC_TICKS.load(Ordering::Relaxed) < before + 3 && spins < 300_000_000 {
         asm!("pause", options(nomem, nostack));
         spins += 1;
     }
-    let after = ptr::read_volatile(ptr::addr_of!(APIC_TICKS));
+    let after = APIC_TICKS.load(Ordering::Relaxed);
     print("temporizador APIC base ");
-    print_hex(ptr::addr_of!(APIC_BASE).read(), 16);
+    print_hex(APIC_BASE.load(Ordering::Relaxed), 16);
     print(" vector 32 periodico, cuenta inicial ");
-    print_u64(APIC_TIMER_COUNT as u64);
+    print_u64(APIC_INIT_COUNT.load(Ordering::Relaxed));
+    print(" Hz estimados ");
+    print_u64(APIC_HZ_EST.load(Ordering::Relaxed));
     print(", cuenta actual ");
     print_u64(apic_read(APIC_TIMER_CURRENT) as u64);
     print("\nticks APIC: ");
@@ -767,6 +1329,97 @@ unsafe fn report_timer() {
     } else {
         print("temporizador APIC: FALLO, los ticks no suben\n");
     }
+}
+
+// ---------------- calibracion APIC contra RTC (etapa 7, M-395) ----------------
+// El temporizador APIC late segun el bus de la CPU, que nadie
+// garantiza: sin calibrar, "1 kHz" era una adivinanza. Aqui se
+// mide contra el reloj RTC real: se espera un cambio de segundo,
+// se anota el contador de ticks, se espera el siguiente cambio
+// y la diferencia es ticks por segundo con la cuenta actual.
+// Con eso se calcula la cuenta inicial para 1000 Hz exactos
+// (cuenta_nueva = ticks_por_segundo * cuenta_actual / 1000) y
+// se aplica de verdad al registro APIC. Error honesto: el
+// sondeo del RTC resuelve a ~1 tick, o sea ~0,1 % a 1000 Hz.
+
+unsafe fn rtc_second_raw() -> u8 {
+    // Esperar a que no haya actualizacion en curso (bit 7 de
+    // 0x0A) para no leer el segundo a medio cambiar. Solo se
+    // detecta el cambio, asi que BCD o binario da igual.
+    let mut spins: u64 = 0;
+    while cmos_read(0x0A) & 0x80 != 0 && spins < 10_000_000 {
+        spins += 1;
+        // Espaciar el sondeo de puertos: martillar el CMOS satura
+        // la emulacion y dilata el reloj virtual del APIC frente
+        // al RTC (medido en QEMU: 38 ticks/s en vez de ~100).
+        for _ in 0..10_000 {
+            asm!("pause", options(nomem, nostack));
+        }
+    }
+    cmos_read(0x00)
+}
+
+unsafe fn wait_rtc_second_change(from: u8) -> Option<u8> {
+    let mut spins: u64 = 0;
+    loop {
+        let now = rtc_second_raw();
+        if now != from {
+            return Some(now);
+        }
+        spins += 1;
+        if spins > 2_000_000 {
+            return None; // RTC mudo: limite honesto, sin colgar
+        }
+        // Dormir hasta la siguiente interrupcion APIC en vez de
+        // girar: girando, el hilo vCPU satura el host y QEMU
+        // coalesce ticks periodicos (medido: ~400 de 1000).
+        asm!("hlt", options(nomem, nostack));
+    }
+}
+
+unsafe fn report_calibrate() {
+    if !APIC_OK.load(Ordering::Relaxed) {
+        print("calibrar: temporizador APIC no encendido (apagado o x2APIC)\n");
+        return;
+    }
+    print("calibrando APIC contra RTC: esperando dos cambios de segundo...\n");
+    let first = rtc_second_raw();
+    let Some(second) = wait_rtc_second_change(first) else {
+        print("calibrar: FALLO, el RTC no cambio de segundo\n");
+        return;
+    };
+    let ticks_start = APIC_TICKS.load(Ordering::Relaxed);
+    if wait_rtc_second_change(second).is_none() {
+        print("calibrar: FALLO, el RTC no cambio de segundo\n");
+        return;
+    }
+    let ticks_end = APIC_TICKS.load(Ordering::Relaxed);
+    let ticks_per_second = ticks_end - ticks_start;
+    // Cuenta para 1000 Hz: escalar la cuenta inicial vigente
+    // (calibrada contra PIT al arrancar, M5) por
+    // ticks_por_segundo / 1000; se valida rango antes de tocar
+    // el registro.
+    let current_count = APIC_INIT_COUNT.load(Ordering::Relaxed);
+    let new_count = ticks_per_second * current_count / 1000;
+    print("ticks APIC por segundo RTC: ");
+    print_u64(ticks_per_second);
+    print(" (cuenta actual ");
+    print_u64(current_count);
+    print(", divisor 1)\n");
+    if ticks_per_second < 10 || new_count == 0 || new_count > u32::MAX as u64 {
+        print("calibrar: FALLO, medicion fuera de rango, no se aplica\n");
+        return;
+    }
+    apic_write(APIC_TIMER_INIT, new_count as u32);
+    APIC_CALIBRATED_COUNT = new_count as u32;
+    APIC_INIT_COUNT.store(new_count, Ordering::Relaxed);
+    print("cuenta inicial calibrada para 1000 Hz: ");
+    print_u64(new_count);
+    print(" aplicada al APIC\n");
+    print("bus APIC estimado: ");
+    print_u64(ticks_per_second * APIC_TIMER_COUNT as u64 / 1_000_000);
+    print(" MHz aprox\n");
+    serial_write("CHASEOS_RUST_APIC_CALIB_OK\n");
 }
 
 // ---------------- drivers basicos: CPUID, RTC, PCI ----------------
@@ -813,14 +1466,32 @@ unsafe fn print_2digits(v: u64) {
 }
 
 unsafe fn report_rtc() {
-    // Esperar a que no haya actualizacion en curso (bit 7 de 0x0A).
-    while cmos_read(0x0A) & 0x80 != 0 {}
-    let sec = bcd(cmos_read(0x00));
-    let min = bcd(cmos_read(0x02));
-    let hour = bcd(cmos_read(0x04));
-    let day = bcd(cmos_read(0x07));
-    let month = bcd(cmos_read(0x08));
-    let year = 2000 + bcd(cmos_read(0x09));
+    // M5: espera acotada de fin de actualizacion (bit 7 de 0x0A)
+    // y lectura del registro 0x0B: bit 2 = binario (1) o BCD (0),
+    // bit 1 = 24 horas (1) o 12 horas con PM en el bit 7 (0).
+    let mut spins: u64 = 0;
+    while cmos_read(0x0A) & 0x80 != 0 && spins < 10_000_000 {
+        spins += 1;
+    }
+    let status_b = cmos_read(0x0B);
+    let binary = status_b & 0x04 != 0;
+    let hour24 = status_b & 0x02 != 0;
+    let conv = |v: u8| if binary { v as u64 } else { bcd(v) };
+    let sec = conv(cmos_read(0x00));
+    let min = conv(cmos_read(0x02));
+    let hour_raw = cmos_read(0x04);
+    let pm = !hour24 && hour_raw & 0x80 != 0;
+    let mut hour = conv(hour_raw & 0x7F);
+    if !hour24 {
+        if pm && hour < 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
+        }
+    }
+    let day = conv(cmos_read(0x07));
+    let month = conv(cmos_read(0x08));
+    let year = 2000 + conv(cmos_read(0x09));
     print("reloj RTC: ");
     print_u64(year);
     print("-");
@@ -844,38 +1515,51 @@ unsafe fn pci_read(bus: u32, dev: u32, func: u32, offset: u32) -> u32 {
 }
 
 unsafe fn report_pci() {
+    // A6: escaneo completo, buses 0..=255 y funciones 0..8 en
+    // dispositivos multifuncion (bit 7 del header type 0x0E);
+    // ahi suelen vivir WiFi y NVMe en portatiles reales.
     let mut count: u64 = 0;
     let mut shown: u64 = 0;
-    for bus in 0..4u32 {
+    for bus in 0..=255u32 {
         for dev in 0..32u32 {
-            let id = pci_read(bus, dev, 0, 0);
-            let vendor = id & 0xFFFF;
-            if vendor == 0xFFFF {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
                 continue;
             }
-            let device = (id >> 16) & 0xFFFF;
-            let class = (pci_read(bus, dev, 0, 0x08) >> 16) & 0xFFFF;
-            count += 1;
-            if shown < 16 {
-                print("pci ");
-                print_u64(bus as u64);
-                print(":");
-                print_u64(dev as u64);
-                print(" vendedor ");
-                print_hex(vendor as u64, 4);
-                print(" dispositivo ");
-                print_hex(device as u64, 4);
-                print(" clase ");
-                print_hex(class as u64, 4);
-                if vendor == 0x1AF4 {
-                    print(" virtio");
-                } else if vendor == 0x8086 {
-                    print(" intel");
-                } else if vendor == 0x1234 {
-                    print(" qemu-vga");
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let vendor = id & 0xFFFF;
+                if vendor == 0xFFFF {
+                    continue;
                 }
-                print("\n");
-                shown += 1;
+                let device = (id >> 16) & 0xFFFF;
+                let class = (pci_read(bus, dev, func, 0x08) >> 16) & 0xFFFF;
+                count += 1;
+                if shown < 16 {
+                    print("pci ");
+                    print_u64(bus as u64);
+                    print(":");
+                    print_u64(dev as u64);
+                    print(".");
+                    print_u64(func as u64);
+                    print(" vendedor ");
+                    print_hex(vendor as u64, 4);
+                    print(" dispositivo ");
+                    print_hex(device as u64, 4);
+                    print(" clase ");
+                    print_hex(class as u64, 4);
+                    if vendor == 0x1AF4 {
+                        print(" virtio");
+                    } else if vendor == 0x8086 {
+                        print(" intel");
+                    } else if vendor == 0x1234 {
+                        print(" qemu-vga");
+                    }
+                    print("\n");
+                    shown += 1;
+                }
             }
         }
     }
@@ -897,6 +1581,7 @@ unsafe fn report_init() {
     print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  IDT propia (int3) ........... ok\n");
     print("  temporizador APIC (IRQ) ..... ok\n");
+    print("  calibracion APIC vs RTC ..... comando calibrar\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
@@ -1016,7 +1701,9 @@ unsafe fn print_help() {
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  excepcion prueba IDT propia con int3\n");
+    print("  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo\n");
     print("  temporizador ticks APIC por interrupcion\n");
+    print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
     print("  quien     para quien existe\n");
@@ -1072,7 +1759,7 @@ unsafe fn execute(line: &[u8]) {
     } else if eq(cmd, "gdt") {
         report_gdt();
     } else if eq(cmd, "excepcion") {
-        let before = ptr::addr_of!(INT3_COUNT).read();
+        let before = INT3_COUNT.load(Ordering::Relaxed);
         let mut idtr = [0u8; 10];
         asm!("sidt [{}]", in(reg) idtr.as_mut_ptr(), options(nostack));
         print("idtr limite ");
@@ -1083,7 +1770,7 @@ unsafe fn execute(line: &[u8]) {
         print_hex(chase_int3_stub as *const () as u64, 16);
         print("\n");
         asm!("int3", options(nomem, nostack));
-        let after = ptr::addr_of!(INT3_COUNT).read();
+        let after = INT3_COUNT.load(Ordering::Relaxed);
         print("int3 atendida por IDT propia: contador ");
         print_u64(before);
         print(" -> ");
@@ -1092,13 +1779,21 @@ unsafe fn execute(line: &[u8]) {
         if after == before + 1 {
             serial_write("CHASEOS_RUST_IDT_OK\n");
         }
+    } else if eq(cmd, "fallo") {
+        // Prueba real del manejador de excepciones (C2): ud2
+        // dispara #UD (vector 6); el manejador lo cuenta por
+        // serial y detiene el nucleo con diagnostico.
+        print("disparando #UD a proposito...\n");
+        asm!("ud2", options(nomem, nostack));
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
+    } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
+        report_calibrate();
     } else if eq(cmd, "eco") || eq(cmd, "echo") {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 6: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 7: Rust no_std, cero crates,\n");
         print("sin Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -1135,7 +1830,15 @@ unsafe fn shell() -> ! {
         let byte = match serial_read_byte().or_else(|| ps2_read_byte()) {
             Some(b) => b,
             None => {
-                asm!("pause", options(nomem, nostack));
+                // Dormir hasta el siguiente tick APIC en vez de
+                // girar sondeando puertos: girando se satura el
+                // host en QEMU y se coalescen ticks (medido:
+                // ~40 Hz efectivos en vez de 100). Sin APIC, pause.
+                if APIC_OK.load(Ordering::Relaxed) {
+                    asm!("hlt", options(nomem, nostack));
+                } else {
+                    asm!("pause", options(nomem, nostack));
+                }
                 continue;
             }
         };
@@ -1172,7 +1875,12 @@ unsafe fn shell() -> ! {
 
 // ---------------- arranque ----------------
 
-static mut MEMORY_MAP: [u8; 32 * 1024] = [0; 32 * 1024];
+// C4: el mapa de memoria ya no vive en un bufer fijo de 32 KiB:
+// se reserva con AllocatePool y crece al tamano que el firmware
+// exija (EFI_BUFFER_TOO_SMALL devuelve el tamano necesario), con
+// techo de 4 MiB. En portatiles/servidores con mapas fragmentados
+// el arranque ya no muere por bufer corto.
+static mut MEMORY_MAP_PTR: *mut u8 = ptr::null_mut();
 
 unsafe fn conout_write(con_out: *mut SimpleTextOutput, text: &str) {
     if con_out.is_null() {
@@ -1208,7 +1916,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 6\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 7\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -1225,23 +1933,50 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
             }
         }
 
-        // Mapa de memoria y salida de boot services, con reintento.
+        // Mapa de memoria y salida de boot services, con bufer
+        // dinamico (C4) y reintentos: AllocatePool cambia el mapa,
+        // por eso cada intento vuelve a pedirlo entero.
         let mut arena_base: u64 = 0;
         let mut arena_pages: u64 = 0;
         let mut exited = false;
-        for _attempt in 0..4 {
-            let mut map_size: usize = 32 * 1024;
+        let mut map_capacity: usize = 32 * 1024;
+        for _attempt in 0..8 {
+            let mut pool: *mut c_void = ptr::null_mut();
+            // EfiLoaderData = 2: la memoria sigue siendo nuestra
+            // tras ExitBootServices y no entra en la arena (que
+            // solo toma regiones EfiConventionalMemory).
+            let status = ((*boot).allocate_pool)(2, map_capacity, &mut pool);
+            if status != EFI_SUCCESS || pool.is_null() {
+                break;
+            }
+            MEMORY_MAP_PTR = pool as *mut u8;
+            let mut map_size: usize = map_capacity;
             let mut map_key: usize = 0;
             let mut desc_size: usize = 0;
             let mut desc_version: u32 = 0;
             let status = ((*boot).get_memory_map)(
                 &mut map_size,
-                ptr::addr_of_mut!(MEMORY_MAP) as *mut u8,
+                MEMORY_MAP_PTR,
                 &mut map_key,
                 &mut desc_size,
                 &mut desc_version,
             );
+            if status == EFI_BUFFER_TOO_SMALL {
+                // map_size trae el tamano exigido; crecer con
+                // holgura (la propia reserva puede anadir regiones)
+                // y reintentar, con techo de 4 MiB.
+                ((*boot).free_pool)(pool);
+                MEMORY_MAP_PTR = ptr::null_mut();
+                let needed = map_size.saturating_add(16 * 1024);
+                if needed > 4 * 1024 * 1024 {
+                    break;
+                }
+                map_capacity = needed;
+                continue;
+            }
             if status != EFI_SUCCESS || desc_size == 0 {
+                ((*boot).free_pool)(pool);
+                MEMORY_MAP_PTR = ptr::null_mut();
                 break;
             }
             MAP_REGIONS = (map_size / desc_size) as u64;
@@ -1251,7 +1986,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
             arena_pages = 0;
             let mut offset = 0usize;
             while offset + desc_size <= map_size {
-                let desc = (ptr::addr_of!(MEMORY_MAP) as *const u8).add(offset);
+                let desc = MEMORY_MAP_PTR.add(offset);
                 let kind = ptr::read_unaligned(desc as *const u32);
                 let phys = ptr::read_unaligned(desc.add(8) as *const u64);
                 let pages = ptr::read_unaligned(desc.add(24) as *const u64);
@@ -1273,6 +2008,9 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
                 exited = true;
                 break;
             }
+            // La clave caduco: liberar y reintentar con mapa fresco.
+            ((*boot).free_pool)(pool);
+            MEMORY_MAP_PTR = ptr::null_mut();
         }
         if !exited {
             serial_write("CHASEOS_RUST_BOOT_FAIL ExitBootServices\n");
@@ -1296,7 +2034,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         idt_init();
         apic_timer_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 6\n");
+        print("ChaseOS nucleo hibrido etapa 7\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();
