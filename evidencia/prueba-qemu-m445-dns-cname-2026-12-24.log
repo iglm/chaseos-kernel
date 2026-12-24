@@ -1,0 +1,35 @@
+M-445 DNS CNAME acotado kernel Rust 2026-12-24
+base d612f16 (M-444 WiFi integrada); suite completa sh scripts/regresion-qemu.sh (corre scripts/probar-qemu.sh)
+respondedor DNS determinista local: alias.example.com CNAME -> example.com + A final; sin WiFi real todavia, sin DNAME, alias sin cachear
+
+dns cache: sin entrada vigente A example.com, consulta por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53
+dns consulta A tx usado si
+dns respuesta: example.com -> 93.184.215.14 ttl s 2 respuestas 1
+dns cache: guardado A example.com ttl s 2 vence tick 2872 ocupacion 1/8
+dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14 ttl restante s 2 aciertos 1 sin trama UDP (tx sin cambio)
+dns cache: esperando vencimiento por ticks APIC hasta tick 2872
+dns cache: entrada A vencida por ticks en tick 2873 desalojos 1, tercera consulta sale por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53 tras vencimiento
+dns respuesta tras vencimiento: example.com -> 93.184.215.14 ttl s 2
+dns consulta AAAA example.com a 10.0.2.3 udp 0x4344->53
+dns consulta AAAA tx usado si
+dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl s 120 respuestas 1 nombre comprimido verificado
+dns cache: guardado AAAA example.com ocupacion 2/8
+dns cache: segunda consulta AAAA example.com resuelta desde cache -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl restante s 120 aciertos 1 sin trama UDP
+dns consulta A alias.example.com a 10.0.2.3 udp 0x4344->53 cname
+dns consulta A alias.example.com tx usado si
+dns cname: alias.example.com -> example.com (1 salto) resuelto A -> 93.184.215.14 ttl s 120 respuestas 2 alias sin cachear
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+CHASEOS_RUST_TCP_OK
+CHASEOS_RUST_DNS_OK
+CHASEOS_RUST_DNS_CACHE_OK
+CHASEOS_RUST_DNS_CNAME_OK
+
+servidor DNS local recibio las consultas del kernel (ultima: A alias.example.com)
+conteo DNS por la red: A, A tras vencimiento, AAAA, A-CNAME alias (aciertos de cache sin trama)
+PRUEBA QEMU OK: nucleo hibrido M-445 (DNS CNAME acotado) sobre etapa 12v M-443 (argumentos CHX1 llamada 13) y 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola, nvme/ahci/e1000) y WiFi M-444 integrado sin WiFi real todavia
+
+marcadores unicos en la corrida: 65 de 66 derivados del fuente (exento hardware CHASEOS_RUST_ATH9K_DETECT_OK); sin negativos; REGRESION QEMU OK

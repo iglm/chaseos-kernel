@@ -47,6 +47,8 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | 12s–12t | Mapa propio por proceso con CR3 y código físico propio en la misma dirección virtual | M-438, M-439 |
 | 12v / M-443 | Argumentos al cargador CHX1: `cargar PROG.CHX <args>` y llamada 13 acotada con validación de rango, versión `0x000C0016` | M-443 |
 | 12u / M-442 | Integración de 16 carriles: USB xHCI, SMP, IRQ AC'97, caché DNS, escritura FAT acotada, e1000/e1000e, NVMe/AHCI lectura, RNG + llamada 12, ASLR, ronda de 6, cargador CHX1, cursor GOP, consola GOP con historial | M-442 |
+| M-444 | WiFi integrado: pila 802.11 común, escaneo por familia (ath9k/mt7921/iwlwifi) y red 802.11-Ethernet/DHCP simulada, sin WiFi real todavía | M-444 |
+| M-445 | DNS CNAME acotado: cadena de hasta 4 saltos seguida en la respuesta, sin DNAME y sin cachear el alias | M-445 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, informes USB HID y bulk, gráfico
@@ -188,9 +190,40 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   El respondedor de la prueba cuenta las consultas que salen
   por la red y exige exactamente A, A tras vencimiento y
   AAAA: si la caché no sirviera, habría más tramas. Sin
-  CNAME, sin reintentos y sin concurrencia todavía (la caché
-  solo la toca el comando `red` en anillo 0); evidencia en
+  reintentos y sin concurrencia todavía (la caché solo la
+  toca el comando `red` en anillo 0); evidencia en
   `evidencia/prueba-qemu-m442-dns-2026-12-24.log`.
+- **DNS CNAME acotado** (M-445, mismo comando `red`, marcador
+  `CHASEOS_RUST_DNS_CNAME_OK`): `dns_send`/`dns_parse` se
+  generalizaron por nombre en formato de cable sin romper la
+  caché A/AAAA de `example.com`. Tras la caché, `red` consulta
+  el A de `alias.example.com` y el parseo sigue la cadena
+  CNAME (tipo 5) dentro de la misma respuesta: máximo 4
+  saltos, cada destino expandido y validado (etiquetas ASCII
+  imprimibles, punteros de compresión con tope, nombre de
+  hasta 64 bytes), sin ciclos (destino distinto de todos los
+  nombres ya vistos), sin dos CNAME distintos para el mismo
+  dueño y con el A/AAAA final aceptado solo si su dueño es el
+  destino final de la cadena; el TTL devuelto es el mínimo de
+  la cadena y del registro final, y se devuelven también los
+  saltos y el nombre final para imprimirlos. El respondedor
+  determinista responde `alias.example.com` con CNAME a
+  `example.com` (destino como puntero dentro de la pregunta)
+  más el A final, y el kernel imprime `dns cname:
+  alias.example.com -> example.com (1 salto) resuelto A ->
+  93.184.215.14` y solo emite el marcador si checksums, id,
+  pregunta y cadena verifican enteros. El conteo por la red
+  pasa a A, A tras vencimiento, AAAA y A-CNAME. Límites
+  honestos: el alias no se cachea (cada `red` lo reconsulta
+  por UDP, declarado en la propia línea), sin DNAME, sin
+  re-consulta recursiva si la respuesta trae solo el CNAME
+  sin el registro final y sin WiFi real todavía (esto corre
+  sobre virtio-net en QEMU; ChaseOS Debian sigue cubriendo el
+  hardware real). Con este marcador la suite deriva 66
+  marcadores `CHASEOS_RUST_*_OK` del fuente: 65 exigibles en
+  QEMU y 1 exento declarado (`CHASEOS_RUST_ATH9K_DETECT_OK`,
+  solo hardware ath9k real). Evidencia en
+  `evidencia/prueba-qemu-m445-dns-cname-2026-12-24.log`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
@@ -1003,7 +1036,8 @@ de un clúster en la raíz; sin FAT general) más NVMe y
 SATA/AHCI de solo lectura, red
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A/AAAA con caché TTL
-acotada, más Intel e1000/e1000e mínimo con ARP e ICMP por
+acotada y cadena CNAME de hasta 4 saltos sin DNAME ni alias
+cacheado (M-445), más Intel e1000/e1000e mínimo con ARP e ICMP por
 sondeo sin IRQ (sin DHCP/TCP sobre e1000, sin TLS ni Wi-Fi
 todavía), cursor GOP por software sin aceleración gráfica,
 audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y

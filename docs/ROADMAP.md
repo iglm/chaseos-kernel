@@ -99,7 +99,8 @@ aplique, prueba en hardware real declarada como tal.
    local determinista unido al hub de QEMU por socket, como
    el guestfwd del TCP; en hardware real responderá el DNS
    del DHCP de la red. Caché DNS TTL/AAAA y e1000/e1000e
-   ARP/ICMP llegaron en M-442 (ver punto 6b). Falta: CNAME,
+   ARP/ICMP llegaron en M-442 (ver punto 6b) y la cadena
+   CNAME acotada en M-445 (ver punto 6e). Falta:
    retransmisión/ventana TCP, TLS, IRQ de red, DHCP/TCP sobre
    e1000, r8169 y luego Wi-Fi chip por chip.
 6. 🟡 Procesos y llamadas al sistema mínimas; primer programa
@@ -270,6 +271,30 @@ aplique, prueba en hardware real declarada como tal.
    propio y WPA3-SAE queda detectado y declarado no
    implementado. Detalle y contrato con drivers en
    `docs/WIFI-PILA-80211-M444.md`.
+6e. ✅ M-445 DNS CNAME acotado (2026-12-24): `dns_send` y
+   `dns_parse` generalizados por nombre en formato de cable
+   sin romper la caché A/AAAA de `example.com` (M-442). El
+   parseo sigue la cadena CNAME (tipo 5) dentro de la misma
+   respuesta con máximo 4 saltos: destino expandido y
+   validado (etiquetas ASCII imprimibles sin punto, punteros
+   de compresión con tope de 8 saltos, nombre de hasta 64
+   bytes), sin ciclos, sin dos CNAME distintos para el mismo
+   dueño y con el A/AAAA final aceptado solo si su dueño es
+   el destino final; TTL efectivo el mínimo de la cadena y
+   del registro final, devolviendo también saltos y nombre
+   final. En QEMU el respondedor determinista contesta
+   `alias.example.com` con CNAME a `example.com` más el A
+   final y el kernel imprime `dns cname: alias.example.com
+   -> example.com (1 salto) resuelto A -> 93.184.215.14`,
+   con marcador `CHASEOS_RUST_DNS_CNAME_OK` solo si
+   checksums, id, pregunta y cadena verifican; conteo por la
+   red A, A tras vencimiento, AAAA y A-CNAME. La suite pasa
+   a derivar 66 marcadores del fuente (65 exigibles en QEMU
+   y 1 exento ath9k de hardware real). Límites honestos: el
+   alias no se cachea, sin DNAME, sin re-consulta recursiva
+   si falta el registro final en la respuesta y sin WiFi
+   real todavía (virtio-net en QEMU). Evidencia
+   `evidencia/prueba-qemu-m445-dns-cname-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

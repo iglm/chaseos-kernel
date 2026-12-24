@@ -157,6 +157,8 @@
 //! Tambien cache
 //! DNS con TTL y AAAA (M-442, sobre la etapa 10e): cache en
 //! memoria acotada a 8 entradas con vencimiento por ticks APIC,
+//! y cadena CNAME acotada (M-445, maximo 4 saltos, sin DNAME,
+//! alias sin cachear) seguida en el parseo de la respuesta,
 //! segunda consulta A resuelta sin trama UDP, vencimiento real
 //! y reconsulta por red, y registro AAAA parseado siguiendo el
 //! puntero de compresion, todo en el comando `red`.
@@ -10601,6 +10603,7 @@ unsafe fn tcp_parse(
 const DNS_ID: u16 = 0x4344; // "CD"
 const DNS_SRC_PORT: u16 = 0x4344;
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn dns_send(
     tx: &NetQueue,
     io: u16,
@@ -10609,13 +10612,15 @@ unsafe fn dns_send(
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
     dns_ip: &[u8; 4],
+    qname: &[u8],
     qtype: u16,
     id: u16,
 ) -> bool {
-    // Pregunta: example.com, tipo A (1) o AAAA (28, M-442),
-    // clase IN (1). El id varia por consulta para que una
-    // respuesta vieja no se cuele como respuesta de otra.
-    let qname: &[u8] = b"\x07example\x03com\x00";
+    // Pregunta: nombre en formato de cable dado por el llamador
+    // (example.com para A/AAAA de la cache, alias.example.com
+    // para la cadena CNAME de M-445), tipo A (1) o AAAA (28,
+    // M-442), clase IN (1). El id varia por consulta para que
+    // una respuesta vieja no se cuele como respuesta de otra.
     let dns_len = 12 + qname.len() + 4;
     let udp_len = 8 + dns_len;
     let frame_len = 14 + 20 + udp_len;
@@ -10747,6 +10752,128 @@ unsafe fn dns_skip_name(msg: *mut u8, msg_len: usize, mut off: usize) -> Option<
     }
 }
 
+// M-445: cadena CNAME acotada sobre el cliente DNS de la
+// etapa 10e y la cache M-442. Se siguen como maximo 4 saltos
+// CNAME (tipo 5) dentro de la misma respuesta: cada destino
+// se expande a formato de cable validado (etiquetas ASCII
+// imprimibles sin punto, punteros de compresion con tope de
+// saltos, nombre expandido de hasta 64 bytes), debe diferir
+// de todos los nombres ya vistos en la cadena (sin ciclos) y
+// el registro A/AAAA final solo vale si su dueno es el nombre
+// final de la cadena. El TTL devuelto es el minimo de la
+// cadena y del registro final. Sin DNAME, sin re-consulta
+// recursiva a otro servidor si la respuesta trae solo el
+// CNAME sin el registro final, y el alias no se cachea: la
+// cache M-442 sigue guardando example.com como hasta hoy.
+const DNS_CNAME_MAX_HOPS: u8 = 4;
+const DNS_NAME_MAX: usize = 64;
+
+// Expande un nombre DNS (etiquetas y/o punteros de compresion)
+// a formato de cable en `out` y devuelve su longitud con el
+// cero final, o None si se sale del mensaje, el puntero gira
+// en circulo (tope de 8 saltos), una etiqueta no es ASCII
+// imprimible sin punto o el nombre expandido pasa de 64 bytes.
+unsafe fn dns_expand_name(
+    msg: *mut u8,
+    msg_len: usize,
+    off: usize,
+    out: &mut [u8; DNS_NAME_MAX],
+) -> Option<usize> {
+    let mut pos = off;
+    let mut out_len = 0usize;
+    let mut jumps = 0usize;
+    loop {
+        if pos >= msg_len {
+            return None;
+        }
+        let len = ptr::read_volatile(msg.add(pos)) as usize;
+        if len == 0 {
+            if out_len + 1 > DNS_NAME_MAX {
+                return None;
+            }
+            out[out_len] = 0;
+            return Some(out_len + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            if pos + 1 >= msg_len || jumps >= 8 {
+                return None;
+            }
+            let target =
+                ((len & 0x3F) << 8) | ptr::read_volatile(msg.add(pos + 1)) as usize;
+            if target >= msg_len {
+                return None;
+            }
+            pos = target;
+            jumps += 1;
+            continue;
+        }
+        if len & 0xC0 != 0
+            || pos + 1 + len > msg_len
+            || out_len + 1 + len >= DNS_NAME_MAX
+        {
+            return None;
+        }
+        out[out_len] = len as u8;
+        for i in 0..len {
+            let b = ptr::read_volatile(msg.add(pos + 1 + i));
+            if !(0x21..=0x7E).contains(&b) || b == b'.' {
+                return None;
+            }
+            out[out_len + 1 + i] = b;
+        }
+        out_len += 1 + len;
+        pos += 1 + len;
+    }
+}
+
+// Igualdad de nombres en formato de cable sin distinguir
+// mayusculas ASCII, como manda DNS.
+fn dns_name_eq_wire(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+// Imprime un nombre en formato de cable ya validado como
+// etiquetas separadas por punto (sin punto final).
+unsafe fn print_dns_wire_name(name: &[u8]) {
+    let mut off = 0usize;
+    let mut first = true;
+    while off < name.len() {
+        let len = name[off] as usize;
+        if len == 0 {
+            if first {
+                print(".");
+            }
+            return;
+        }
+        if !first {
+            print(".");
+        }
+        first = false;
+        for i in 0..len {
+            if off + 1 + i >= name.len() {
+                return;
+            }
+            let ch = name[off + 1 + i];
+            print(core::str::from_utf8_unchecked(&[ch]));
+        }
+        off += 1 + len;
+    }
+}
+
+// Devuelve (direccion, longitud, TTL efectivo, respuestas,
+// saltos CNAME seguidos, nombre final en formato de cable y
+// su longitud). Con 0 saltos es la respuesta directa de
+// siempre; con saltos, la direccion es la del registro cuyo
+// dueno es el destino final de la cadena CNAME verificada.
+#[allow(clippy::too_many_arguments)]
 unsafe fn dns_parse(
     r: *mut u8,
     len: u32,
@@ -10754,9 +10881,10 @@ unsafe fn dns_parse(
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
     dns_ip: &[u8; 4],
+    qname: &[u8],
     qtype: u16,
     id: u16,
-) -> Option<([u8; 16], u8, u32, u16)> {
+) -> Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8)> {
     // Solo A (4 bytes) y AAAA (16 bytes, M-442): otro tipo no
     // se parsea ni se guarda en cache.
     let want_rdlen: usize = match qtype {
@@ -10764,6 +10892,9 @@ unsafe fn dns_parse(
         28 => 16,
         _ => return None,
     };
+    if qname.is_empty() || qname.len() > DNS_NAME_MAX || qname[qname.len() - 1] != 0 {
+        return None;
+    }
     if len < 10 + 14 + 20 + 8 + 12 {
         return None;
     }
@@ -10856,9 +10987,8 @@ unsafe fn dns_parse(
     if qd != 1 || an == 0 {
         return None;
     }
-    // La pregunta debe ser la nuestra: example.com, el qtype
-    // pedido (A o AAAA) y clase IN.
-    let qname: &[u8] = b"\x07example\x03com\x00";
+    // La pregunta debe ser la nuestra: el nombre pedido, el
+    // qtype pedido (A o AAAA) y clase IN.
     if msg_len < 12 + qname.len() + 4 {
         return None;
     }
@@ -10872,38 +11002,127 @@ unsafe fn dns_parse(
         return None;
     }
     off += 4;
-    // Recorrer respuestas hasta el primer registro del tipo
-    // pedido; el nombre puede venir comprimido (puntero).
-    for _ in 0..an {
-        off = dns_skip_name(msg, msg_len, off)?;
-        if off + 10 > msg_len {
-            return None;
-        }
-        let rtype = be16(off);
-        let rclass = be16(off + 2);
-        let ttl = ((be16(off + 4) as u32) << 16) | be16(off + 6) as u32;
-        let rdlen = be16(off + 8) as usize;
-        off += 10;
-        if off + rdlen > msg_len {
-            return None;
-        }
-        if rtype == qtype && rclass == 1 && rdlen == want_rdlen {
-            let mut addr = [0u8; 16];
-            let mut nonzero = false;
-            for i in 0..rdlen {
-                addr[i] = ptr::read_volatile(msg.add(off + i));
-                if addr[i] != 0 {
-                    nonzero = true;
-                }
-            }
-            if !nonzero {
+    let answers_off = off;
+    // Cadena CNAME acotada (M-445): pasadas sobre las
+    // respuestas. En cada pasada se acepta el registro del
+    // tipo pedido cuyo dueno es el nombre actual, o se anota
+    // el CNAME (tipo 5) de ese dueno para saltar a su destino
+    // en la pasada siguiente; asi el orden de los registros
+    // en la respuesta no importa. Un destino ya visto en la
+    // cadena (ciclo), un quinto salto o dos CNAME distintos
+    // para el mismo dueno invalidan la respuesta entera.
+    let mut current = [0u8; DNS_NAME_MAX];
+    current[..qname.len()].copy_from_slice(qname);
+    let mut current_len = qname.len();
+    let mut visited = [[0u8; DNS_NAME_MAX]; (DNS_CNAME_MAX_HOPS as usize) + 1];
+    let mut visited_len = [0usize; (DNS_CNAME_MAX_HOPS as usize) + 1];
+    visited[0][..qname.len()].copy_from_slice(qname);
+    visited_len[0] = qname.len();
+    let mut visited_count = 1usize;
+    let mut hops: u8 = 0;
+    let mut chain_ttl: u32 = u32::MAX;
+    loop {
+        let mut found_cname: Option<([u8; DNS_NAME_MAX], usize, u32)> = None;
+        off = answers_off;
+        for _ in 0..an {
+            let owner_off = off;
+            off = dns_skip_name(msg, msg_len, off)?;
+            if off + 10 > msg_len {
                 return None;
             }
-            return Some((addr, rdlen as u8, ttl, an));
+            let rtype = be16(off);
+            let rclass = be16(off + 2);
+            let ttl = ((be16(off + 4) as u32) << 16) | be16(off + 6) as u32;
+            let rdlen = be16(off + 8) as usize;
+            off += 10;
+            if off + rdlen > msg_len {
+                return None;
+            }
+            let rdata_off = off;
+            if rclass == 1 && (rtype == qtype || rtype == 5) {
+                let mut owner = [0u8; DNS_NAME_MAX];
+                if let Some(owner_len) = dns_expand_name(msg, msg_len, owner_off, &mut owner) {
+                    if dns_name_eq_wire(&owner[..owner_len], &current[..current_len]) {
+                        if rtype == qtype && rdlen == want_rdlen {
+                            let mut addr = [0u8; 16];
+                            let mut nonzero = false;
+                            for i in 0..rdlen {
+                                addr[i] = ptr::read_volatile(msg.add(rdata_off + i));
+                                if addr[i] != 0 {
+                                    nonzero = true;
+                                }
+                            }
+                            if !nonzero {
+                                return None;
+                            }
+                            let ttl_eff = chain_ttl.min(ttl);
+                            return Some((
+                                addr,
+                                rdlen as u8,
+                                ttl_eff,
+                                an,
+                                hops,
+                                current,
+                                current_len as u8,
+                            ));
+                        }
+                        if rtype == 5 {
+                            // El destino debe ocupar exactamente
+                            // el RDATA (etiquetas o un puntero).
+                            if dns_skip_name(msg, msg_len, rdata_off)?
+                                != rdata_off + rdlen
+                            {
+                                return None;
+                            }
+                            let mut target = [0u8; DNS_NAME_MAX];
+                            let target_len =
+                                dns_expand_name(msg, msg_len, rdata_off, &mut target)?;
+                            if target_len <= 1 {
+                                return None; // destino raiz o vacio
+                            }
+                            match &found_cname {
+                                None => {
+                                    found_cname = Some((target, target_len, ttl));
+                                }
+                                Some((prev, prev_len, _)) => {
+                                    if !dns_name_eq_wire(
+                                        &prev[..*prev_len],
+                                        &target[..target_len],
+                                    ) {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off += rdlen;
         }
-        off += rdlen;
+        match found_cname {
+            Some((target, target_len, cname_ttl)) => {
+                if hops >= DNS_CNAME_MAX_HOPS {
+                    return None;
+                }
+                for i in 0..visited_count {
+                    if dns_name_eq_wire(
+                        &visited[i][..visited_len[i]],
+                        &target[..target_len],
+                    ) {
+                        return None; // ciclo en la cadena
+                    }
+                }
+                hops += 1;
+                chain_ttl = chain_ttl.min(cname_ttl);
+                current = target;
+                current_len = target_len;
+                visited[visited_count] = target;
+                visited_len[visited_count] = target_len;
+                visited_count += 1;
+            }
+            None => return None,
+        }
     }
-    None
 }
 
 // M-442: cache DNS en memoria acotada con TTL por ticks APIC,
@@ -11114,11 +11333,17 @@ unsafe fn dns_query_network(
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
     dns_ip: &[u8; 4],
+    qname: &[u8],
     qtype: u16,
     id: u16,
-) -> (bool, Option<([u8; 16], u8, u32, u16)>) {
+) -> (
+    bool,
+    Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8)>,
+) {
     net_repost(rx, io, 0, *rx_idx);
-    let tx_ok = dns_send(tx, io, *tx_idx, mac, gateway_mac, src_ip, dns_ip, qtype, id);
+    let tx_ok = dns_send(
+        tx, io, *tx_idx, mac, gateway_mac, src_ip, dns_ip, qname, qtype, id,
+    );
     *tx_idx += 1;
     if !tx_ok {
         return (false, None);
@@ -11133,6 +11358,7 @@ unsafe fn dns_query_network(
                     gateway_mac,
                     src_ip,
                     dns_ip,
+                    qname,
                     qtype,
                     id,
                 );
@@ -11432,6 +11658,7 @@ unsafe fn report_net() {
     let mut tcp_ok = false;
     let mut dns_ok = false;
     let mut dns_cache_ok = false;
+    let mut dns_cname_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -11765,12 +11992,14 @@ unsafe fn report_net() {
                                             let (dns_tx, parsed) = dns_query_network(
                                                 &tx, &rx, io, &mut rx_idx, &mut tx_idx,
                                                 &mac, &gateway_mac, &src_ip, &ack.dns,
-                                                1, DNS_ID,
+                                                qname, 1, DNS_ID,
                                             );
                                             print("dns consulta A tx usado ");
                                             print(if dns_tx { "si" } else { "no" });
                                             print("\n");
-                                            if let Some((addr, alen, ttl, answers)) = parsed {
+                                            if let Some((addr, alen, ttl, answers, _hops, _final, _flen)) =
+                                                parsed
+                                            {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
                                                 print("dns respuesta: example.com -> ");
                                                 print_ip(&a);
@@ -11865,9 +12094,12 @@ unsafe fn report_net() {
                                                     let (_tx2, parsed2) = dns_query_network(
                                                         &tx, &rx, io, &mut rx_idx,
                                                         &mut tx_idx, &mac, &gateway_mac,
-                                                        &src_ip, &ack.dns, 1, DNS_ID + 1,
+                                                        &src_ip, &ack.dns, qname, 1,
+                                                        DNS_ID + 1,
                                                     );
-                                                    if let Some((addr, alen, ttl, _an)) = parsed2 {
+                                                    if let Some((addr, alen, ttl, _an, _h, _f, _fl)) =
+                                                        parsed2
+                                                    {
                                                         let a = [addr[0], addr[1], addr[2], addr[3]];
                                                         refetch_ok = Some(a) == dns_addr_a;
                                                         print("dns respuesta tras vencimiento: example.com -> ");
@@ -11911,13 +12143,20 @@ unsafe fn report_net() {
                                                 let (aaaa_tx, parsed_aaaa) = dns_query_network(
                                                     &tx, &rx, io, &mut rx_idx, &mut tx_idx,
                                                     &mac, &gateway_mac, &src_ip, &ack.dns,
-                                                    28, DNS_ID + 2,
+                                                    qname, 28, DNS_ID + 2,
                                                 );
                                                 print("dns consulta AAAA tx usado ");
                                                 print(if aaaa_tx { "si" } else { "no" });
                                                 print("\n");
-                                                if let Some((addr, alen, ttl, answers)) =
-                                                    parsed_aaaa
+                                                if let Some((
+                                                    addr,
+                                                    alen,
+                                                    ttl,
+                                                    answers,
+                                                    _hops,
+                                                    _final,
+                                                    _flen,
+                                                )) = parsed_aaaa
                                                 {
                                                     print("dns respuesta AAAA: example.com -> ");
                                                     print_ipv6(&addr);
@@ -11963,6 +12202,71 @@ unsafe fn report_net() {
                                             if !dns_cache_ok {
                                                 print("red virtio-net: la cache DNS con TTL/AAAA no verifico, sin OK M-442\n");
                                             }
+                                            // Cadena CNAME (M-445):
+                                            // consulta A de un alias
+                                            // y seguimiento acotado
+                                            // del CNAME hasta el A
+                                            // final en la misma
+                                            // respuesta. El alias no
+                                            // se cachea (declarado):
+                                            // cada `red` lo vuelve a
+                                            // consultar por UDP. El
+                                            // marcador exige 1 salto
+                                            // verificado hasta
+                                            // example.com con su A.
+                                            let alias_qname: &[u8] =
+                                                b"\x05alias\x07example\x03com\x00";
+                                            print("dns consulta A alias.example.com a ");
+                                            print_ip(&ack.dns);
+                                            print(" udp 0x4344->53 cname\n");
+                                            let (cname_tx, parsed_cname) = dns_query_network(
+                                                &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                alias_qname, 1, DNS_ID + 3,
+                                            );
+                                            print("dns consulta A alias.example.com tx usado ");
+                                            print(if cname_tx { "si" } else { "no" });
+                                            print("\n");
+                                            if let Some((
+                                                addr,
+                                                alen,
+                                                ttl,
+                                                answers,
+                                                hops,
+                                                final_name,
+                                                final_len,
+                                            )) = parsed_cname
+                                            {
+                                                let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                print("dns cname: alias.example.com -> ");
+                                                print_dns_wire_name(
+                                                    &final_name[..final_len as usize],
+                                                );
+                                                print(" (");
+                                                print_u64(hops as u64);
+                                                print(if hops == 1 {
+                                                    " salto) resuelto A -> "
+                                                } else {
+                                                    " saltos) resuelto A -> "
+                                                });
+                                                print_ip(&a);
+                                                print(" ttl s ");
+                                                print_u64(ttl as u64);
+                                                print(" respuestas ");
+                                                print_u64(answers as u64);
+                                                print(" alias sin cachear\n");
+                                                dns_cname_ok = hops == 1
+                                                    && alen == 4
+                                                    && ttl > 0
+                                                    && answers >= 2
+                                                    && dns_name_eq_wire(
+                                                        &final_name[..final_len as usize],
+                                                        qname,
+                                                    );
+                                            }
+                                            if !dns_cname_ok {
+                                                print("red virtio-net: la cadena CNAME no verifico, sin OK M-445\n");
+                                            }
                                         }
                                         if !dns_ok {
                                             print("red virtio-net: la respuesta DNS no verifico, sin OK de etapa 10e\n");
@@ -12005,6 +12309,9 @@ unsafe fn report_net() {
     }
     if dns_cache_ok {
         serial_write("CHASEOS_RUST_DNS_CACHE_OK\n");
+    }
+    if dns_cname_ok {
+        serial_write("CHASEOS_RUST_DNS_CNAME_OK\n");
     }
 }
 
@@ -14782,7 +15089,7 @@ unsafe fn print_help() {
     print("  nvme      disco NVMe fisico solo lectura: Identify y bloque 0\n");
     print("  ahci      disco SATA/AHCI solo lectura: IDENTIFY y sector 0\n");
     print("  fatw      FAT escritura acotada: PRUEBA.TXT con diario datos/FAT/directorio\n");
-    print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
+    print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS A/AAAA/CNAME\n");
     print("  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP\n");
     print("  wifi      WiFi M-444: pila 802.11 + deteccion ath9k/MT7921/Intel (sin hardware real todavia)\n");
     print("  tareas    planificador cooperativo\n");
