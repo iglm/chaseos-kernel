@@ -483,6 +483,22 @@ aplique, prueba en hardware real declarada como tal.
    de calibración por carga, 516 ticks/s). Límites: sin hubs,
    cursor por software. Evidencia
    `evidencia/prueba-qemu-m464-usb-mouse-cursor-2026-12-24.log`.
+6s. ✅ M-465 desconexión en caliente del ratón USB
+   (2026-12-24): evento de cambio de puerto xHCI distinguido
+   por puerto (teclado/ratón/ajeno); ratón retirado (CCS=0)
+   apaga solo el ratón, limpia PORTSC y deja vivos teclado,
+   IRQ y cursor; TRB del ratón fallado con puerto vacío
+   cuenta como desconexión, no como error. En QEMU
+   `device_del usbmouse`: puerto 6 anunciado, `eco
+   tras-raton-fuera` por teclado USB tras retirarlo (teclas
+   91 a 112, 21 tras la desconexión, 0 errores), cursor
+   106/106 y PPM con los mismos 65 blancos en 671,432,
+   222 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_MOUSE_HOTUNPLUG_OK`. Suite: 80 derivados,
+   79 exigibles, 1 exento ath9k, sin ensanche (963 ticks/s).
+   Límites: sin hubs, sin re-conexión en caliente del ratón.
+   Evidencia
+   `evidencia/prueba-qemu-m465-usb-mouse-hotunplug-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

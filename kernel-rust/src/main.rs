@@ -14546,6 +14546,9 @@ static mut USB_HID_OP: u64 = 0;
 static mut USB_HID_RUNTIME: u64 = 0;
 static mut USB_HID_DOORBELL: u64 = 0;
 static mut USB_HID_SLOT: u32 = 0;
+// M-465: puerto raiz del teclado, para distinguir su cambio
+// de puerto del del raton (retirar el raton no apaga el teclado).
+static mut USB_HID_PORT: u32 = 0;
 static mut USB_HID_DCI: u32 = 0;
 static mut USB_HID_EVT_RING: *mut u8 = ptr::null_mut();
 static mut USB_HID_EVT_IDX: usize = 0;
@@ -14614,6 +14617,12 @@ static mut USB_MOUSE_DY_TOTAL: i64 = 0;
 static mut USB_MOUSE_BUTTONS: u8 = 0;
 static mut USB_MOUSE_BUTTONS_SEEN: u8 = 0;
 static mut USB_MOUSE_ERRORS: u64 = 0;
+// M-465: desconexion en caliente del raton. Al ver su puerto
+// sin CCS (o su TRB fallar con el puerto ya vacio) se apaga
+// solo el raton, se anota cuantas teclas USB iban entregadas
+// y el marcador exige teclas nuevas tras la desconexion.
+static mut USB_MOUSE_GONE: bool = false;
+static mut USB_MOUSE_KEYS_AT_GONE: u64 = 0;
 static mut USB_HID_REPEAT_CODE: u8 = 0;
 static mut USB_HID_REPEAT_MODIFIERS: u8 = 0;
 static mut USB_HID_REPEAT_NEXT_TICK: u64 = 0;
@@ -14901,6 +14910,53 @@ unsafe fn usb_mouse_enqueue() {
     xhci_w32(USB_HID_DOORBELL + (USB_MOUSE_SLOT as u64) * 4, USB_MOUSE_DCI);
 }
 
+// M-465: marca el raton como retirado en caliente una sola
+// vez: apaga solo su estado (botones a cero para que el
+// cursor no quede en amarillo) y anota las teclas USB
+// entregadas hasta ese momento. Teclado, IRQ y cursor siguen.
+unsafe fn usb_mouse_mark_gone() {
+    if USB_MOUSE_GONE {
+        return;
+    }
+    USB_MOUSE_GONE = true;
+    USB_MOUSE_ACTIVE = false;
+    USB_MOUSE_PENDING = false;
+    USB_MOUSE_BUTTONS = 0;
+    USB_MOUSE_KEYS_AT_GONE = USB_HID_TERMINAL_KEYS;
+    print("\nusb raton desconectado en caliente: puerto ");
+    print_u64(USB_MOUSE_PORT as u64);
+    print(", teclado USB sigue vivo (teclea y repite usb)\n");
+}
+
+// M-465: evento de cambio de puerto (tipo 34) distinguido por
+// puerto. Devuelve true si el cambio no es del teclado y ya
+// quedo atendido: raton retirado (CCS=0 en su PORTSC), raton
+// ya retirado, o puerto ajeno a ambos. Limpia los bits de
+// cambio del PORTSC con el mismo patron de la enumeracion
+// (PP preservado, RW1C 17-23 en 1). False solo si es el
+// puerto del teclado (o desconocido): ahi manda apagarlo.
+unsafe fn usb_handle_port_change(port: u32) -> bool {
+    if port == 0 || USB_HID_OP == 0 {
+        return false;
+    }
+    let addr = USB_HID_OP + 0x400 + ((port as u64) - 1) * 0x10;
+    let portsc = xhci_r32(addr);
+    xhci_w32(addr, (portsc & (1 << 9)) | 0x00FE_0000);
+    if port == USB_MOUSE_PORT && USB_MOUSE_PORT != 0 {
+        if portsc & 1 == 0 {
+            usb_mouse_mark_gone();
+        }
+        return true;
+    }
+    if USB_HID_PORT != 0 && port != USB_HID_PORT {
+        print("\nusb: cambio en puerto ajeno ");
+        print_u64(port as u64);
+        print(", teclado y raton siguen\n");
+        return true;
+    }
+    false
+}
+
 // Consume un informe boot de raton ya completado y encola el
 // siguiente. Un informe malo se cuenta y apaga solo el raton
 // (declarado en el segundo `usb`), sin tumbar el teclado.
@@ -14908,6 +14964,17 @@ unsafe fn usb_mouse_handle(code: u32, residual: u32) {
     USB_MOUSE_PENDING = false;
     let got = USB_MOUSE_REPORT_LEN.saturating_sub(residual);
     if (code != 1 && code != 13) || got < 3 {
+        // M-465: si el TRB fallo porque retiraron el raton
+        // (su puerto ya sin CCS), eso es desconexion en
+        // caliente, no error del raton: no se cuenta como
+        // error y el teclado sigue vivo.
+        if USB_MOUSE_PORT != 0 && USB_HID_OP != 0 {
+            let addr = USB_HID_OP + 0x400 + ((USB_MOUSE_PORT as u64) - 1) * 0x10;
+            if xhci_r32(addr) & 1 == 0 {
+                usb_mouse_mark_gone();
+                return;
+            }
+        }
         USB_MOUSE_ERRORS += 1;
         USB_MOUSE_ACTIVE = false;
         return;
@@ -15097,7 +15164,12 @@ unsafe fn usb_hid_set_led() {
         let kind = (control >> 10) & 0x3F;
         let code = status >> 24;
         if kind == 34 {
-            USB_HID_PORT_GONE = true;
+            // M-465: solo el cambio del puerto del teclado
+            // apaga el teclado; el del raton se atiende y la
+            // espera del SET_REPORT sigue.
+            if !usb_handle_port_change((param >> 24) as u32) {
+                USB_HID_PORT_GONE = true;
+            }
             continue;
         }
         if kind == 32
@@ -15214,6 +15286,17 @@ unsafe fn usb_hid_poll() {
         let kind = (control >> 10) & 0x3F;
         let code = status >> 24;
         if kind == 34 {
+            // M-465: retirar el raton (u otro puerto ajeno)
+            // no tumba el teclado ni la IRQ: se atiende, se
+            // re-arma IE y el sondeo sigue. Solo el puerto
+            // del teclado apaga el teclado USB.
+            if usb_handle_port_change((param >> 24) as u32) {
+                print_prompt();
+                if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+                    xhci_w32(USB_HID_RUNTIME + 0x20, 0b10);
+                }
+                continue;
+            }
             xhci_irq_disable();
             USB_HID_ACTIVE = false;
             USB_HID_PENDING = false;
@@ -15875,6 +15958,8 @@ unsafe fn usb_mouse_enumerate(
     USB_MOUSE_BUTTONS = 0;
     USB_MOUSE_BUTTONS_SEEN = 0;
     USB_MOUSE_ERRORS = 0;
+    USB_MOUSE_GONE = false;
+    USB_MOUSE_KEYS_AT_GONE = 0;
     USB_MOUSE_ACTIVE = true;
     usb_mouse_enqueue();
     print("usb raton hid persistente: puerto ");
@@ -16006,6 +16091,30 @@ unsafe fn report_usb() {
                 && hits == opaque
             {
                 serial_write("CHASEOS_RUST_USB_MOUSE_CURSOR_OK\n");
+            }
+            // M-465: desconexion en caliente verificada solo
+            // si el raton se retiro, el teclado USB entrego
+            // teclas nuevas despues y el cursor sigue visible
+            // con sus pixeles releyendo el framebuffer.
+            if USB_MOUSE_GONE {
+                let keys_after = USB_HID_TERMINAL_KEYS
+                    .saturating_sub(USB_MOUSE_KEYS_AT_GONE);
+                print("usb raton desconexion en caliente: puerto ");
+                print_u64(USB_MOUSE_PORT as u64);
+                print(" retirado, teclado USB vivo si, teclas tras desconexion ");
+                print_u64(keys_after);
+                print(", cursor pixeles ");
+                print_u64(hits);
+                print("/");
+                print_u64(opaque);
+                print("\n");
+                if keys_after > 0
+                    && USB_MOUSE_REPORTS > 0
+                    && opaque > 0
+                    && hits == opaque
+                {
+                    serial_write("CHASEOS_RUST_USB_MOUSE_HOTUNPLUG_OK\n");
+                }
             }
         } else {
             print("usb raton hid: sin segundo dispositivo raton boot enumerado\n");
@@ -16950,6 +17059,7 @@ unsafe fn report_usb() {
         USB_HID_RUNTIME = xhci.runtime;
         USB_HID_DOORBELL = xhci.doorbell;
         USB_HID_SLOT = slot;
+        USB_HID_PORT = port;
         USB_HID_DCI = dci;
         USB_HID_EVT_RING = evt_ring;
         USB_HID_EVT_IDX = xhci.evt_idx;

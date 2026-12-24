@@ -1034,6 +1034,34 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   largos, memoria DMA retenida hasta apagar, sin WiFi real
   todavía. Evidencia
   `evidencia/prueba-qemu-m464-usb-mouse-cursor-2026-12-24.log`.
+- **Desconexión en caliente del ratón USB** (M-465, marcador
+  `CHASEOS_RUST_USB_MOUSE_HOTUNPLUG_OK`): el evento de cambio
+  de puerto xHCI (tipo 34) se distingue por puerto —antes
+  cualquier cambio apagaba el teclado—; si es el puerto del
+  ratón y su PORTSC ya no tiene CCS, se apaga solo el ratón
+  (botones a cero para que el cursor no quede en amarillo),
+  se limpian los bits de cambio del PORTSC y teclado, IRQ y
+  cursor siguen vivos. Lo mismo si el TRB de informe del
+  ratón falla con su puerto ya vacío: es desconexión, no
+  error contado. Un puerto ajeno a ambos también se atiende
+  sin apagar nada; solo el puerto del teclado lo apaga. El
+  tercer `usb` emite el marcador solo con teclas USB nuevas
+  entregadas tras la desconexión y píxeles del cursor
+  releyendo el framebuffer. En QEMU (`device_del usbmouse`
+  con el teclado vivo): anuncio en el puerto 6, `eco
+  tras-raton-fuera` tecleado entero por el teclado USB tras
+  retirar el ratón (teclas 91 a 112, 21 tras la desconexión,
+  0 errores), cursor x=670 y=430 píxeles 106/106, captura PPM
+  externa con los mismos 65 blancos en la caja 671,432 que
+  antes de retirarlo, 222 interrupciones xHCI con 0 ajenas.
+  Suite: 80 marcadores derivados, 79 exigibles en QEMU y
+  1 exento ath9k, sin ensanche de calibración (segunda
+  medición 963 ticks/s). Límites honestos: sin hubs, sin
+  re-conexión en caliente del ratón todavía (repetir `usb`
+  con el teclado vivo informa estado, no re-enumera el
+  ratón), memoria DMA retenida hasta apagar, sin WiFi real
+  todavía. Evidencia
+  `evidencia/prueba-qemu-m465-usb-mouse-hotunplug-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
