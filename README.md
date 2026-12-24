@@ -544,12 +544,44 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   honesto: mismo espacio virtual en identidad para el resto,
   sin ASLR ni cargador de programas todavía; sigue sin Wi-Fi en
   el kernel propio y ChaseOS Debian sigue siendo el usable.
+- **USB xHCI: enumeración** (M-442, comando `usb`, marcador
+  `CHASEOS_RUST_XHCI_OK`): controlador propio desde la
+  especificación pública xHCI, cero crates y por sondeo sin IRQ
+  todavía. Descubre el controlador por clase PCI `0C0330`, lee
+  los registros de capacidad y operación por MMIO, reclama la
+  propiedad legada si el firmware la retiene, para y resetea el
+  controlador, monta DCBAA (con scratchpad si lo pide), anillo
+  de comandos y anillo de eventos con ERST, resetea el primer
+  puerto conectado, habilita ranura (Enable Slot), direcciona
+  el dispositivo (Address Device con contextos de entrada y
+  EP0) y lo enumera por el endpoint de control:
+  GET_DESCRIPTOR de dispositivo y de configuración con la clase
+  de la primera interfaz, corrección del paquete EP0 con
+  Evaluate Context si difiere y SET_CONFIGURATION, todo con
+  código de completado 1 verificado. Medido en QEMU q35 con
+  `qemu-xhci` y teclado USB: OVMF deja el BAR0 en
+  `0xC000000000` (768 GiB, fuera del mapa identidad), así que el
+  driver lo reubica bajo 4 GiB en un hueco PCI libre (evitando
+  el ECAM de `0xE0000000`) y solo lo acepta si los registros de
+  capacidad responden sanos, restaurando el BAR original si no;
+  capacidad versión `0x0100`, 8 puertos, 64 ranuras, contexto
+  de 32 bytes, puerto 5 HS, ranura 1, dirección USB 1, teclado
+  `0627:0001` clase HID 3/1/1, configuración de 34 bytes. La
+  misma enumeración verificó un almacenamiento USB SuperSpeed
+  `46f4:0001` clase 8/6/80 en el puerto 1. Límite honesto: un
+  solo dispositivo en el puerto raíz sin hubs, sin informes HID
+  ni transferencias bulk todavía, y al cerrar el comando se
+  detiene el controlador y se devuelve la arena como los demás
+  drivers por comando; estado persistente con IRQ es el paso
+  siguiente. Sigue sin Wi-Fi en el kernel propio y ChaseOS
+  Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12t-2026-12-24.log` (la prueba
-  inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
-  `sendkey a`, `sendkey backspace`, `sendkey shift`,
-  `mouse_move`, `mouse_button`).
+  `evidencia/prueba-qemu-etapa12t-m442-usb-2026-12-24.log` (la
+  prueba inyecta teclas y ratón PS/2 reales por el monitor de
+  QEMU: `sendkey a`, `sendkey backspace`, `sendkey shift`,
+  `mouse_move`, `mouse_button`, y adjunta `qemu-xhci` con
+  teclado USB para el comando `usb`).
 
 ## Arquitectura híbrida
 
@@ -595,7 +627,9 @@ virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
-audio todavía), puerta syscall `int 0x80` con un primer
+audio todavía), USB solo enumeración xHCI de un dispositivo en
+el puerto raíz por comando (sin hubs, informes HID, bulk ni
+estado persistente todavía), puerta syscall `int 0x80` con un primer
 programa en anillo 3 con punteros validados contra su rango,
 páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por

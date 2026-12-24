@@ -112,7 +112,13 @@
 //! codigo propio por proceso (etapa 12t, M-439): cada hueco
 //! tiene su pagina fisica de codigo RX, mapeada en la misma
 //! direccion virtual en su mapa; el codigo ajeno queda
-//! supervisor en las direcciones fisicas de los demas.
+//! supervisor en las direcciones fisicas de los demas, y USB
+//! xHCI propio (M-442, comando `usb`): descubrimiento PCI por
+//! clase 0C0330, registros de capacidad/operacion por MMIO,
+//! anillos de comandos y eventos, reset de puerto, Enable Slot,
+//! Address Device y enumeracion por EP0 con descriptores de
+//! dispositivo y configuracion y SET_CONFIGURATION verificados
+//! por sondeo sin IRQ todavia.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -120,7 +126,10 @@
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), planificador en ronda de hasta tres procesos con
+//! todavia), USB solo enumeracion xHCI de un dispositivo en el
+//! puerto raiz por comando (sin hubs, sin informes HID ni bulk
+//! de almacenamiento y sin estado persistente todavia),
+//! planificador en ronda de hasta tres procesos con
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
 //! mapa por proceso ya tiene codigo y datos propios, pero
@@ -8142,6 +8151,1076 @@ unsafe fn report_audio() {
     }
 }
 
+// ---------------- USB xHCI: enumeracion (M-442) ----------------
+// Controlador propio desde la especificacion publica xHCI 1.x y
+// USB 2.0, cero crates, por sondeo sin IRQ (INTE e IMAN.IE en 0;
+// el evento se lee del anillo de eventos, no de una interrupcion
+// todavia): descubrimiento PCI por clase 0C0330, registros de
+// capacidad y de operacion por MMIO del BAR0, reclamo de
+// propiedad legada si el firmware la retiene, parada y reset del
+// controlador, DCBAA con scratchpad si lo pide, anillo de
+// comandos y anillo de eventos con ERST de un segmento, reset
+// del primer puerto conectado, Enable Slot, Address Device con
+// contextos de entrada/dispositivo y EP0, y enumeracion USB por
+// el endpoint de control: GET_DESCRIPTOR de dispositivo y de
+// configuracion (con la clase de la primera interfaz) y
+// SET_CONFIGURATION. El marcador solo sale si todo eso verifica
+// con codigo de completado 1 y descriptores sanos. Limite
+// honesto de esta etapa: un solo dispositivo en el puerto raiz
+// (sin hubs), sin informes HID ni bulk de almacenamiento todavia,
+// y al terminar se detiene el controlador y se devuelve la arena,
+// igual que disco/red/audio prueban por comando; el estado
+// persistente con IRQ es el paso siguiente declarado.
+
+struct Xhci {
+    op: u64,
+    runtime: u64,
+    doorbell: u64,
+    slot: u32,
+    cmd_ring: *mut u8,
+    cmd_idx: usize,
+    cmd_cycle: u32,
+    evt_ring: *mut u8,
+    evt_idx: usize,
+    evt_cycle: u32,
+    ep0_ring: *mut u8,
+    ep0_idx: usize,
+    ep0_cycle: u32,
+}
+
+unsafe fn xhci_r32(addr: u64) -> u32 {
+    ptr::read_volatile(addr as *const u32)
+}
+
+unsafe fn xhci_w32(addr: u64, value: u32) {
+    ptr::write_volatile(addr as *mut u32, value);
+}
+
+unsafe fn xhci_w64(addr: u64, value: u64) {
+    ptr::write_volatile(addr as *mut u64, value);
+}
+
+// Espera acotada por vueltas y por ticks APIC: el tick vale
+// 10 ms antes de `calibrar` y 1 ms despues, asi que el plazo en
+// ticks es generoso y las vueltas impiden colgar sin temporizador.
+unsafe fn xhci_wait_reg(addr: u64, mask: u32, want: u32) -> bool {
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 1000;
+    let mut spins: u64 = 0;
+    while xhci_r32(addr) & mask != want {
+        if spins >= 100_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
+            return xhci_r32(addr) & mask == want;
+        }
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    true
+}
+
+unsafe fn xhci_trb_write(ring: *mut u8, idx: usize, param: u64, status: u32, control: u32) {
+    let trb = ring.add(idx * 16);
+    ptr::write_volatile(trb as *mut u64, param);
+    ptr::write_volatile(trb.add(8) as *mut u32, status);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // El control lleva el bit de ciclo: se escribe ultimo para
+    // que el controlador nunca vea un TRB a medio llenar valido.
+    ptr::write_volatile(trb.add(12) as *mut u32, control);
+}
+
+impl Xhci {
+    // Consume eventos hasta el pedido; los de cambio de puerto
+    // (tipo 34) se cuentan en voz alta y se sigue esperando.
+    // Devuelve (codigo, ranura, endpoint, residuo).
+    unsafe fn wait_event(
+        &mut self,
+        want_type: u32,
+        want_param: u64,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let deadline = APIC_TICKS.load(Ordering::Relaxed) + 1000;
+        let mut spins: u64 = 0;
+        loop {
+            let trb = self.evt_ring.add(self.evt_idx * 16);
+            let control = ptr::read_volatile(trb.add(12) as *const u32);
+            if control & 1 != self.evt_cycle {
+                if spins >= 100_000_000
+                    || APIC_TICKS.load(Ordering::Relaxed) >= deadline
+                {
+                    return None;
+                }
+                asm!("pause", options(nomem, nostack));
+                spins += 1;
+                continue;
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let param = ptr::read_volatile(trb as *const u64);
+            let status = ptr::read_volatile(trb.add(8) as *const u32);
+            self.evt_idx += 1;
+            if self.evt_idx >= 64 {
+                self.evt_idx = 0;
+                self.evt_cycle ^= 1;
+            }
+            // ERDP con EHB=1 limpia el bit de ocupado del evento.
+            xhci_w64(
+                self.runtime + 0x38,
+                (self.evt_ring as u64 + (self.evt_idx as u64) * 16) | (1 << 3),
+            );
+            xhci_w32(self.runtime + 0x20, 1); // IMAN.IP: limpiar
+            xhci_w32(self.op + 0x04, 1 << 3); // USBSTS.EINT: limpiar
+            let kind = (control >> 10) & 0x3F;
+            let code = status >> 24;
+            if kind == 34 {
+                print("xhci evento cambio de puerto ");
+                print_u64(param >> 24);
+                print(" codigo ");
+                print_u64(code as u64);
+                print("\n");
+                continue;
+            }
+            if kind == want_type && (want_param == 0 || param == want_param) {
+                return Some((
+                    code,
+                    control >> 24,
+                    (control >> 16) & 0x1F,
+                    status & 0x00FF_FFFF,
+                ));
+            }
+            print("xhci evento inesperado tipo ");
+            print_u64(kind as u64);
+            print(" codigo ");
+            print_u64(code as u64);
+            print("\n");
+        }
+    }
+
+    unsafe fn command(&mut self, param: u64, control: u32) -> Option<(u32, u32)> {
+        if self.cmd_idx >= 63 {
+            // TRB de enlace: su ciclo debe ser el vigente para
+            // que el controlador lo siga y vuelva al inicio.
+            xhci_trb_write(
+                self.cmd_ring,
+                63,
+                self.cmd_ring as u64,
+                0,
+                (6 << 10) | (1 << 1) | self.cmd_cycle,
+            );
+            self.cmd_idx = 0;
+            self.cmd_cycle ^= 1;
+        }
+        let addr = self.cmd_ring as u64 + (self.cmd_idx as u64) * 16;
+        xhci_trb_write(
+            self.cmd_ring,
+            self.cmd_idx,
+            param,
+            0,
+            control | self.cmd_cycle,
+        );
+        self.cmd_idx += 1;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        xhci_w32(self.doorbell, 0); // timbre del anfitrion
+        match self.wait_event(33, addr) {
+            Some((code, slot, _, _)) => Some((code, slot)),
+            None => None,
+        }
+    }
+
+    unsafe fn ep0_enqueue(&mut self, param: u64, status: u32, control: u32) -> u64 {
+        if self.ep0_idx >= 63 {
+            xhci_trb_write(
+                self.ep0_ring,
+                63,
+                self.ep0_ring as u64,
+                0,
+                (6 << 10) | (1 << 1) | self.ep0_cycle,
+            );
+            self.ep0_idx = 0;
+            self.ep0_cycle ^= 1;
+        }
+        let addr = self.ep0_ring as u64 + (self.ep0_idx as u64) * 16;
+        xhci_trb_write(
+            self.ep0_ring,
+            self.ep0_idx,
+            param,
+            status,
+            control | self.ep0_cycle,
+        );
+        self.ep0_idx += 1;
+        addr
+    }
+
+    // Transferencia de control USB por EP0: SETUP (dato inmediato),
+    // DATA opcional y STATUS con IOC; el evento de transferencia
+    // debe volver con la ranura y el endpoint 1 de esta ranura.
+    unsafe fn control_transfer(
+        &mut self,
+        setup: [u8; 8],
+        buffer: *mut u8,
+        len: u16,
+        dir_in: bool,
+        has_data: bool,
+    ) -> Option<(u32, u32)> {
+        let trt: u32 = if !has_data {
+            0
+        } else if dir_in {
+            3 << 16
+        } else {
+            2 << 16
+        };
+        self.ep0_enqueue(
+            u64::from_le_bytes(setup),
+            8,
+            (2 << 10) | (1 << 6) | trt,
+        );
+        if has_data {
+            self.ep0_enqueue(
+                buffer as u64,
+                len as u32,
+                (3 << 10) | if dir_in { 1 << 16 } else { 0 },
+            );
+        }
+        // STATUS va en direccion contraria a DATA; sin DATA es IN.
+        let status_dir: u32 = if has_data && dir_in { 0 } else { 1 << 16 };
+        let status_addr = self.ep0_enqueue(0, 0, (4 << 10) | (1 << 5) | status_dir);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        xhci_w32(self.doorbell + (self.slot as u64) * 4, 1);
+        match self.wait_event(32, status_addr) {
+            Some((code, slot, endpoint, residual)) => {
+                if slot != self.slot || endpoint != 1 {
+                    print("xhci evento de transferencia ajeno: ranura ");
+                    print_u64(slot as u64);
+                    print(" endpoint ");
+                    print_u64(endpoint as u64);
+                    print("\n");
+                    return None;
+                }
+                Some((code, residual))
+            }
+            None => None,
+        }
+    }
+}
+
+
+// Reubica un BAR MMIO xHCI que el firmware dejo fuera del mapa
+// identidad (4 GiB o mas sin ventana, o 512 GiB o mas) a un hueco
+// libre bajo 4 GiB: sondea el tamano del BAR con MEM apagado,
+// busca candidato sin chocar con framebuffer, arena ni otros
+// BAR de memoria (16 MiB conservadores por BAR ajeno), escribe
+// la direccion nueva y solo la acepta si los registros de
+// capacidad responden sanos ahi; si no, restaura el BAR y el
+// comando PCI originales y devuelve None. Tras un puente PCI
+// cuya ventana no cubra el candidato la verificacion falla y
+// se restaura igual: nunca se declara un MMIO no comprobado.
+unsafe fn xhci_relocate_bar(
+    bus: u32,
+    dev: u32,
+    func: u32,
+    bar0: u32,
+    old_base: u64,
+) -> Option<u64> {
+    let is64 = (bar0 >> 1) & 3 == 2;
+    let cmd_orig = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd_orig & !0x6);
+    pci_write(bus, dev, func, 0x10, 0xFFFF_FFFF);
+    let mask = pci_read(bus, dev, func, 0x10);
+    let size = (!(mask & !0xF)).wrapping_add(1) as u64;
+    print("xhci bar0 tamano sondeado ");
+    print_hex(size, 8);
+    print(" mascara ");
+    print_hex(mask as u64, 8);
+    print("\n");
+    if size < 0x1000 || size > 0x10_0000 || !size.is_power_of_two() {
+        pci_write(bus, dev, func, 0x10, bar0);
+        if is64 {
+            pci_write(bus, dev, func, 0x14, (old_base >> 32) as u32);
+        }
+        pci_write(bus, dev, func, 0x04, cmd_orig);
+        return None;
+    }
+    let fb_bytes = (FB_STRIDE as u64)
+        .saturating_mul(FB_HEIGHT as u64)
+        .saturating_mul(4);
+    // 0xE000_0000 es el ECAM PCIe en q35 (medido: ahi responde
+    // el puente anfitrion, no el xHCI), asi que el candidato se
+    // busca en el hueco PCI bajo el ECAM.
+    let mut candidate = (0xC000_0000u64 + size - 1) & !(size - 1);
+    let mut chosen: u64 = 0;
+    while candidate + size <= 0xE000_0000 {
+        let mut collision = candidate < FB_BASE + fb_bytes
+            && FB_BASE < candidate + size
+            || candidate < ARENA_BASE + ARENA_SIZE
+                && ARENA_BASE < candidate + size;
+        if !collision {
+            'scan: for b in 0..=255u32 {
+                for d in 0..32u32 {
+                    let id0 = pci_read(b, d, 0, 0);
+                    if id0 & 0xFFFF == 0xFFFF {
+                        continue;
+                    }
+                    let header = (pci_read(b, d, 0, 0x0C) >> 16) & 0xFF;
+                    let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+                    for f in 0..funcs {
+                        if b == bus && d == dev && f == func {
+                            continue;
+                        }
+                        let id = if f == 0 { id0 } else { pci_read(b, d, f, 0) };
+                        if id & 0xFFFF == 0xFFFF {
+                            continue;
+                        }
+                        let mut bar_idx = 0u32;
+                        while bar_idx < 6 {
+                            let bar = pci_read(b, d, f, 0x10 + bar_idx * 4);
+                            if bar & 1 == 0 && bar & !0xF != 0 {
+                                let other = (bar & !0xF) as u64;
+                                if candidate < other + 0x100_0000
+                                    && other < candidate + size
+                                {
+                                    collision = true;
+                                    break 'scan;
+                                }
+                            }
+                            bar_idx += if (bar >> 1) & 3 == 2 && bar & 1 == 0 {
+                                2
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if !collision {
+            chosen = candidate;
+            break;
+        }
+        candidate += size;
+    }
+    print("xhci bar0 candidato ");
+    print_hex(chosen, 16);
+    print("\n");
+    if chosen == 0 {
+        pci_write(bus, dev, func, 0x10, bar0);
+        if is64 {
+            pci_write(bus, dev, func, 0x14, (old_base >> 32) as u32);
+        }
+        pci_write(bus, dev, func, 0x04, cmd_orig);
+        return None;
+    }
+    pci_write(bus, dev, func, 0x10, (chosen as u32) | (bar0 & 0xF));
+    if is64 {
+        pci_write(bus, dev, func, 0x14, 0);
+    }
+    pci_write(bus, dev, func, 0x04, cmd_orig | 0x0406);
+    let readback = pci_read(bus, dev, func, 0x10);
+    let cap0 = xhci_r32(chosen);
+    let caplen = cap0 & 0xFF;
+    let version = cap0 >> 16;
+    print("xhci bar0 releido ");
+    print_hex(readback as u64, 8);
+    print(" cap0 en candidato ");
+    print_hex(cap0 as u64, 8);
+    print("\n");
+    if readback & !0xF != chosen as u32
+        || !(0x20..=0x40).contains(&caplen)
+        || version >> 8 != 1
+    {
+        pci_write(bus, dev, func, 0x04, cmd_orig & !0x6);
+        pci_write(bus, dev, func, 0x10, bar0);
+        if is64 {
+            pci_write(bus, dev, func, 0x14, (old_base >> 32) as u32);
+        }
+        pci_write(bus, dev, func, 0x04, cmd_orig);
+        return None;
+    }
+    Some(chosen)
+}
+
+unsafe fn report_usb() {
+    // Descubrimiento PCI: clase 0C (bus serial), subclase 03
+    // (USB), interfaz de programacion 30 (xHCI).
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 {
+                    id0
+                } else {
+                    pci_read(bus, dev, func, 0)
+                };
+                if id & 0xFFFF == 0xFFFF {
+                    continue;
+                }
+                let class = pci_read(bus, dev, func, 0x08) >> 8;
+                if class == 0x0C_0330 && found.is_none() {
+                    found = Some((bus, dev, func, id));
+                }
+            }
+        }
+    }
+    let (bus, dev, func, id) = match found {
+        Some(v) => v,
+        None => {
+            print("usb xhci: no encontrado en PCI (clase 0c0330), sin OK\n");
+            return;
+        }
+    };
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    if bar0 & 1 != 0 {
+        print("usb xhci: BAR0 no es MMIO, transporte no soportado, sin OK\n");
+        return;
+    }
+    let bar_high = if (bar0 >> 1) & 3 == 2 {
+        pci_read(bus, dev, func, 0x14) as u64
+    } else {
+        0
+    };
+    let base = (bar_high << 32) | ((bar0 & !0xF) as u64);
+    print("usb xhci pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" vendedor ");
+    print_hex((id & 0xFFFF) as u64, 4);
+    print(" dispositivo ");
+    print_hex((id >> 16) as u64, 4);
+    print(" clase 0x0c0330 bar0 ");
+    print_hex(base, 16);
+    print("\n");
+    if base == 0 {
+        print("usb xhci: BAR0 en cero, firmware no asigno MMIO, sin OK\n");
+        return;
+    }
+    let mut base = base;
+    if base >= 4 * GIB {
+        // Ventana alta sin cache como la del framebuffer GOP si
+        // el BAR cae dentro de PML4[0]; OVMF en QEMU q35 pone el
+        // xHCI en 0xC0_0000_0000 (768 GiB, medido), fuera de ese
+        // mapa, y ahi la salida honesta es reubicar el BAR bajo
+        // 4 GiB en un hueco PCI libre y verificar los registros
+        // de capacidad en la direccion nueva, restaurando el BAR
+        // original si la verificacion no pasa.
+        let mut mapped = false;
+        if base < 512 * GIB && PAGING_OK.load(Ordering::Relaxed) {
+            let mut used = PAGING_HIGH_WINDOWS.load(Ordering::Relaxed) as usize;
+            if map_range_high(base, 0x1_0000, true, &mut used) {
+                PAGING_HIGH_WINDOWS.store(used as u64, Ordering::Relaxed);
+                let cr3: u64;
+                asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+                asm!("mfence", options(nostack));
+                asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+                mapped = true;
+            }
+        }
+        if !mapped {
+            match xhci_relocate_bar(bus, dev, func, bar0, base) {
+                Some(new_base) => {
+                    print("xhci bar0 reubicado bajo 4 GiB: ");
+                    print_hex(base, 16);
+                    print(" -> ");
+                    print_hex(new_base, 16);
+                    print(" verificado por registros de capacidad\n");
+                    base = new_base;
+                }
+                None => {
+                    print("usb xhci: BAR0 fuera del mapa y reubicacion no verifico, sin OK\n");
+                    return;
+                }
+            }
+        }
+    }
+    // Memoria + bus mastering (DMA) y sin IRQ PCI: sondeo.
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0406);
+
+    let mut op: u64 = 0;
+    let mut mark: Option<u64> = None;
+    let ok = 'xhci: {
+        // Registros de capacidad.
+        let cap0 = xhci_r32(base);
+        let caplen = (cap0 & 0xFF) as u64;
+        let version = cap0 >> 16;
+        let hcs1 = xhci_r32(base + 0x04);
+        let hcs2 = xhci_r32(base + 0x08);
+        let hcc1 = xhci_r32(base + 0x10);
+        let dboff = (xhci_r32(base + 0x14) & !3) as u64;
+        let rtsoff = (xhci_r32(base + 0x18) & !0x1F) as u64;
+        let max_slots = hcs1 & 0xFF;
+        let max_ports = hcs1 >> 24;
+        let max_intrs = (hcs1 >> 8) & 0x7FF;
+        let scratchpad = (((hcs2 >> 27) & 0x1F) << 5) | ((hcs2 >> 21) & 0x1F);
+        let ctx_size: u64 = if hcc1 & (1 << 2) != 0 { 64 } else { 32 };
+        print("xhci capacidad: version ");
+        print_hex(version as u64, 4);
+        print(" caplen ");
+        print_u64(caplen);
+        print(" puertos ");
+        print_u64(max_ports as u64);
+        print(" ranuras ");
+        print_u64(max_slots as u64);
+        print(" interrupciones ");
+        print_u64(max_intrs as u64);
+        print(" contexto ");
+        print_u64(ctx_size);
+        print(" bytes scratchpad ");
+        print_u64(scratchpad as u64);
+        print(" ac64 ");
+        print_u64((hcc1 & 1) as u64);
+        print("\n");
+        if caplen < 0x20 || max_slots == 0 || max_ports == 0 || dboff == 0 || rtsoff == 0 {
+            print("xhci capacidad invalida, sin OK\n");
+            break 'xhci false;
+        }
+        op = base + caplen;
+
+        // Capacidades extendidas: reclamar propiedad legada USB
+        // (id 1) antes de parar el controlador, como manda la
+        // especificacion; sin esto el firmware podria seguir
+        // atendiendo el teclado por SMI bajo nuestros pies.
+        let xecp = hcc1 >> 16;
+        if xecp != 0 {
+            let mut off = (xecp as u64) * 4;
+            for _ in 0..64 {
+                let cap = xhci_r32(base + off);
+                let cap_id = cap & 0xFF;
+                let next = (cap >> 8) & 0xFF;
+                if cap_id == 1 {
+                    if cap & (1 << 24) == 0 || cap & (1 << 16) != 0 {
+                        xhci_w32(base + off, cap | (1 << 24));
+                    }
+                    if !xhci_wait_reg(base + off, 1 << 16, 0) {
+                        print("xhci legado: el firmware no solto la propiedad, sin OK\n");
+                        break 'xhci false;
+                    }
+                    let ctl = xhci_r32(base + off + 4);
+                    xhci_w32(base + off + 4, ctl & !0xE011);
+                    print("xhci legado: propiedad del sistema operativo reclamada\n");
+                }
+                if next == 0 {
+                    break;
+                }
+                off += (next as u64) * 4;
+            }
+        }
+
+        // Parada y reset: esperar CNR, bajar Run/Stop, esperar
+        // HCHalted, HCRST hasta que se limpie solo y CNR caiga.
+        if !xhci_wait_reg(op + 0x04, 1 << 11, 0) {
+            print("xhci operacion: CNR no cayo, sin OK\n");
+            break 'xhci false;
+        }
+        if xhci_r32(op) & 1 != 0 {
+            xhci_w32(op, xhci_r32(op) & !0xD);
+            if !xhci_wait_reg(op + 0x04, 1, 1) {
+                print("xhci operacion: no se detuvo (HCHalted), sin OK\n");
+                break 'xhci false;
+            }
+        }
+        xhci_w32(op, xhci_r32(op) | (1 << 1));
+        if !xhci_wait_reg(op, 1 << 1, 0) || !xhci_wait_reg(op + 0x04, 1 << 11, 0) {
+            print("xhci operacion: HCRST no completo, sin OK\n");
+            break 'xhci false;
+        }
+        if xhci_r32(op + 0x08) & 1 == 0 {
+            print("xhci operacion: pagina de 4 KiB no soportada, sin OK\n");
+            break 'xhci false;
+        }
+        let slots_en = core::cmp::min(max_slots, 8);
+        xhci_w32(op + 0x38, slots_en); // CONFIG.MaxSlotsEn
+
+        // Memoria DMA: identidad virtual=fisica y todo bajo
+        // 4 GiB en esta etapa, con la alineacion que pide xHCI.
+        mark = Some(arena_mark());
+        let dcbaa = arena_alloc(((slots_en as u64) + 1) * 8, 64);
+        let cmd_ring = arena_alloc(64 * 16, 64);
+        let evt_ring = arena_alloc(64 * 16, 64);
+        let erst = arena_alloc(16, 64);
+        let ep0_ring = arena_alloc(64 * 16, 64);
+        let dev_ctx = arena_alloc(32 * ctx_size, 64);
+        let input_ctx = arena_alloc(33 * ctx_size, 64);
+        let buffer = arena_alloc(512, 64);
+        let mut scratch_array: *mut u8 = ptr::null_mut();
+        let mut alloc_ok = !dcbaa.is_null()
+            && !cmd_ring.is_null()
+            && !evt_ring.is_null()
+            && !erst.is_null()
+            && !ep0_ring.is_null()
+            && !dev_ctx.is_null()
+            && !input_ctx.is_null()
+            && !buffer.is_null();
+        if alloc_ok && scratchpad > 0 {
+            scratch_array = arena_alloc((scratchpad as u64) * 8, 64);
+            alloc_ok = !scratch_array.is_null();
+            if alloc_ok {
+                ptr::write_bytes(scratch_array, 0, (scratchpad as usize) * 8);
+                for i in 0..scratchpad {
+                    let page = arena_alloc(4096, 4096);
+                    if page.is_null() {
+                        alloc_ok = false;
+                        break;
+                    }
+                    ptr::write_bytes(page, 0, 4096);
+                    ptr::write_volatile(
+                        scratch_array.add((i as usize) * 8) as *mut u64,
+                        page as u64,
+                    );
+                }
+            }
+        }
+        if !alloc_ok
+            || dcbaa as u64 >= 4 * GIB
+            || cmd_ring as u64 >= 4 * GIB
+            || evt_ring as u64 >= 4 * GIB
+            || buffer as u64 >= 4 * GIB
+        {
+            print("xhci: sin memoria DMA bajo 4 GiB en la arena, sin OK\n");
+            break 'xhci false;
+        }
+        ptr::write_bytes(dcbaa, 0, ((slots_en as usize) + 1) * 8);
+        ptr::write_bytes(cmd_ring, 0, 64 * 16);
+        ptr::write_bytes(evt_ring, 0, 64 * 16);
+        ptr::write_bytes(erst, 0, 16);
+        ptr::write_bytes(ep0_ring, 0, 64 * 16);
+        ptr::write_bytes(dev_ctx, 0, (32 * ctx_size) as usize);
+        ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+        ptr::write_bytes(buffer, 0, 512);
+        if scratchpad > 0 {
+            ptr::write_volatile(dcbaa as *mut u64, scratch_array as u64);
+        }
+        // Enlaces de cierre de ambos anillos de productor.
+        xhci_trb_write(cmd_ring, 63, cmd_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+        xhci_trb_write(ep0_ring, 63, ep0_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+        // ERST: un segmento, el anillo de eventos entero.
+        ptr::write_volatile(erst as *mut u64, evt_ring as u64);
+        ptr::write_volatile(erst.add(8) as *mut u32, 64);
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        xhci_w64(op + 0x30, dcbaa as u64); // DCBAAP
+        xhci_w64(op + 0x18, (cmd_ring as u64) | 1); // CRCR, RCS=1
+        xhci_w32(op + 0x14, 0); // DNCTRL: sin notificaciones
+        let runtime = base + rtsoff;
+        xhci_w32(runtime + 0x20, 1); // IMAN: IE=0, IP limpio
+        xhci_w32(runtime + 0x24, 0); // IMOD
+        xhci_w32(runtime + 0x28, 1); // ERSTSZ
+        xhci_w64(runtime + 0x30, erst as u64); // ERSTBA
+        xhci_w64(runtime + 0x38, (evt_ring as u64) | (1 << 3)); // ERDP
+        xhci_w32(op, (xhci_r32(op) & !0xC) | 1); // Run, sin IRQ
+        if !xhci_wait_reg(op + 0x04, 1, 0) {
+            print("xhci operacion: no arranco (HCHalted sigue), sin OK\n");
+            break 'xhci false;
+        }
+        let usb_cmd = xhci_r32(op);
+        let usb_sts = xhci_r32(op + 0x04);
+        print("xhci operacion: usbcmd ");
+        print_hex(usb_cmd as u64, 8);
+        print(" usbsts ");
+        print_hex(usb_sts as u64, 8);
+        print(" dcbaap ");
+        print_hex(dcbaa as u64, 16);
+        print(" crcr ");
+        print_hex(cmd_ring as u64, 16);
+        print("\n");
+        if usb_sts & (1 << 2) != 0 {
+            print("xhci operacion: error de sistema del anfitrion, sin OK\n");
+            break 'xhci false;
+        }
+
+        let mut xhci = Xhci {
+            op,
+            runtime,
+            doorbell: base + dboff,
+            slot: 0,
+            cmd_ring,
+            cmd_idx: 0,
+            cmd_cycle: 1,
+            evt_ring,
+            evt_idx: 0,
+            evt_cycle: 1,
+            ep0_ring,
+            ep0_idx: 0,
+            ep0_cycle: 1,
+        };
+
+        // Primer puerto conectado; espera corta por si el
+        // dispositivo aun se esta anunciando tras el reset.
+        let mut port: u32 = 0;
+        let deadline = APIC_TICKS.load(Ordering::Relaxed) + 200;
+        let mut spins: u64 = 0;
+        while port == 0 {
+            for p in 1..=max_ports {
+                let portsc = xhci_r32(op + 0x400 + ((p as u64) - 1) * 0x10);
+                if portsc & 1 != 0 {
+                    port = p;
+                    break;
+                }
+            }
+            if port != 0
+                || spins >= 20_000_000
+                || APIC_TICKS.load(Ordering::Relaxed) >= deadline
+            {
+                break;
+            }
+            asm!("pause", options(nomem, nostack));
+            spins += 1;
+        }
+        if port == 0 {
+            print("xhci: ningun puerto con dispositivo conectado, sin OK\n");
+            break 'xhci false;
+        }
+        let port_addr = op + 0x400 + ((port as u64) - 1) * 0x10;
+        let mut portsc = xhci_r32(port_addr);
+        if portsc & (1 << 9) == 0 {
+            xhci_w32(port_addr, portsc | (1 << 9)); // PP: energia
+            let _ = xhci_wait_reg(port_addr, 1 << 9, 1 << 9);
+            portsc = xhci_r32(port_addr);
+        }
+        // Reset del puerto (PR); los bits de cambio 17..23 son
+        // RW1C y no se escriben en 1 salvo para limpiarlos.
+        xhci_w32(port_addr, (portsc & (1 << 9)) | (1 << 4));
+        let mut reset_ok = xhci_wait_reg(port_addr, (1 << 21) | (1 << 1), (1 << 21) | (1 << 1));
+        portsc = xhci_r32(port_addr);
+        if !reset_ok && portsc & 1 != 0 && portsc & (1 << 1) == 0 {
+            // Puerto SuperSpeed que no habilito con PR: warm reset.
+            xhci_w32(port_addr, (portsc & (1 << 9)) | (1u32 << 31));
+            reset_ok = xhci_wait_reg(port_addr, 1 << 1, 1 << 1);
+            portsc = xhci_r32(port_addr);
+        }
+        xhci_w32(port_addr, (portsc & (1 << 9)) | 0x00FE_0000);
+        portsc = xhci_r32(port_addr);
+        let speed = (portsc >> 10) & 0xF;
+        print("xhci puerto ");
+        print_u64(port as u64);
+        print(" conectado velocidad ");
+        print(match speed {
+            1 => "FS",
+            2 => "LS",
+            3 => "HS",
+            4 => "SS",
+            _ => "desconocida",
+        });
+        print(" portsc ");
+        print_hex(portsc as u64, 8);
+        print(" habilitado ");
+        print(if portsc & 3 == 3 { "si" } else { "no" });
+        print("\n");
+        if !reset_ok || portsc & 3 != 3 || speed == 0 || speed > 5 {
+            print("xhci puerto: reset no habilito el dispositivo, sin OK\n");
+            break 'xhci false;
+        }
+
+        // Enable Slot (comando tipo 9) por el anillo de comandos.
+        let (code, slot) = match xhci.command(0, 9 << 10) {
+            Some(v) => v,
+            None => {
+                print("xhci enable slot: sin evento de completado, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        print("xhci enable slot codigo ");
+        print_u64(code as u64);
+        print(" ranura ");
+        print_u64(slot as u64);
+        print("\n");
+        if code != 1 || slot == 0 || slot > slots_en {
+            print("xhci enable slot no verifico, sin OK\n");
+            break 'xhci false;
+        }
+        xhci.slot = slot;
+        ptr::write_volatile(
+            dcbaa.add((slot as usize) * 8) as *mut u64,
+            dev_ctx as u64,
+        );
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        // Contexto de entrada: control (anadir ranura + EP0),
+        // ranura (velocidad, puerto raiz, una entrada) y EP0 de
+        // control con el paquete inicial segun la velocidad.
+        let initial_mps: u32 = match speed {
+            3 => 64,
+            4 | 5 => 512,
+            _ => 8,
+        };
+        ptr::write_volatile(input_ctx as *mut u32, 0);
+        ptr::write_volatile(input_ctx.add(4) as *mut u32, 0b11);
+        let slot_ctx = input_ctx.add(ctx_size as usize);
+        ptr::write_volatile(
+            slot_ctx as *mut u32,
+            (1 << 27) | (speed << 20),
+        );
+        ptr::write_volatile(slot_ctx.add(4) as *mut u32, port << 16);
+        let ep0_ctx = input_ctx.add((2 * ctx_size) as usize);
+        ptr::write_volatile(
+            ep0_ctx.add(4) as *mut u32,
+            (3 << 1) | (4 << 3) | (initial_mps << 16),
+        );
+        ptr::write_volatile(
+            ep0_ctx.add(8) as *mut u64,
+            (ep0_ring as u64) | 1,
+        );
+        ptr::write_volatile(ep0_ctx.add(16) as *mut u32, 8);
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        // Address Device (comando tipo 11, BSR=0: asigna direccion).
+        let (code, cmd_slot) = match xhci.command(
+            input_ctx as u64,
+            (11 << 10) | (slot << 24),
+        ) {
+            Some(v) => v,
+            None => {
+                print("xhci address device: sin evento de completado, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        let dev_slot_dw3 =
+            ptr::read_volatile(dev_ctx.add(12) as *const u32);
+        let address = dev_slot_dw3 & 0xFF;
+        let slot_state = dev_slot_dw3 >> 27;
+        print("xhci address device codigo ");
+        print_u64(code as u64);
+        print(" ranura ");
+        print_u64(cmd_slot as u64);
+        print(" direccion usb ");
+        print_u64(address as u64);
+        print(" estado ranura ");
+        print_u64(slot_state as u64);
+        print("\n");
+        if code != 1 || cmd_slot != slot || address == 0 || slot_state != 2 {
+            print("xhci address device no verifico, sin OK\n");
+            break 'xhci false;
+        }
+
+        // GET_DESCRIPTOR dispositivo (18 bytes) por EP0.
+        ptr::write_bytes(buffer, 0, 512);
+        let setup = [0x80, 6, 0, 1, 0, 0, 18, 0];
+        let (code, residual) = match xhci.control_transfer(setup, buffer, 18, true, true) {
+            Some(v) => v,
+            None => {
+                print("usb get descriptor dispositivo: sin evento, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        let got = 18u32.saturating_sub(residual);
+        let byte = |i: usize| ptr::read_volatile(buffer.add(i));
+        let word = |i: usize| (byte(i) as u32) | ((byte(i + 1) as u32) << 8);
+        print("usb descriptor dispositivo codigo ");
+        print_u64(code as u64);
+        print(" bytes ");
+        print_u64(got as u64);
+        print(" usb ");
+        print_hex(word(2) as u64, 4);
+        print(" clase ");
+        print_u64(byte(4) as u64);
+        print(" sub ");
+        print_u64(byte(5) as u64);
+        print(" proto ");
+        print_u64(byte(6) as u64);
+        print(" paquete0 ");
+        print_u64(byte(7) as u64);
+        print(" vendedor ");
+        print_hex(word(8) as u64, 4);
+        print(" producto ");
+        print_hex(word(10) as u64, 4);
+        print(" configuraciones ");
+        print_u64(byte(17) as u64);
+        print("\n");
+        if (code != 1 && code != 13)
+            || got < 18
+            || byte(0) != 18
+            || byte(1) != 1
+            || word(8) == 0
+            || word(10) == 0
+            || byte(17) == 0
+        {
+            print("usb descriptor dispositivo no verifico, sin OK\n");
+            break 'xhci false;
+        }
+        let vendor = word(8);
+        let product = word(10);
+
+        // Si el paquete EP0 real difiere del inicial, Evaluate
+        // Context (comando tipo 13) lo corrige antes de seguir.
+        let real_mps: u32 = if speed >= 4 {
+            1u32 << core::cmp::min(byte(7) as u32, 10)
+        } else {
+            byte(7) as u32
+        };
+        if real_mps != 0 && real_mps != initial_mps {
+            ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+            ptr::write_volatile(input_ctx.add(4) as *mut u32, 0b10);
+            let dev_ep0 = dev_ctx.add(ctx_size as usize);
+            let in_ep0 = input_ctx.add((2 * ctx_size) as usize);
+            for i in 0..(ctx_size as usize / 4) {
+                let v = ptr::read_volatile(dev_ep0.add(i * 4) as *const u32);
+                ptr::write_volatile(in_ep0.add(i * 4) as *mut u32, v);
+            }
+            let dw1 = ptr::read_volatile(in_ep0.add(4) as *const u32);
+            ptr::write_volatile(
+                in_ep0.add(4) as *mut u32,
+                (dw1 & 0x0000_FFFF) | (real_mps << 16),
+            );
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let (code, _) = match xhci.command(
+                input_ctx as u64,
+                (13 << 10) | (slot << 24),
+            ) {
+                Some(v) => v,
+                None => {
+                    print("xhci evaluate context: sin evento, sin OK\n");
+                    break 'xhci false;
+                }
+            };
+            print("xhci evaluate context paquete0 ");
+            print_u64(real_mps as u64);
+            print(" codigo ");
+            print_u64(code as u64);
+            print("\n");
+            if code != 1 {
+                print("xhci evaluate context no verifico, sin OK\n");
+                break 'xhci false;
+            }
+        }
+
+        // GET_DESCRIPTOR configuracion: primero 9 bytes para el
+        // total y luego el descriptor entero con sus interfaces.
+        ptr::write_bytes(buffer, 0, 512);
+        let setup = [0x80, 6, 0, 2, 0, 0, 9, 0];
+        let (code, residual) = match xhci.control_transfer(setup, buffer, 9, true, true) {
+            Some(v) => v,
+            None => {
+                print("usb get descriptor configuracion: sin evento, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        let total = word(2);
+        if (code != 1 && code != 13)
+            || 9u32.saturating_sub(residual) < 9
+            || byte(0) != 9
+            || byte(1) != 2
+            || total < 9
+            || total > 512
+            || byte(4) == 0
+        {
+            print("usb descriptor configuracion corto no verifico, sin OK\n");
+            break 'xhci false;
+        }
+        let config_value = byte(5);
+        let num_interfaces = byte(4);
+        ptr::write_bytes(buffer, 0, 512);
+        let setup = [
+            0x80,
+            6,
+            0,
+            2,
+            0,
+            0,
+            (total & 0xFF) as u8,
+            (total >> 8) as u8,
+        ];
+        let (code, residual) =
+            match xhci.control_transfer(setup, buffer, total as u16, true, true) {
+                Some(v) => v,
+                None => {
+                    print("usb get descriptor configuracion entero: sin evento, sin OK\n");
+                    break 'xhci false;
+                }
+            };
+        if (code != 1 && code != 13) || total.saturating_sub(residual) < total {
+            print("usb descriptor configuracion entero no verifico, sin OK\n");
+            break 'xhci false;
+        }
+        // Recorrer descriptores buscando la primera interfaz.
+        let mut off: usize = 0;
+        let mut iface: Option<(u8, u8, u8, u8)> = None;
+        while off + 2 <= total as usize {
+            let len = byte(off) as usize;
+            let kind = byte(off + 1);
+            if len < 2 || off + len > total as usize {
+                break;
+            }
+            if kind == 4 && len >= 9 && byte(off + 3) == 0 && iface.is_none() {
+                iface = Some((byte(off + 4), byte(off + 5), byte(off + 6), byte(off + 7)));
+            }
+            off += len;
+        }
+        let (endpoints, iface_class, iface_sub, iface_proto) = match iface {
+            Some(v) => v,
+            None => {
+                print("usb configuracion sin interfaz legible, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        print("usb descriptor configuracion total ");
+        print_u64(total as u64);
+        print(" interfaces ");
+        print_u64(num_interfaces as u64);
+        print(" valor ");
+        print_u64(config_value as u64);
+        print(" interfaz0 clase ");
+        print_u64(iface_class as u64);
+        print(" sub ");
+        print_u64(iface_sub as u64);
+        print(" proto ");
+        print_u64(iface_proto as u64);
+        print(" endpoints ");
+        print_u64(endpoints as u64);
+        print("\n");
+
+        // SET_CONFIGURATION: cierra la enumeracion USB.
+        let setup = [0x00, 9, config_value, 0, 0, 0, 0, 0];
+        let (code, _) = match xhci.control_transfer(setup, buffer, 0, false, false) {
+            Some(v) => v,
+            None => {
+                print("usb set configuration: sin evento, sin OK\n");
+                break 'xhci false;
+            }
+        };
+        print("usb enumerado: puerto ");
+        print_u64(port as u64);
+        print(" ranura ");
+        print_u64(slot as u64);
+        print(" direccion ");
+        print_u64(address as u64);
+        print(" vendedor ");
+        print_hex(vendor as u64, 4);
+        print(" producto ");
+        print_hex(product as u64, 4);
+        print(" clase interfaz ");
+        print_u64(iface_class as u64);
+        print(" set_configuration ");
+        print_u64(config_value as u64);
+        print(" codigo ");
+        print_u64(code as u64);
+        print("\n");
+        if code != 1 {
+            print("usb set configuration no verifico, sin OK\n");
+            break 'xhci false;
+        }
+        true
+    };
+
+    // Cierre por comando como los demas drivers de esta etapa:
+    // detener el controlador antes de devolver la arena para que
+    // ningun DMA apunte a memoria reusada.
+    if op != 0 && xhci_r32(op) & 1 != 0 {
+        xhci_w32(op, xhci_r32(op) & !1);
+        let _ = xhci_wait_reg(op + 0x04, 1, 1);
+    }
+    if let Some(mark) = mark {
+        arena_rewind(mark);
+    }
+    if ok {
+        print("xhci detenido tras enumerar: estado persistente, IRQ e informes HID quedan para la etapa siguiente\n");
+        serial_write("CHASEOS_RUST_XHCI_OK\n");
+    } else {
+        print("usb xhci: enumeracion no verifico, sin marcador\n");
+    }
+}
+
 // ---------------- Chase init y tareas cooperativas ----------------
 
 unsafe fn report_init() {
@@ -8162,6 +9241,7 @@ unsafe fn report_init() {
     print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)\n");
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
+    print("  usb xhci .................... comando usb (enumeracion EP0)\n");
     print("  syscall int 0x80 ............ comando syscall (escribir/ticks/version)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
@@ -8188,8 +9268,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci)\n");
-    print("siguientes: TLS, escritura FAT con diario, USB HID, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb)\n");
+    print("siguientes: TLS, escritura FAT con diario, informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -8301,6 +9381,7 @@ unsafe fn print_help() {
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
+    print("  usb       xHCI: PCI, anillos, ranura y enumeracion EP0\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
@@ -8403,6 +9484,8 @@ unsafe fn execute(line: &[u8]) {
         report_mouse();
     } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
         report_audio();
+    } else if eq(cmd, "usb") || eq(cmd, "xhci") {
+        report_usb();
     } else if eq(cmd, "syscall") || eq(cmd, "llamadas") {
         report_syscall();
     } else if eq(cmd, "usuario") || eq(cmd, "anillo3") {
@@ -8417,7 +9500,8 @@ unsafe fn execute(line: &[u8]) {
     } else if eq(cmd, "version") {
         print("ChaseOS nucleo hibrido etapa 12s: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
+        print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,\n");
+        print("USB xHCI con enumeracion por EP0,\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
         print("programa en anillo 3 con punteros validados y NX W^X, sin\n");
         print("Linux ni Windows debajo. Chase init en terminal;\n");
