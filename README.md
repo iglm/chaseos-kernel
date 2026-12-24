@@ -11,11 +11,18 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **22.016
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **23.552
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
-  PS/2, asignador de memoria, **GDT propia** instalada con
+  PS/2 **por IRQ1 real** (etapa 8, M-400: PIC 8259A remapeado
+  maestro `0x28`/esclavo `0x30`, solo IRQ1 desenmascarada con
+  máscaras `0xFD`/`0xFF`, vector 41 en la IDT propia, entrega
+  por LINT0 en modo ExtINT y anillo de 64 scancodes que consume
+  la terminal; comando `teclado`, marcador
+  `CHASEOS_RUST_PS2_IRQ_OK` solo si la IRQ contó teclas, con
+  espurias IRQ7/IRQ15 contadas sin EOI y sondeo de respaldo
+  declarado si no hay APIC/`sti`), asignador de memoria, **GDT propia** instalada con
   `lgdt` (código `0x08`, datos `0x10`, etapa 5, M-389) con
   **TSS y pila IST1 para #DF** (selector `0x18`), IDT propia
   con **manejadores de excepción 0..31** que cuentan el fallo
@@ -58,7 +65,9 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa7-2026-12-23.log`.
+  `evidencia/prueba-qemu-etapa8-2026-12-23.log` (la prueba
+  inyecta teclas PS/2 reales por el monitor de QEMU:
+  `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
 ## Arquitectura híbrida
 

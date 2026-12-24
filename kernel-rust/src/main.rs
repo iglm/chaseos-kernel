@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 7 (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 8 (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -9,7 +9,8 @@
 //!   un sistema debajo y ese sistema es este nucleo.
 //!
 //! Drivers propios ya reales en esta etapa:
-//! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2,
+//! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2
+//! por IRQ1 real (PIC remapeado, vector 41, etapa 8, M-400),
 //! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
 //! asignador bump sobre RAM convencional, GDT propia instalada
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
@@ -1478,7 +1479,7 @@ unsafe fn idt_init() {
 // APIC de la CPU, periodico, entra por el vector 32 de nuestra
 // IDT y cada tick suma uno y avisa EOI. Con esto el kernel ya
 // tiene pulso propio para el planificador que viene; el teclado
-// sigue por sondeo hasta su etapa IRQ. Si la CPU esta en modo
+// gano su IRQ1 en la etapa 8 (M-400). Si la CPU esta en modo
 // x2APIC no se finge: se declara y no se enciende nada.
 
 static APIC_BASE: AtomicU64 = AtomicU64::new(0);
@@ -1547,6 +1548,223 @@ extern "C" {
 unsafe fn pic_disable() {
     outb(0xA1, 0xFF); // PIC esclavo: todo enmascarado
     outb(0x21, 0xFF); // PIC maestro: todo enmascarado
+}
+
+// ---------------- teclado PS/2 por IRQ1 (etapa 8, M-400) ----------------
+// Hasta la etapa 7 el teclado se leia por sondeo del puerto 0x60
+// en el bucle de la terminal: funcionaba, pero quemaba CPU y una
+// tecla podia perderse mientras un comando largo ocupaba el
+// bucle. Ahora la IRQ1 del PIC 8259A interrumpe de verdad:
+// - PIC remapeado: maestro en vectores 0x28..0x2F y esclavo en
+//   0x30..0x37, para no chocar con las excepciones 0..31 ni con
+//   el temporizador APIC en el vector 32. La IRQ1 cae en el
+//   vector 41 de nuestra IDT.
+// - Solo la IRQ1 queda desenmascarada (maestro 0xFD, esclavo
+//   0xFF): disco, red y demas IRQ siguen calladas hasta su etapa,
+//   y la impresora no entra en lo basico.
+// - El PIC entrega a la CPU por LINT0 en modo ExtINT (cable
+//   virtual clasico); sin esto, el APIC local se traga la IRQ.
+// - El manejador solo lee el scancode del puerto 0x60, lo mete
+//   en un anillo de 64 bytes y avisa EOI al maestro. Decodificar
+//   (mayusculas, enter, borrar) sigue en la terminal, que consume
+//   del anillo; si el anillo se llena, se cuenta lo descartado
+//   en vez de pisar teclas sin decirlo.
+// - IRQ7/IRQ15 espurias tienen puerta propia que cuenta y NO
+//   manda EOI (mandarlo en una espuria corrompe el PIC).
+// - Sin APIC encendido (x2APIC o ausente) no hay sti y no se
+//   finge: PS2_IRQ_OK queda en falso y la terminal vuelve al
+//   sondeo de siempre, declarado en el comando `teclado`.
+
+const PS2_IRQ_VECTOR: usize = 41; // 0x28 + IRQ1
+static PS2_IRQ_OK: AtomicBool = AtomicBool::new(false);
+static PS2_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static PS2_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PS2_SPURIOUS: AtomicU64 = AtomicU64::new(0);
+static PS2_LAST_CODE: AtomicU64 = AtomicU64::new(0);
+static PS2_RING_HEAD: AtomicU64 = AtomicU64::new(0);
+static PS2_RING_TAIL: AtomicU64 = AtomicU64::new(0);
+static mut PS2_RING: [u8; 64] = [0; 64];
+
+#[no_mangle]
+extern "C" fn chase_ps2_irq_handler() {
+    unsafe {
+        let code = inb(0x60);
+        PS2_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        PS2_LAST_CODE.store(code as u64, Ordering::Relaxed);
+        let head = PS2_RING_HEAD.load(Ordering::Relaxed);
+        let tail = PS2_RING_TAIL.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) < 64 {
+            // Unico productor (esta IRQ, con IF apagado por la
+            // puerta de interrupcion): escribir el byte y luego
+            // publicar la cabeza con Release para que la terminal
+            // nunca lea un hueco a medio escribir.
+            ptr::addr_of_mut!(PS2_RING[(head & 63) as usize]).write(code);
+            PS2_RING_HEAD.store(head.wrapping_add(1), Ordering::Release);
+        } else {
+            PS2_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        outb(0x20, 0x20); // EOI al PIC maestro
+    }
+}
+
+#[no_mangle]
+extern "C" fn chase_pic_spurious_handler() {
+    // Espuria IRQ7/IRQ15: contar y salir sin EOI ni leer puertos.
+    PS2_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+}
+
+global_asm!(
+    ".global chase_ps2_irq_stub",
+    "chase_ps2_irq_stub:",
+    // Misma disciplina C1 que el temporizador: alineacion de 16
+    // bytes y shadow space Win64 de 32 antes de llamar a Rust.
+    "push rbp",
+    "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call chase_ps2_irq_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+    ".global chase_pic_spurious_stub",
+    "chase_pic_spurious_stub:",
+    "push rbp",
+    "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call chase_pic_spurious_handler",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+);
+
+extern "C" {
+    fn chase_ps2_irq_stub();
+    fn chase_pic_spurious_stub();
+}
+
+unsafe fn io_wait() {
+    // Puerto 0x80: un respiro para que el PIC viejo asimile cada
+    // paso de la inicializacion (en QEMU sobra, en hardware no).
+    outb(0x80, 0);
+}
+
+unsafe fn ps2_wait_input_empty() -> bool {
+    let mut spins: u64 = 0;
+    while inb(0x64) & 0x02 != 0 {
+        spins += 1;
+        if spins >= 100_000 {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn keyboard_irq_init() {
+    if !APIC_OK.load(Ordering::Relaxed) {
+        return; // sin sti no hay IRQ: sondeo declarado, sin fingir
+    }
+    asm!("cli", options(nomem, nostack));
+    set_idt_entry(PS2_IRQ_VECTOR, chase_ps2_irq_stub as *const () as u64);
+    set_idt_entry(0x28 + 7, chase_pic_spurious_stub as *const () as u64);
+    set_idt_entry(0x30 + 7, chase_pic_spurious_stub as *const () as u64);
+    // Remapear el PIC: ICW1 inicializar con ICW4, ICW2 vectores,
+    // ICW3 cascada (esclavo en IRQ2), ICW4 modo 8086.
+    outb(0x20, 0x11);
+    io_wait();
+    outb(0xA0, 0x11);
+    io_wait();
+    outb(0x21, 0x28); // maestro: IRQ0..7 -> vectores 40..47
+    io_wait();
+    outb(0xA1, 0x30); // esclavo: IRQ8..15 -> vectores 48..55
+    io_wait();
+    outb(0x21, 0x04); // hay esclavo colgando de la IRQ2
+    io_wait();
+    outb(0xA1, 0x02); // identidad del esclavo: IRQ2
+    io_wait();
+    outb(0x21, 0x01);
+    io_wait();
+    outb(0xA1, 0x01);
+    io_wait();
+    // Solo teclado: maestro 0xFD deja pasar IRQ1 y nada mas
+    // (ni siquiera la cascada: el esclavo queda todo enmascarado).
+    outb(0x21, 0xFD);
+    outb(0xA1, 0xFF);
+    // Controlador PS/2: encender la interrupcion del primer
+    // puerto (bit 0 del byte de configuracion) y su reloj
+    // (bit 4 en cero), conservando el resto de la configuracion
+    // que dejo el firmware. Antes, vaciar lo que hubiera en el
+    // bufer de salida para no heredar teclas del arranque.
+    let mut guard = 0;
+    while inb(0x64) & 0x01 != 0 && guard < 64 {
+        let _ = inb(0x60);
+        guard += 1;
+    }
+    if ps2_wait_input_empty() {
+        outb(0x64, 0x20); // leer byte de configuracion
+        let mut spins: u64 = 0;
+        while inb(0x64) & 0x01 == 0 && spins < 100_000 {
+            spins += 1;
+        }
+        if inb(0x64) & 0x01 != 0 {
+            let config = inb(0x60);
+            if ps2_wait_input_empty() {
+                outb(0x64, 0x60); // escribir byte de configuracion
+                if ps2_wait_input_empty() {
+                    outb(0x60, (config | 0x01) & !0x10);
+                }
+            }
+        }
+    }
+    // Cable virtual: el PIC entrega por LINT0 en modo ExtINT
+    // (entrega 111, desenmascarado). LINT1 sigue enmascarado.
+    apic_write(0x350, 0x700);
+    PS2_IRQ_OK.store(true, Ordering::Relaxed);
+    asm!("sti", options(nomem, nostack));
+}
+
+unsafe fn ps2_ring_pop() -> Option<u8> {
+    let tail = PS2_RING_TAIL.load(Ordering::Relaxed);
+    let head = PS2_RING_HEAD.load(Ordering::Acquire);
+    if tail == head {
+        return None;
+    }
+    let code = ptr::addr_of!(PS2_RING[(tail & 63) as usize]).read();
+    PS2_RING_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+    Some(code)
+}
+
+unsafe fn report_keyboard() {
+    if !PS2_IRQ_OK.load(Ordering::Relaxed) {
+        print("teclado PS/2 por sondeo (sin APIC/sti: IRQ1 no encendida)\n");
+        return;
+    }
+    print("teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara ");
+    print_hex(inb(0x21) as u64, 2);
+    print(" esclavo 0x30 mascara ");
+    print_hex(inb(0xA1) as u64, 2);
+    print("\ninterrupciones de teclado contadas: ");
+    print_u64(PS2_IRQ_COUNT.load(Ordering::Relaxed));
+    print(", ultimo scancode ");
+    print_hex(PS2_LAST_CODE.load(Ordering::Relaxed), 2);
+    print(", descartadas por anillo lleno: ");
+    print_u64(PS2_DROPPED.load(Ordering::Relaxed));
+    print(", espurias PIC: ");
+    print_u64(PS2_SPURIOUS.load(Ordering::Relaxed));
+    print("\n");
+    if PS2_IRQ_COUNT.load(Ordering::Relaxed) > 0 {
+        serial_write("CHASEOS_RUST_PS2_IRQ_OK\n");
+    } else {
+        print("todavia ninguna tecla por IRQ: pulsa una y repite teclado\n");
+    }
 }
 
 // M5: calibracion APIC contra el PIT canal 2 en modo one-shot
@@ -1757,7 +1975,7 @@ unsafe fn report_calibrate() {
     print_u64(new_count);
     print(" aplicada al APIC\n");
     print("bus APIC estimado: ");
-    print_u64(ticks_per_second * APIC_TIMER_COUNT as u64 / 1_000_000);
+    print_u64(ticks_per_second * current_count / 1_000_000);
     print(" MHz aprox\n");
     serial_write("CHASEOS_RUST_APIC_CALIB_OK\n");
 }
@@ -1916,7 +2134,7 @@ unsafe fn report_pci() {
 unsafe fn report_init() {
     print("Chase init (PID 1 conceptual) supervisa:\n");
     print("  consola GOP + serial COM1 ... ok\n");
-    print("  teclado PS/2 ................ ok\n");
+    print("  teclado PS/2 por IRQ1 ....... ok (comando teclado)\n");
     print("  asignador de memoria ........ ok\n");
     print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  paginacion propia 4 GiB ..... comando paginacion\n");
@@ -1949,7 +2167,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, paginacion, APIC\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC\n");
     print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
@@ -1959,10 +2177,19 @@ unsafe fn report_drivers() {
 static mut SHIFT_DOWN: bool = false;
 
 unsafe fn ps2_read_byte() -> Option<u8> {
+    // Con IRQ encendida el puerto 0x60 lo lee SOLO el manejador:
+    // sondear aqui tambien robaria scancodes a la interrupcion.
+    // Sin IRQ (sin APIC/sti) se vuelve al sondeo de siempre.
+    if PS2_IRQ_OK.load(Ordering::Relaxed) {
+        return ps2_ring_pop().and_then(|code| ps2_decode(code));
+    }
     if inb(0x64) & 0x01 == 0 {
         return None;
     }
-    let code = inb(0x60);
+    ps2_decode(inb(0x60))
+}
+
+unsafe fn ps2_decode(code: u8) -> Option<u8> {
     match code {
         0x2A | 0x36 => {
             SHIFT_DOWN = true;
@@ -2045,6 +2272,7 @@ unsafe fn print_help() {
     print("  excepcion prueba IDT propia con int3\n");
     print("  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo\n");
     print("  temporizador ticks APIC por interrupcion\n");
+    print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -2129,6 +2357,8 @@ unsafe fn execute(line: &[u8]) {
         // serial y detiene el nucleo con diagnostico.
         print("disparando #UD a proposito...\n");
         asm!("ud2", options(nomem, nostack));
+    } else if eq(cmd, "teclado") || eq(cmd, "keyboard") {
+        report_keyboard();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -2137,9 +2367,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 7: Rust no_std, cero crates,\n");
-        print("paginacion propia 4 GiB + GOP alto, sin Linux ni Windows\n");
-        print("debajo. Chase init en terminal;\n");
+        print("ChaseOS nucleo hibrido etapa 8: Rust no_std, cero crates,\n");
+        print("paginacion propia 4 GiB, teclado por IRQ1, sin Linux ni\n");
+        print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
         print("Para equipos humildes y personas sin plata para licencias:\n");
@@ -2261,7 +2491,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 7\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 8\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -2382,8 +2612,11 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // antes del APIC, cuyo MMIO ya queda sin cache.
         paging_init();
         apic_timer_init();
+        // Etapa 8 (M-400): teclado por IRQ1 sobre el PIC
+        // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
+        keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 7\n");
+        print("ChaseOS nucleo hibrido etapa 8\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

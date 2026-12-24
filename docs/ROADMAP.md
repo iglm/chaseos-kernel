@@ -18,8 +18,14 @@ aplique, prueba en hardware real declarada como tal.
    ✅ paginación propia PML4/PDPT/PD identidad 4 GiB + MMIO
    sin caché + GOP en 4 GiB o más (M-398,
    `CHASEOS_RUST_PAGING_OK` en QEMU).
-   Falta: planificador preemptivo sobre esos ticks, teclado
-   por IRQ (IOAPIC/PIC) y modo x2APIC declarado sin encender.
+   ✅ Teclado PS/2 por IRQ1 (etapa 8, M-400): PIC 8259A
+   remapeado maestro 0x28/esclavo 0x30, solo IRQ1
+   desenmascarada, vector 41, LINT0 ExtINT, anillo de
+   scancodes, `CHASEOS_RUST_PS2_IRQ_OK` en QEMU con teclas
+   inyectadas por monitor (7 interrupciones contadas,
+   0 descartadas, 0 espurias).
+   Falta: planificador preemptivo sobre esos ticks y modo
+   x2APIC declarado sin encender (IOAPIC llega con disco/red).
 4. Disco virtio-blk en QEMU + FAT de solo lectura; luego NVMe/AHCI.
 5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
 6. Procesos y llamadas al sistema mínimas; primer programa de
