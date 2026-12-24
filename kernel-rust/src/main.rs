@@ -156,6 +156,15 @@
 //! (desplazamiento alineado a pagina) y llamada 12 acotada
 //! (1..=256 bytes, puntero de anillo 3 validado como en
 //! escribir), con bytes distintos entre llamadas verificados.
+//! Tambien ASLR
+//! basico por proceso (etapa 12u, M-442): en el mapa de cada
+//! hueco, su codigo RX y su datos/pila RW+NX viven en
+//! direcciones virtuales aleatorias de una region alta libre
+//! (PML4[1], indices PDPT/PD/PT sorteados), sin alias USER en
+//! identidad; la entropia mezcla RDTSC, RTC y ticks APIC y es
+//! debil a proposito declarado (sin RDRAND ni criptografia:
+//! sirve para no repetir el diseno, no contra un atacante que
+//! mida el reloj).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -176,12 +185,13 @@
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
 //! mapa por proceso ya tiene codigo y datos propios, pero
-//! comparte las tablas del nucleo en identidad (sin ASLR
-//! aplicado ni espacios virtuales distintos todavia; el
-//! servicio de entropia para ASLR ya existe, etapa 12u, pero
-//! xoshiro256** no es un DRBG auditado y sin fuente fuerte
-//! -virtio-rng o RDRAND/RDSEED- la mezcla de ticks/RTC es
-//! predecible y asi se declara sin marcador); SMP arranca hasta
+//! comparte las tablas del nucleo en identidad y el ASLR es
+//! solo de codigo/datos/pila de la ronda (el programa suelto
+//! de `usuario` sigue en identidad y no hay ASLR del nucleo
+//! ni de una pila separada de los datos); el sorteo usa el
+//! servicio de entropia del nucleo (virtio-rng/RDRAND/RDSEED
+//! si hay fuente fuerte) mas mezcla RDTSC+RTC+ticks, y
+//! xoshiro256** no es un DRBG auditado; SMP arranca hasta
 //! 7 AP (8 nucleos) en modo xAPIC con tablas ACPI bajo 4 GiB
 //! y los deja aparcados en hlt: todavia no planifica trabajo
 //! en ellos ni usa x2APIC; se recuperan los fallos propios del
@@ -1986,6 +1996,76 @@ static SCHED_MAP_OK: AtomicBool = AtomicBool::new(false);
 static SCHED_CODE_PHYS: [AtomicU64; SCHED_SLOTS] =
     [const { AtomicU64::new(0) }; SCHED_SLOTS];
 static SCHED_CODE_OK: AtomicBool = AtomicBool::new(false);
+// ASLR basico por proceso (etapa 12u, M-442): tablas propias
+// para la region alta PML4[1] (0x80_0000_0000, libre: el
+// nucleo solo usa PML4[0] en identidad) y bases virtuales
+// sorteadas por hueco. Codigo y datos caen en paginas PT
+// distintas de esa region; la pila vive al final de datos,
+// como hasta ahora. SCHED_DATA guarda desde esta etapa la
+// direccion VIRTUAL de datos (la que valida escribir), no la
+// fisica: el manejador corre en el CR3 del proceso, asi que
+// leer el buffer por esa direccion traduce a su pagina.
+static mut PROC_ASLR_PDPT: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static mut PROC_ASLR_PD: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static mut PROC_ASLR_PT: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static SCHED_CODE_VIRT: [AtomicU64; SCHED_SLOTS] =
+    [const { AtomicU64::new(0) }; SCHED_SLOTS];
+static SCHED_ASLR_OK: AtomicBool = AtomicBool::new(false);
+static ASLR_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+const ASLR_REGION_BASE: u64 = 1 << 39; // PML4[1]
+
+// Entropia del sorteo ASLR: servicio RNG del nucleo (etapa
+// 12u, virtio-rng/RDRAND/RDSEED si hay fuente fuerte, re-
+// sembrado en cada entrega) mezclado con RDTSC, RTC CMOS y
+// ticks APIC. Sin fuente fuerte la mezcla de reloj es debil
+// y asi se declara en la salida; xoshiro256** no es un DRBG
+// auditado.
+unsafe fn aslr_entropy(salt: u64) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "rdtsc",
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack),
+    );
+    let tsc = ((hi as u64) << 32) | lo as u64;
+    let rtc = (cmos_read(0x00) as u64)
+        | (cmos_read(0x02) as u64) << 8
+        | (cmos_read(0x04) as u64) << 16
+        | (cmos_read(0x07) as u64) << 24
+        | (cmos_read(0x08) as u64) << 32
+        | (cmos_read(0x09) as u64) << 40;
+    let ticks = APIC_TICKS.load(Ordering::Relaxed);
+    // splitmix64 sobre la mezcla y el estado que avanza: cada
+    // preparacion y cada hueco sortean distinto aunque dos
+    // lecturas caigan en el mismo segundo RTC.
+    let mut z = rng_u64()
+        ^ ASLR_STATE
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ tsc.rotate_left(23)
+        ^ rtc.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ ticks.wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ salt.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+// Sortea (codigo, datos) virtuales en la region ASLR: indices
+// PDPT/PD/PT de 9 bits cada uno (~27 bits de diseno entre las
+// dos paginas, que comparten PDPT/PD y difieren en el PT).
+fn aslr_bases(rand: u64) -> (u64, u64) {
+    let pdpt_idx = rand & 0x1FF;
+    let pd_idx = (rand >> 9) & 0x1FF;
+    let code_idx = (rand >> 18) & 0x1FF;
+    let mut data_idx = (rand >> 27) & 0x1FF;
+    if data_idx == code_idx {
+        data_idx = (data_idx + 1) & 0x1FF;
+    }
+    let window = ASLR_REGION_BASE | (pdpt_idx << 30) | (pd_idx << 21);
+    (window | (code_idx << 12), window | (data_idx << 12))
+}
 
 unsafe fn load_cr3(value: u64) -> bool {
     asm!("mov cr3, {}", in(reg) value, options(nostack));
@@ -2135,7 +2215,7 @@ fn proc_info(pid: u64) -> Option<(u64, u64, u64)> {
 
 // Validacion de buffer de anillo 3 (etapas 12c/12l), compartida
 // por escribir (1) y aleatorio (12, etapa 12u): el buffer entero
-// debe quedar dentro del codigo compartido o la pagina de datos
+// debe quedar dentro del codigo virtual ASLR propio o la pagina de datos
 // propia con planificador, o dentro del rango registrado sin el.
 // La suma se verifica sin desborde.
 fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
@@ -2147,7 +2227,9 @@ fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
         let pid = CURRENT_PID.load(Ordering::Relaxed);
         match sched_index(pid) {
             Some(idx) => {
-                let code = SCHED_CODE.load(Ordering::Relaxed);
+                // ASLR (12u): el rango valido es el virtual
+                // sorteado de este proceso, no la identidad.
+                let code = SCHED_CODE_VIRT[idx].load(Ordering::Relaxed);
                 let data = SCHED_DATA[idx].load(Ordering::Relaxed);
                 (arg1 >= code && buffer_end <= code + 4096)
                     || (arg1 >= data && buffer_end <= data + 4096)
@@ -3412,6 +3494,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     // las paginas de datos ajenas a supervisor.
     let gib_index = (page >> 30) as usize;
     let mut maps_ok = true;
+    let mut aslr_ok = true;
     for slot in 0..SCHED_SLOTS {
         let pml4 = ptr::addr_of_mut!(PROC_PML4[slot]);
         let pdpt_p = ptr::addr_of_mut!(PROC_PDPT[slot]);
@@ -3423,20 +3506,82 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
             ptr::write_volatile(pte(pd_p, i), ptr::read_volatile(pte(pd, i)));
             ptr::write_volatile(pte(pt_p, i), ptr::read_volatile(pte(pt, i)));
         }
+        // Etapa 12u: en identidad ya nada es USER en el mapa
+        // del proceso (ni sus datos): si el alias identidad
+        // quedara abierto, el ASLR seria decorativo porque la
+        // direccion fisica conocida seguiria tocable.
         for i in 1..4usize {
-            if i - 1 != slot {
-                let leaf = ptr::read_volatile(pte(pt_p, code_index + i));
-                ptr::write_volatile(pte(pt_p, code_index + i), leaf & !PTE_USER);
-            }
+            let leaf = ptr::read_volatile(pte(pt_p, code_index + i));
+            ptr::write_volatile(pte(pt_p, code_index + i), leaf & !PTE_USER);
         }
-        // Etapa 12t: la direccion virtual de codigo apunta a
-        // la pagina fisica propia, USER RX; las fisicas ajenas
-        // (hojas +4..+6) ya vienen supervisor del mapa nucleo.
+        // Etapa 12t/12u: la pagina fisica de codigo propia se
+        // expone solo en la direccion virtual sorteada de este
+        // hueco (abajo), USER RX; en identidad queda
+        // supervisor, como las fisicas ajenas (+4..+6).
         let own_code = page + 16384 + (slot as u64) * 4096;
+        let own_data = page + 4096 + (slot as u64) * 4096;
         SCHED_CODE_PHYS[slot].store(own_code, Ordering::Relaxed);
         ptr::write_volatile(
             pte(pt_p, code_index),
+            own_code | PTE_PRESENT | cache_flags,
+        );
+        // Sorteo ASLR del hueco, distinto de los ya sorteados
+        // en esta preparacion (reintento acotado con otra sal;
+        // la colision entre 6 bases de ~27 bits es rara y el
+        // reintento la vuelve imposible en la practica).
+        let mut code_virt = 0u64;
+        let mut data_virt = 0u64;
+        for attempt in 0..16u64 {
+            let (c, d) = aslr_bases(aslr_entropy((slot as u64) << 8 | attempt));
+            let clash = (0..slot).any(|other| {
+                c == SCHED_CODE_VIRT[other].load(Ordering::Relaxed)
+                    || c == SCHED_DATA[other].load(Ordering::Relaxed)
+                    || d == SCHED_CODE_VIRT[other].load(Ordering::Relaxed)
+                    || d == SCHED_DATA[other].load(Ordering::Relaxed)
+            });
+            code_virt = c;
+            data_virt = d;
+            if !clash {
+                break;
+            }
+            if attempt == 15 {
+                aslr_ok = false;
+            }
+        }
+        SCHED_CODE_VIRT[slot].store(code_virt, Ordering::Relaxed);
+        SCHED_DATA[slot].store(data_virt, Ordering::Relaxed);
+        let aslr_pdpt = ptr::addr_of_mut!(PROC_ASLR_PDPT[slot]);
+        let aslr_pd = ptr::addr_of_mut!(PROC_ASLR_PD[slot]);
+        let aslr_pt = ptr::addr_of_mut!(PROC_ASLR_PT[slot]);
+        for i in 0..512usize {
+            ptr::write_volatile(pte(aslr_pdpt, i), 0);
+            ptr::write_volatile(pte(aslr_pd, i), 0);
+            ptr::write_volatile(pte(aslr_pt, i), 0);
+        }
+        ptr::write_volatile(
+            pte(aslr_pt, ((code_virt >> 12) & 0x1FF) as usize),
             own_code | PTE_PRESENT | PTE_USER | cache_flags,
+        );
+        ptr::write_volatile(
+            pte(aslr_pt, ((data_virt >> 12) & 0x1FF) as usize),
+            own_data
+                | PTE_PRESENT
+                | PTE_WRITABLE
+                | PTE_USER
+                | PTE_NX
+                | cache_flags,
+        );
+        ptr::write_volatile(
+            pte(aslr_pd, ((code_virt >> 21) & 0x1FF) as usize),
+            aslr_pt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        ptr::write_volatile(
+            pte(aslr_pdpt, ((code_virt >> 30) & 0x1FF) as usize),
+            aslr_pd as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        ptr::write_volatile(
+            pte(pml4, 1),
+            aslr_pdpt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
         );
         ptr::write_volatile(
             pte(pd_p, pde_index),
@@ -3451,20 +3596,40 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
             pdpt_p as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
         );
         SCHED_CR3[slot].store(pml4 as u64, Ordering::Relaxed);
-        // Verificacion releyendo: codigo USER, datos propios
-        // USER, datos ajenos supervisor, CR3 distinto al del
-        // nucleo y al de los otros huecos.
+        // Verificacion releyendo: en identidad todo
+        // supervisor; en la region ASLR, codigo USER RX y
+        // datos USER RW+NX (W^X intacto) apuntando a las
+        // paginas fisicas propias, bases alineadas dentro de
+        // la region, distintas entre si y de la identidad.
         let code_leaf = ptr::read_volatile(pte(pt_p, code_index));
-        maps_ok &= code_leaf & PTE_USER != 0
-            && code_leaf & (PTE_WRITABLE | PTE_NX) == 0
-            && code_leaf & !0xFFF == page + 16384 + (slot as u64) * 4096;
-        for i in 4..7usize {
+        maps_ok &= code_leaf & PTE_USER == 0
+            && code_leaf & !0xFFF == own_code;
+        for i in 1..7usize {
             maps_ok &= ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER == 0;
         }
-        for i in 1..4usize {
-            let user = ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER != 0;
-            maps_ok &= user == (i - 1 == slot);
-        }
+        let aslr_code_leaf = ptr::read_volatile(pte(
+            ptr::addr_of_mut!(PROC_ASLR_PT[slot]),
+            ((code_virt >> 12) & 0x1FF) as usize,
+        ));
+        let aslr_data_leaf = ptr::read_volatile(pte(
+            ptr::addr_of_mut!(PROC_ASLR_PT[slot]),
+            ((data_virt >> 12) & 0x1FF) as usize,
+        ));
+        aslr_ok &= aslr_code_leaf
+            & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+            == (PTE_PRESENT | PTE_USER)
+            && aslr_code_leaf & 0x000F_FFFF_FFFF_F000 == own_code
+            && aslr_data_leaf
+                & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+                == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+            && aslr_data_leaf & 0x000F_FFFF_FFFF_F000 == own_data
+            && code_virt & !0x7F_FFFF_FFFF == ASLR_REGION_BASE
+            && data_virt & !0x7F_FFFF_FFFF == ASLR_REGION_BASE
+            && code_virt & 0xFFF == 0
+            && data_virt & 0xFFF == 0
+            && code_virt != data_virt
+            && code_virt != own_code
+            && data_virt != own_data;
         maps_ok &= pml4 as u64 != kernel_cr3();
         for other in 0..slot {
             maps_ok &= SCHED_CR3[other].load(Ordering::Relaxed) != pml4 as u64;
@@ -3481,11 +3646,25 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     }
     SCHED_MAP_OK.store(maps_ok, Ordering::Relaxed);
     SCHED_CODE_OK.store(maps_ok, Ordering::Relaxed);
+    SCHED_ASLR_OK.store(aslr_ok && maps_ok, Ordering::Relaxed);
     SCHED_CR3_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_CODE.store(page, Ordering::Relaxed);
-    SCHED_DATA[0].store(page + 4096, Ordering::Relaxed);
-    SCHED_DATA[1].store(page + 8192, Ordering::Relaxed);
-    SCHED_DATA[2].store(page + 12288, Ordering::Relaxed);
+    // SCHED_DATA ya guarda la base virtual ASLR de cada hueco
+    // (puesta en el bucle de mapas); la pila de cada proceso
+    // es el final de esa pagina virtual de datos.
+    print("usuario aslr bases codigo/datos");
+    for slot in 0..SCHED_SLOTS {
+        print(" ");
+        print_hex(SCHED_CODE_VIRT[slot].load(Ordering::Relaxed), 16);
+        print("/");
+        print_hex(SCHED_DATA[slot].load(Ordering::Relaxed), 16);
+    }
+    print(" entropia rng del nucleo + rdtsc+rtc+ticks");
+    if RNG_SOURCES.load(Ordering::Relaxed) & 0x7 != 0 {
+        print(" fuerte\n");
+    } else {
+        print(" debil sin fuente fuerte\n");
+    }
     USER_RANGE_START.store(page, Ordering::Relaxed);
     USER_RANGE_END.store(page + 16384, Ordering::Relaxed);
     Some(page)
@@ -3500,7 +3679,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
 // la llamada escribir, 5 cambios, salidas 41/43, 2 cesiones y
 // 6 llamadas por proceso.
 unsafe fn report_sched() {
-    let page = match prepare_sched_pages(0) {
+    let _page = match prepare_sched_pages(0) {
         Some(v) => v,
         None => {
             print("usuario planificador: no se pudieron preparar paginas, sin OK\n");
@@ -3522,7 +3701,11 @@ unsafe fn report_sched() {
     // en orden ascendente, tal como lo restaura el stub.
     let frame = [
         0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        page, 0x2B, 0x202, page + 12288, 0x33,
+        SCHED_CODE_VIRT[1].load(Ordering::Relaxed),
+        0x2B,
+        0x202,
+        SCHED_DATA[1].load(Ordering::Relaxed) + 4096,
+        0x33,
     ];
     let saved_b = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
     for (i, value) in frame.iter().enumerate() {
@@ -3539,7 +3722,10 @@ unsafe fn report_sched() {
     print_u64(pid_b);
     print(" listo, alternando por ceder\n");
     load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
-    let last_exit = chase_enter_user(page, page + 8192);
+    let last_exit = chase_enter_user(
+        SCHED_CODE_VIRT[0].load(Ordering::Relaxed),
+        SCHED_DATA[0].load(Ordering::Relaxed) + 4096,
+    );
     load_cr3(kernel_cr3());
     SCHED_ACTIVE.store(false, Ordering::Relaxed);
     CURRENT_PID.store(0, Ordering::Relaxed);
@@ -3595,12 +3781,36 @@ unsafe fn report_sched() {
             print_hex(SCHED_CODE_PHYS[0].load(Ordering::Relaxed), 16);
             print(" / ");
             print_hex(SCHED_CODE_PHYS[1].load(Ordering::Relaxed), 16);
-            print(" misma direccion virtual rx\n");
+            print(" direccion virtual aslr rx\n");
             if SCHED_CODE_OK.load(Ordering::Relaxed)
                 && SCHED_CODE_PHYS[0].load(Ordering::Relaxed)
                     != SCHED_CODE_PHYS[1].load(Ordering::Relaxed)
             {
                 serial_write("CHASEOS_RUST_USER_CODE_OK\n");
+                // Etapa 12u: ASLR verificado con A y B ya
+                // corridos desde sus bases sorteadas (escribir
+                // desde la pila paso la validacion de punteros
+                // contra el rango virtual, orden ABABAB) y
+                // bases distintas entre procesos.
+                print("usuario aslr A codigo ");
+                print_hex(SCHED_CODE_VIRT[0].load(Ordering::Relaxed), 16);
+                print(" datos ");
+                print_hex(SCHED_DATA[0].load(Ordering::Relaxed), 16);
+                print(" B codigo ");
+                print_hex(SCHED_CODE_VIRT[1].load(Ordering::Relaxed), 16);
+                print(" datos ");
+                print_hex(SCHED_DATA[1].load(Ordering::Relaxed), 16);
+                print("\n");
+                if SCHED_ASLR_OK.load(Ordering::Relaxed)
+                    && SCHED_CODE_VIRT[0].load(Ordering::Relaxed)
+                        != SCHED_CODE_VIRT[1].load(Ordering::Relaxed)
+                    && SCHED_DATA[0].load(Ordering::Relaxed)
+                        != SCHED_DATA[1].load(Ordering::Relaxed)
+                {
+                    serial_write("CHASEOS_RUST_ASLR_OK\n");
+                } else {
+                    print("usuario aslr: alguna verificacion no paso, sin OK\n");
+                }
             } else {
                 print("usuario codigo propio: alguna verificacion no paso, sin OK\n");
             }
@@ -3623,7 +3833,7 @@ unsafe fn report_sched_preempt() {
         print("usuario preempcion: sin temporizador APIC no se finge, sin OK\n");
         return;
     }
-    let page = match prepare_sched_pages(1) {
+    let _page = match prepare_sched_pages(1) {
         Some(v) => v,
         None => {
             print("usuario preempcion: no se pudieron preparar paginas, sin OK\n");
@@ -3644,7 +3854,11 @@ unsafe fn report_sched_preempt() {
     }
     let frame = [
         0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        page, 0x2B, 0x202, page + 12288, 0x33,
+        SCHED_CODE_VIRT[1].load(Ordering::Relaxed),
+        0x2B,
+        0x202,
+        SCHED_DATA[1].load(Ordering::Relaxed) + 4096,
+        0x33,
     ];
     let saved_d = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
     for (i, value) in frame.iter().enumerate() {
@@ -3666,7 +3880,10 @@ unsafe fn report_sched_preempt() {
     print_u64(pid_d);
     print(" listo, quantum 10 ticks sin ceder\n");
     load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
-    let last_exit = chase_enter_user(page, page + 8192);
+    let last_exit = chase_enter_user(
+        SCHED_CODE_VIRT[0].load(Ordering::Relaxed),
+        SCHED_DATA[0].load(Ordering::Relaxed) + 4096,
+    );
     load_cr3(kernel_cr3());
     SCHED_PREEMPT.store(false, Ordering::Relaxed);
     SCHED_ACTIVE.store(false, Ordering::Relaxed);
@@ -3722,7 +3939,7 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
         print("usuario preempcion3: sin temporizador APIC no se finge, sin OK\n");
         return;
     }
-    let page = match prepare_sched_pages(2) {
+    let _page = match prepare_sched_pages(2) {
         Some(v) => v,
         None => {
             print("usuario preempcion3: no se pudieron preparar paginas, sin OK\n");
@@ -3751,12 +3968,19 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     }
     SCHED_AGED_BOOSTS.store(0, Ordering::Relaxed);
     SCHED_MAX_WAIT.store(0, Ordering::Relaxed);
-    // Marcos iniciales de D y E: misma direccion virtual de
-    // codigo que C (cada mapa la remapea a su pagina fisica),
-    // pila al final de su pagina de datos.
+    // Marcos iniciales de D y E: entrada y pila en las bases
+    // virtuales ASLR de su hueco (etapa 12u), distintas de C.
     for (slot, entry, stack) in [
-        (1usize, page, page + 12288),
-        (2usize, page, page + 16384),
+        (
+            1usize,
+            SCHED_CODE_VIRT[1].load(Ordering::Relaxed),
+            SCHED_DATA[1].load(Ordering::Relaxed) + 4096,
+        ),
+        (
+            2usize,
+            SCHED_CODE_VIRT[2].load(Ordering::Relaxed),
+            SCHED_DATA[2].load(Ordering::Relaxed) + 4096,
+        ),
     ] {
         let frame = [
             0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, entry, 0x2B, 0x202, stack, 0x33,
@@ -3784,7 +4008,10 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     print_u64(pids[2]);
     print(" en ronda, quantum 10 ticks sin ceder\n");
     load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
-    let last_exit = chase_enter_user(page, page + 8192);
+    let last_exit = chase_enter_user(
+        SCHED_CODE_VIRT[0].load(Ordering::Relaxed),
+        SCHED_DATA[0].load(Ordering::Relaxed) + 4096,
+    );
     load_cr3(kernel_cr3());
     SCHED_PREEMPT.store(false, Ordering::Relaxed);
     SCHED_ACTIVE.store(false, Ordering::Relaxed);

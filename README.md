@@ -734,6 +734,27 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
+- **ASLR básico por proceso** (etapa 12u, M-442, marcador
+  `CHASEOS_RUST_ASLR_OK`): en el mapa de cada hueco de la ronda,
+  su código RX y su página de datos/pila RW+NX viven en
+  direcciones virtuales sorteadas de una región alta libre
+  (`PML4[1]`, índices PDPT/PD/PT aleatorios, ~27 bits de diseño
+  entre ambas páginas) y el alias en identidad queda supervisor,
+  así conocer la dirección física ya no basta para tocarlas. La
+  validación de punteros de `escribir` exige el rango virtual
+  sorteado del proceso que llama y W^X se reverifica releyendo
+  las hojas ASLR. Entropía declarada débil y no criptográfica:
+  mezcla de RDTSC, RTC CMOS y ticks APIC con splitmix64, sin
+  RDRAND todavía; en QEMU las bases cambian entre procesos y
+  entre corridas (medido en la evidencia de la etapa), pero
+  quien observe el momento de arranque puede acotar el sorteo.
+  Límite honesto: solo código/datos/pila de la ronda (el
+  programa suelto de `usuario` sigue en identidad, la pila
+  comparte página con los datos y no hay ASLR del núcleo ni
+  cargador de programas todavía); sigue sin Wi-Fi en el kernel
+  propio y ChaseOS Debian sigue siendo el usable.
+- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
+  reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
@@ -774,13 +795,13 @@ ni USB HID en este kernel, así que la prueba seria hoy es QEMU.
 
 ## Límites honestos
 
-Paginación identidad con mapa propio por proceso en la ronda
-(etapa 12t: datos y código físico ajenos supervisor en cada
-mapa, código propio RX en la misma dirección virtual; sin
-ASLR aplicado ni espacios virtuales distintos todavía, aunque
-el servicio de entropía para ASLR ya existe desde la etapa
-12u con virtio-rng/RDRAND/RDSEED y mezcla ticks/RTC, sin ser
-un DRBG auditado), disco
+Paginación identidad del núcleo con mapa propio por proceso
+en la ronda y ASLR básico de código/datos/pila por proceso
+(etapa 12u: bases virtuales sorteadas en región alta libre,
+alias identidad supervisor, entropía del servicio RNG del
+núcleo —virtio-rng/RDRAND/RDSEED si hay fuente fuerte— más
+mezcla RDTSC+RTC+ticks; sin ASLR del núcleo ni del programa
+suelto), disco
 virtio-blk legacy en QEMU con FAT12/16 de lectura y una
 escritura acotada con diario simple (M-442: `PRUEBA.TXT` fijo
 de un clúster en la raíz; sin FAT general) más NVMe y
