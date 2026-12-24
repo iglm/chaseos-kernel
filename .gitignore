@@ -5,3 +5,5 @@ kernel-rust/esp/
 drivers/*/target/
 wifi-mt7921/target/
 pruebas/*/target/
+# Pruebas host WiFi Intel (M-444 carril 4)
+wifi-intel-host/target/

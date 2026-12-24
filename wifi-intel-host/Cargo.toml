@@ -1,0 +1,8 @@
+[package]
+name = "wifi-intel-host"
+version = "0.1.0"
+edition = "2021"
+description = "Pruebas en host de la logica pura WiFi Intel del kernel ChaseOS (M-444 carril 4)"
+license = "MIT"
+
+[dependencies]
