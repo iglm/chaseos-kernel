@@ -12,7 +12,12 @@
 //! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2
 //! por IRQ1 real (PIC remapeado, vector 41, etapa 8, M-400) y
 //! raton PS/2 por IRQ12 real (vector 52, paquetes de 3 bytes
-//! con botones y desplazamiento, etapa 11a, M-413),
+//! con botones y desplazamiento, etapa 11a, M-413) con cursor
+//! visible GOP por software (M-442, comando `cursor`): flecha
+//! 16x17 con fondo guardado y restaurado pixel a pixel,
+//! limites de pantalla con recorte en bordes y relleno
+//! amarillo con boton pulsado; la IRQ solo acumula y dibuja
+//! el contexto normal (terminal/print),
 //! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
 //! asignador bump sobre RAM convencional, GDT propia instalada
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
@@ -609,6 +614,11 @@ unsafe fn fb_clear() {
     }
     CURSOR_COL = 0;
     CURSOR_ROW = 0;
+    // M-442: la pantalla recien limpiada ya no contiene el
+    // cursor ni su fondo guardado vale: se marca no visible y
+    // el siguiente print()/sondeo lo redibuja guardando fondo
+    // nuevo. Restaurar el fondo viejo pintaria fantasmas.
+    POINTER_VISIBLE = false;
 }
 
 unsafe fn fb_putc(byte: u8) {
@@ -628,6 +638,7 @@ unsafe fn fb_putc(byte: u8) {
                 CURSOR_COL -= 1;
                 let x0 = CURSOR_COL * CELL_W;
                 let y0 = CURSOR_ROW * CELL_H;
+                pointer_hide_if_cell(x0, y0);
                 let bg = fb_color(8, 24, 16);
                 for dy in 0..CELL_H {
                     for dx in 0..CELL_W {
@@ -648,6 +659,7 @@ unsafe fn fb_putc(byte: u8) {
             let rows_glyph = glyph(byte);
             let x0 = CURSOR_COL * CELL_W;
             let y0 = CURSOR_ROW * CELL_H;
+            pointer_hide_if_cell(x0, y0);
             for (ry, row) in rows_glyph.iter().enumerate() {
                 for (rx, px) in row.bytes().enumerate() {
                     if px == b'#' {
@@ -671,16 +683,348 @@ unsafe fn fb_putc(byte: u8) {
     }
 }
 
+// ---------------- cursor visible GOP (M-442) ----------------
+// El raton PS/2 de la etapa 11a ya acumulaba desplazamiento y
+// botones por IRQ12, pero nada se veia en pantalla. Este cursor
+// por software lo dibuja sobre el framebuffer GOP:
+// - La IRQ12 sigue sin dibujar: solo acumula dx/dy/botones en
+//   atomicos. Dibujar dentro de la interrupcion pelearia con el
+//   texto que la terminal este escribiendo en ese instante.
+// - Quien dibuja es el contexto normal: la terminal sondea tras
+//   cada despertar (tick APIC o IRQ de raton/teclado) y al
+//   cerrar cada lote de print(); fb_putc oculta el cursor solo
+//   si la celda escrita pisa su rectangulo. Asi el fondo
+//   guardado nunca queda viejo bajo un caracter nuevo y el
+//   texto lejano no paga ocultar/redibujar.
+// - Antes de dibujar se guarda el fondo exacto del rectangulo
+//   16x17 y al mover u ocultar se restaura pixel a pixel: no
+//   quedan fantasmas ni se borra texto que hubiera debajo.
+// - El punto caliente (la punta, 0,0 del mapa) se limita a
+//   [0, ancho-1] x [0, alto-1]; el dibujo se recorta en los
+//   bordes derecho e inferior. En PS/2 dy positivo es hacia
+//   arriba, asi que en pantalla y resta dy.
+// - Con un boton pulsado el relleno pasa de blanco a amarillo:
+//   el clic tambien se ve, no solo se cuenta.
+// Limite honesto: cursor por software sin aceleracion del
+// hardware grafico; si el GOP no es framebuffer directo
+// (formato > 1) no se dibuja y el comando cursor lo declara.
+
+const POINTER_W: u32 = 16;
+const POINTER_H: u32 = 17;
+// '#' borde negro, 'W' relleno, '.' transparente.
+const POINTER_MAP: [&str; POINTER_H as usize] = [
+    "#...............",
+    "##..............",
+    "#W#.............",
+    "#WW#............",
+    "#WWW#...........",
+    "#WWWW#..........",
+    "#WWWWW#.........",
+    "#WWWWWW#........",
+    "#WWWWWWW#.......",
+    "#WWWWWWWW#......",
+    "#WWWWWWWWW#.....",
+    "#WWWWWW#........",
+    "#WWW#WW#........",
+    "#WW#.#WW#.......",
+    "#W#..#WW#.......",
+    "##....#WW#......",
+    "#......##.......",
+];
+
+static mut POINTER_X: i64 = 0;
+static mut POINTER_Y: i64 = 0;
+static mut POINTER_INIT: bool = false;
+static mut POINTER_VISIBLE: bool = false;
+static mut POINTER_BUTTONS_DRAWN: u64 = 0;
+static mut POINTER_APPLIED_DX: i64 = 0;
+static mut POINTER_APPLIED_DY: i64 = 0;
+static mut POINTER_MOVES: u64 = 0;
+static mut POINTER_CLAMPED: u64 = 0;
+static mut POINTER_BG: [u32; (POINTER_W * POINTER_H) as usize] =
+    [0; (POINTER_W * POINTER_H) as usize];
+
+unsafe fn fb_read_pixel(x: u32, y: u32) -> u32 {
+    if FB_BASE == 0 || x >= FB_WIDTH || y >= FB_HEIGHT {
+        return 0;
+    }
+    let offset = ((y * FB_STRIDE + x) * 4) as u64;
+    ptr::read_volatile((FB_BASE + offset) as *const u32)
+}
+
+unsafe fn pointer_usable() -> bool {
+    FB_BASE != 0 && FB_WIDTH >= POINTER_W && FB_HEIGHT >= POINTER_H && FB_FORMAT <= 1
+}
+
+// Limite de pantalla del punto caliente, funcion pura para
+// poder verificarla en el comando cursor sin mover el raton.
+unsafe fn pointer_clamp(x: i64, y: i64) -> (i64, i64) {
+    let max_x = FB_WIDTH.saturating_sub(1) as i64;
+    let max_y = FB_HEIGHT.saturating_sub(1) as i64;
+    (x.clamp(0, max_x), y.clamp(0, max_y))
+}
+
+unsafe fn pointer_fill_color() -> u32 {
+    if POINTER_BUTTONS_DRAWN != 0 {
+        fb_color(255, 210, 0) // amarillo con boton pulsado
+    } else {
+        fb_color(255, 255, 255) // blanco en reposo
+    }
+}
+
+// Guarda el fondo y dibuja encima. Solo pixeles opacos del
+// mapa; los transparentes dejan ver el fondo tal cual.
+unsafe fn pointer_draw() {
+    let border = fb_color(0, 0, 0);
+    let fill = pointer_fill_color();
+    for row in 0..POINTER_H {
+        for col in 0..POINTER_W {
+            let x = POINTER_X + col as i64;
+            let y = POINTER_Y + row as i64;
+            let idx = (row * POINTER_W + col) as usize;
+            if x < 0 || y < 0 || x >= FB_WIDTH as i64 || y >= FB_HEIGHT as i64 {
+                continue; // recorte en bordes: fuera no se toca
+            }
+            let (x, y) = (x as u32, y as u32);
+            ptr::addr_of_mut!(POINTER_BG[idx]).write(fb_read_pixel(x, y));
+            match POINTER_MAP[row as usize].as_bytes()[col as usize] {
+                b'#' => fb_pixel(x, y, border),
+                b'W' => fb_pixel(x, y, fill),
+                _ => {}
+            }
+        }
+    }
+    POINTER_VISIBLE = true;
+}
+
+// Oculta solo si la celda de texto que se va a escribir pisa
+// el rectangulo del cursor. Ocultar y redibujar en cada
+// print() costaba cientos de escrituras al framebuffer por
+// linea y retrasaba caminos con prisa (medido en la prueba
+// completa bajo carga: el segmento TCP de datos se perdio
+// tras el ACK puro mientras se imprimia el segmento). Si el
+// texto no toca el cursor, su fondo guardado sigue valido y
+// no hay nada que repintar.
+unsafe fn pointer_hide_if_cell(x0: u32, y0: u32) {
+    if !POINTER_VISIBLE {
+        return;
+    }
+    let (px, py) = (POINTER_X, POINTER_Y);
+    let intersects = (x0 as i64) < px + POINTER_W as i64
+        && px < (x0 + CELL_W) as i64
+        && (y0 as i64) < py + POINTER_H as i64
+        && py < (y0 + CELL_H) as i64;
+    if intersects {
+        pointer_hide();
+    }
+}
+
+// Restaura el fondo guardado pixel a pixel y oculta.
+unsafe fn pointer_hide() {
+    if !POINTER_VISIBLE {
+        return;
+    }
+    for row in 0..POINTER_H {
+        for col in 0..POINTER_W {
+            let x = POINTER_X + col as i64;
+            let y = POINTER_Y + row as i64;
+            if x < 0 || y < 0 || x >= FB_WIDTH as i64 || y >= FB_HEIGHT as i64 {
+                continue;
+            }
+            let idx = (row * POINTER_W + col) as usize;
+            let bg = ptr::addr_of!(POINTER_BG[idx]).read();
+            fb_pixel(x as u32, y as u32, bg);
+        }
+    }
+    POINTER_VISIBLE = false;
+}
+
+// Aplica el desplazamiento acumulado por la IRQ12 desde la
+// ultima vez, con limites, y deja el cursor dibujado. Es el
+// sondeo que llama la terminal y el cierre de cada print().
+unsafe fn pointer_poll() {
+    if !pointer_usable() {
+        return;
+    }
+    let total_dx = MOUSE_DX_TOTAL.load(Ordering::Relaxed) as i64;
+    let total_dy = MOUSE_DY_TOTAL.load(Ordering::Relaxed) as i64;
+    let buttons = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    if !POINTER_INIT {
+        // Nace en el centro; lo acumulado antes de existir no
+        // lo desplaza de golpe.
+        POINTER_X = (FB_WIDTH / 2) as i64;
+        POINTER_Y = (FB_HEIGHT / 2) as i64;
+        POINTER_APPLIED_DX = total_dx;
+        POINTER_APPLIED_DY = total_dy;
+        POINTER_INIT = true;
+    }
+    let raw_x = POINTER_X + (total_dx - POINTER_APPLIED_DX);
+    // PS/2: dy positivo hacia arriba; pantalla: y hacia abajo.
+    let raw_y = POINTER_Y - (total_dy - POINTER_APPLIED_DY);
+    let (new_x, new_y) = pointer_clamp(raw_x, raw_y);
+    if new_x != raw_x || new_y != raw_y {
+        POINTER_CLAMPED += 1;
+    }
+    POINTER_APPLIED_DX = total_dx;
+    POINTER_APPLIED_DY = total_dy;
+    let moved = new_x != POINTER_X || new_y != POINTER_Y;
+    if POINTER_VISIBLE && !moved && buttons == POINTER_BUTTONS_DRAWN {
+        return; // ya esta dibujado donde debe: no repintar
+    }
+    pointer_hide();
+    POINTER_X = new_x;
+    POINTER_Y = new_y;
+    POINTER_BUTTONS_DRAWN = buttons;
+    pointer_draw();
+    if moved {
+        POINTER_MOVES += 1;
+    }
+}
+
+// Verificacion de pixeles releyendo el framebuffer: cada pixel
+// opaco visible debe ser borde o relleno segun el mapa.
+// Devuelve (pixeles_opacos_en_pantalla, aciertos).
+unsafe fn pointer_verify_pixels() -> (u64, u64) {
+    let border = fb_color(0, 0, 0);
+    let fill = pointer_fill_color();
+    let mut opaque: u64 = 0;
+    let mut hits: u64 = 0;
+    for row in 0..POINTER_H {
+        for col in 0..POINTER_W {
+            let expected = match POINTER_MAP[row as usize].as_bytes()[col as usize] {
+                b'#' => border,
+                b'W' => fill,
+                _ => continue,
+            };
+            let x = POINTER_X + col as i64;
+            let y = POINTER_Y + row as i64;
+            if x < 0 || y < 0 || x >= FB_WIDTH as i64 || y >= FB_HEIGHT as i64 {
+                continue;
+            }
+            opaque += 1;
+            if fb_read_pixel(x as u32, y as u32) == expected {
+                hits += 1;
+            }
+        }
+    }
+    (opaque, hits)
+}
+
+// Verificacion de restauracion: tras ocultar, cada pixel del
+// rectangulo debe valer el fondo guardado, no el cursor.
+unsafe fn pointer_verify_restored() -> bool {
+    if POINTER_VISIBLE {
+        return false;
+    }
+    for row in 0..POINTER_H {
+        for col in 0..POINTER_W {
+            let x = POINTER_X + col as i64;
+            let y = POINTER_Y + row as i64;
+            if x < 0 || y < 0 || x >= FB_WIDTH as i64 || y >= FB_HEIGHT as i64 {
+                continue;
+            }
+            let idx = (row * POINTER_W + col) as usize;
+            let bg = ptr::addr_of!(POINTER_BG[idx]).read();
+            if fb_read_pixel(x as u32, y as u32) != bg {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+unsafe fn report_cursor() {
+    if !pointer_usable() {
+        print("cursor GOP: sin framebuffer directo utilizable, no se dibuja\n");
+        return;
+    }
+    if !MOUSE_OK.load(Ordering::Relaxed) {
+        print("cursor GOP: raton PS/2 no confirmado, cursor sin movimiento real\n");
+        return;
+    }
+    pointer_poll();
+    // Prueba de restauracion sin perder el cursor: ocultar,
+    // releer el fondo restaurado y volver a dibujar encima.
+    pointer_hide();
+    let restored_ok = pointer_verify_restored();
+    pointer_poll();
+    let (opaque, hits) = pointer_verify_pixels();
+    let pixels_ok = opaque > 0 && hits == opaque;
+    let (clamp_lo_x, clamp_lo_y) = pointer_clamp(-100_000, -100_000);
+    let (clamp_hi_x, clamp_hi_y) = pointer_clamp(100_000, 100_000);
+    let limits_ok = clamp_lo_x == 0
+        && clamp_lo_y == 0
+        && clamp_hi_x == FB_WIDTH.saturating_sub(1) as i64
+        && clamp_hi_y == FB_HEIGHT.saturating_sub(1) as i64
+        && POINTER_X >= 0
+        && POINTER_Y >= 0
+        && POINTER_X < FB_WIDTH as i64
+        && POINTER_Y < FB_HEIGHT as i64;
+    let moved_ok = MOUSE_PACKETS.load(Ordering::Relaxed) > 0 && POINTER_MOVES > 0;
+    print("cursor GOP visible 16x17 en x=");
+    print_u64(POINTER_X as u64);
+    print(" y=");
+    print_u64(POINTER_Y as u64);
+    print(" de ");
+    print_u64(FB_WIDTH as u64);
+    print("x");
+    print_u64(FB_HEIGHT as u64);
+    print(", movimientos aplicados ");
+    print_u64(POINTER_MOVES);
+    print(", veces limitado por borde ");
+    print_u64(POINTER_CLAMPED);
+    print(", botones ");
+    print_u64(MOUSE_BUTTONS.load(Ordering::Relaxed));
+    print("\n");
+    print("cursor pixeles verificados releyendo GOP: ");
+    print_u64(hits);
+    print("/");
+    print_u64(opaque);
+    print(if pixels_ok { " si" } else { " no" });
+    print(", fondo restaurado verificado: ");
+    print(if restored_ok { "si" } else { "no" });
+    print(", limites pantalla verificados: ");
+    print(if limits_ok { "si" } else { "no" });
+    print("\n");
+    if pixels_ok && restored_ok && limits_ok && moved_ok {
+        serial_write("CHASEOS_RUST_CURSOR_OK\n");
+    } else {
+        print("cursor: todavia sin movimiento real o verificacion incompleta, sin OK\n");
+    }
+}
+
+// M-442: lote de impresion. fb_putc oculta el cursor solo si
+// la celda escrita pisa su rectangulo; al cerrar el lote
+// exterior se sondea el raton y el cursor reaparece (si se
+// oculto) o se mueve aplicando el desplazamiento acumulado.
+// El lote evita sondear por digito de print_u64/print_hex.
+static mut PRINT_DEPTH: u32 = 0;
+
+unsafe fn print_batch_begin() {
+    PRINT_DEPTH += 1;
+}
+
+unsafe fn print_batch_end() {
+    PRINT_DEPTH = PRINT_DEPTH.saturating_sub(1);
+    if PRINT_DEPTH == 0 {
+        pointer_poll();
+    }
+}
+
 unsafe fn print(text: &str) {
+    print_batch_begin();
     serial_write(text);
     for byte in text.bytes() {
         fb_putc(byte);
     }
+    print_batch_end();
 }
 
 unsafe fn print_u64(mut value: u64) {
+    print_batch_begin();
     if value == 0 {
         print("0");
+        print_batch_end();
         return;
     }
     let mut buf = [0u8; 20];
@@ -695,9 +1039,11 @@ unsafe fn print_u64(mut value: u64) {
         let b = [buf[i]];
         print(core::str::from_utf8_unchecked(&b));
     }
+    print_batch_end();
 }
 
 unsafe fn print_hex(value: u64, digits: usize) {
+    print_batch_begin();
     print("0x");
     let mut shift = (digits * 4) as i32 - 4;
     while shift >= 0 {
@@ -707,6 +1053,7 @@ unsafe fn print_hex(value: u64, digits: usize) {
         print(core::str::from_utf8_unchecked(&b));
         shift -= 4;
     }
+    print_batch_end();
 }
 
 // ---------------- memoria: asignador bump propio ----------------
@@ -4940,6 +5287,15 @@ static MOUSE_OK: AtomicBool = AtomicBool::new(false);
 static MOUSE_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static MOUSE_PACKETS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_BUTTONS: AtomicU64 = AtomicU64::new(0);
+// M-442: bytes de respuesta de inicializacion consumidos o
+// drenados antes de sti (ACK repetido, BAT 0xAA, id 0x00).
+static MOUSE_INIT_DISCARDED: AtomicU64 = AtomicU64::new(0);
+// M-442 diagnostico: primeros bytes de inicializacion y de
+// IRQ12, para ver el flujo real si un paquete se desalinea.
+static mut MOUSE_INIT_BYTES: [u8; 16] = [0; 16];
+static mut MOUSE_INIT_BYTES_LEN: usize = 0;
+static mut MOUSE_IRQ_BYTES: [u8; 16] = [0; 16];
+static mut MOUSE_IRQ_BYTES_LEN: usize = 0;
 static MOUSE_DX_TOTAL: AtomicU64 = AtomicU64::new(0); // i64 en bits
 static MOUSE_DY_TOTAL: AtomicU64 = AtomicU64::new(0);
 static mut MOUSE_PACKET: [u8; 3] = [0; 3];
@@ -4972,6 +5328,27 @@ extern "C" fn chase_mouse_irq_handler() {
     unsafe {
         let byte = inb(0x60);
         MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        if MOUSE_IRQ_BYTES_LEN < 16 {
+            let idx = MOUSE_IRQ_BYTES_LEN;
+            ptr::addr_of_mut!(MOUSE_IRQ_BYTES[idx]).write(byte);
+            MOUSE_IRQ_BYTES_LEN += 1;
+        }
+        // M-442: un ACK 0xFA (o BAT 0xAA) tardio de la
+        // inicializacion puede llegar ya con sti, despues del
+        // drenaje (medido en QEMU: tercer 0xFA por IRQ12 antes
+        // de cualquier movimiento). Sin comando pendiente, en
+        // inicio de paquete es respuesta sobrante, no banderas:
+        // se descarta y el siguiente paquete real entra
+        // alineado. Precio declarado: un paquete real con
+        // banderas exactamente 0xFA/0xAA (desborde y signos)
+        // tambien se descartaria; su desplazamiento ya se
+        // perdia por desborde y el resincronizado de abajo
+        // realinea en el siguiente paquete.
+        if MOUSE_PACKET_LEN == 0 && (byte == 0xFA || byte == 0xAA) {
+            MOUSE_INIT_DISCARDED.fetch_add(1, Ordering::Relaxed);
+            outb(0xA0, 0x20); outb(0x20, 0x20);
+            return;
+        }
         // Resincronizar: el primer byte de paquete trae bit 3 en 1.
         if MOUSE_PACKET_LEN == 0 && byte & 0x08 == 0 {
             outb(0xA0, 0x20); outb(0x20, 0x20);
@@ -5072,6 +5449,74 @@ unsafe fn ps2_wait_input_empty() -> bool {
     true
 }
 
+// M-442: comando al raton via 0xD4 esperando su ACK 0xFA y
+// consumiendo cualquier byte intermedio (0xAA de autoprueba,
+// 0x00 de id) en vez de rendirse con el primero. Antes se
+// leia un solo byte por comando y un byte de respuesta
+// sobrante quedaba en el bufer: la IRQ12 lo tomaba como
+// banderas del primer paquete (0xFA: botones 2 y desborde en
+// ambos ejes) y el flujo quedaba desalineado un byte para
+// siempre, con dx/dy acumulados siempre en cero (medido en
+// QEMU: mouse_move 12 7 daba paquetes con botones 2, luego 1,
+// luego 6 y desplazamiento 0). Sin ACK no hay MOUSE_OK.
+unsafe fn ps2_mouse_command(cmd: u8) -> bool {
+    if !ps2_wait_input_empty() {
+        return false;
+    }
+    outb(0x64, 0xD4); // el siguiente byte va al puerto auxiliar
+    if !ps2_wait_input_empty() {
+        return false;
+    }
+    outb(0x60, cmd);
+    let mut spins: u64 = 0;
+    while spins < 1_000_000 {
+        if inb(0x64) & 0x01 != 0 {
+            let byte = inb(0x60);
+            if MOUSE_INIT_BYTES_LEN < 16 {
+                let idx = MOUSE_INIT_BYTES_LEN;
+                ptr::addr_of_mut!(MOUSE_INIT_BYTES[idx]).write(byte);
+                MOUSE_INIT_BYTES_LEN += 1;
+            }
+            match byte {
+                0xFA => return true,  // ACK del raton
+                0xFE => return false, // pide reenvio: no insistir
+                _ => {
+                    // Byte intermedio de inicializacion: se
+                    // consume y se sigue esperando el ACK.
+                    MOUSE_INIT_DISCARDED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        spins += 1;
+    }
+    false
+}
+
+// M-442: drenar lo que quede en el bufer de salida antes de
+// sti, con espera acotada de silencio. Un byte de respuesta
+// tardio (ACK repetido tras habilitar el reporte) no debe
+// entrar por IRQ12 disfrazado de paquete. Precio declarado:
+// una tecla pulsada justo durante este drenaje de arranque
+// se pierde; es el arranque, todavia no hay terminal.
+unsafe fn ps2_drain_output() {
+    let mut idle: u64 = 0;
+    while idle < 50_000 {
+        if inb(0x64) & 0x01 != 0 {
+            let byte = inb(0x60);
+            if MOUSE_INIT_BYTES_LEN < 16 {
+                let idx = MOUSE_INIT_BYTES_LEN;
+                ptr::addr_of_mut!(MOUSE_INIT_BYTES[idx]).write(byte);
+                MOUSE_INIT_BYTES_LEN += 1;
+            }
+            let _ = byte;
+            MOUSE_INIT_DISCARDED.fetch_add(1, Ordering::Relaxed);
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+    }
+}
+
 unsafe fn keyboard_irq_init() {
     if !APIC_OK.load(Ordering::Relaxed) {
         return; // sin sti no hay IRQ: sondeo declarado, sin fingir
@@ -5134,30 +5579,15 @@ unsafe fn keyboard_irq_init() {
     // Raton: habilitar puerto auxiliar (0xA8) y pedirle valores
     // por defecto (0xF6) y reporte de movimiento (0xF4) via
     // 0xD4. Seguimos con cli: cada ACK 0xFA se espera por sondeo
-    // acotado; sin ACK no se finge MOUSE_OK.
+    // acotado consumiendo bytes intermedios, y al final se
+    // drena el bufer (M-442, ver ps2_mouse_command); sin ACK
+    // no se finge MOUSE_OK.
     let mut mouse_ok = false;
     if ps2_wait_input_empty() {
         outb(0x64, 0xA8);
-        for cmd in [0xF6u8, 0xF4u8] {
-            let mut ack = false;
-            if ps2_wait_input_empty() {
-                outb(0x64, 0xD4);
-                if ps2_wait_input_empty() {
-                    outb(0x60, cmd);
-                    let mut spins: u64 = 0;
-                    while spins < 200_000 {
-                        if inb(0x64) & 0x01 != 0 {
-                            if inb(0x60) == 0xFA { ack = true; }
-                            break;
-                        }
-                        spins += 1;
-                    }
-                }
-            }
-            mouse_ok = ack;
-            if !ack { break; }
-        }
+        mouse_ok = ps2_mouse_command(0xF6) && ps2_mouse_command(0xF4);
     }
+    ps2_drain_output();
     MOUSE_OK.store(mouse_ok, Ordering::Relaxed);
     // Cable virtual: el PIC entrega por LINT0 en modo ExtINT
     // (entrega 111, desenmascarado). LINT1 sigue enmascarado.
@@ -5224,6 +5654,18 @@ unsafe fn report_mouse() {
     print_i64(MOUSE_DY_TOTAL.load(Ordering::Relaxed) as i64);
     print(", botones (izq/der/centro bits): ");
     print_u64(MOUSE_BUTTONS.load(Ordering::Relaxed));
+    print(", bytes init/ACK descartados: ");
+    print_u64(MOUSE_INIT_DISCARDED.load(Ordering::Relaxed));
+    print("\nbytes init:");
+    for i in 0..MOUSE_INIT_BYTES_LEN {
+        print(" ");
+        print_hex(ptr::addr_of!(MOUSE_INIT_BYTES[i]).read() as u64, 2);
+    }
+    print(" irq:");
+    for i in 0..MOUSE_IRQ_BYTES_LEN {
+        print(" ");
+        print_hex(ptr::addr_of!(MOUSE_IRQ_BYTES[i]).read() as u64, 2);
+    }
     print("\n");
     if MOUSE_PACKETS.load(Ordering::Relaxed) > 0 {
         serial_write("CHASEOS_RUST_PS2_MOUSE_OK\n");
@@ -13307,6 +13749,7 @@ unsafe fn report_init() {
     print("  consola GOP + serial COM1 ... ok\n");
     print("  teclado PS/2 por IRQ1 ....... ok (comando teclado)\n");
     print("  raton PS/2 por IRQ12 ........ ok (comando raton)\n");
+    print("  cursor GOP visible .......... ok (comando cursor)\n");
     print("  asignador de memoria ........ ok\n");
     print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  paginacion propia 4 GiB ..... comando paginacion\n");
@@ -13350,7 +13793,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng)\n");
     print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
@@ -13464,6 +13907,7 @@ unsafe fn print_help() {
     print("  temporizador ticks APIC por interrupcion\n");
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
+    print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: PCI, anillos, ranura y enumeracion EP0\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -13574,6 +14018,8 @@ unsafe fn execute(line: &[u8]) {
         report_keyboard();
     } else if eq(cmd, "raton") || eq(cmd, "mouse") {
         report_mouse();
+    } else if eq(cmd, "cursor") || eq(cmd, "puntero") {
+        report_cursor();
     } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
         report_audio();
     } else if eq(cmd, "usb") || eq(cmd, "xhci") {
@@ -13648,6 +14094,11 @@ unsafe fn shell() -> ! {
         let byte = match serial_read_byte().or_else(|| ps2_read_byte()) {
             Some(b) => b,
             None => {
+                // M-442: aplicar el desplazamiento del raton
+                // acumulado por IRQ12 antes de dormir; el tick
+                // APIC y la propia IRQ12 despiertan el hlt, asi
+                // el cursor sigue al raton sin girar sondeando.
+                pointer_poll();
                 // Dormir hasta el siguiente tick APIC en vez de
                 // girar sondeando puertos: girando se satura el
                 // host en QEMU y se coalescen ticks (medido:

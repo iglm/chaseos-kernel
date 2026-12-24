@@ -187,9 +187,40 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
-  desplazamiento acumulado; en QEMU el movimiento y el clic
-  inyectados por el monitor contaron 10 interrupciones y
-  3 paquetes completos.
+  desplazamiento acumulado. M-442 corrigió un defecto medido
+  de esa etapa: un ACK `0xFA` tardío de la inicialización
+  llegaba ya con `sti` y la IRQ12 lo tomaba como banderas del
+  primer paquete, desalineando el flujo un byte y dejando el
+  desplazamiento acumulado siempre en cero; ahora la
+  inicialización consume bytes intermedios, drena el búfer y
+  el manejador descarta un ACK/BAT en inicio de paquete. En
+  QEMU, `mouse_move 12 7` y el clic cuentan 10 interrupciones,
+  3 paquetes, `dx=12 dy=-7` y 1 byte ACK descartado, con los
+  primeros bytes de inicialización e IRQ impresos por `raton`
+  para diagnosticar cualquier desalineación futura.
+- **Cursor visible GOP por software** (M-442, comando
+  `cursor`, marcador `CHASEOS_RUST_CURSOR_OK`): flecha de
+  16×17 con borde negro y relleno blanco (amarillo con botón
+  pulsado) sobre el framebuffer GOP, nacida en el centro de
+  la pantalla. La IRQ12 solo acumula desplazamiento y
+  botones; dibuja el contexto normal (la terminal al
+  despertar y `print()` ocultando el cursor mientras escribe
+  texto), guardando el fondo exacto del rectángulo y
+  restaurándolo píxel a píxel al mover, sin fantasmas ni
+  texto borrado. El punto caliente se limita a la pantalla
+  con recorte del dibujo en los bordes derecho e inferior.
+  En QEMU (1280×800) el movimiento inyectado por el monitor
+  lo llevó del centro (640,400) a (652,407) y a (772,487),
+  seis movimientos de 250×250 lo limitaron en la esquina
+  (1279,799), otros seis en la (0,0) y tres movimientos lo
+  devolvieron al centro; el kernel verificó releyendo el GOP
+  106/106 píxeles opacos y el fondo restaurado, y la prueba
+  verificó además las capturas `screendump` del monitor: los
+  65 píxeles blancos del cursor se desplazaron exactamente
+  120×80 entre capturas sin dejar blancos en la caja
+  anterior. Límite honesto: cursor por software sin
+  aceleración del hardware gráfico y sin dibujo si el GOP no
+  es framebuffer directo.
 - **Audio AC'97 básico propio, salida y micrófono** (etapa 11b,
   M-416, comando `audio`, marcador `CHASEOS_RUST_AC97_OK`):
   descubrimiento PCI del Intel 82801AA (`8086:2415`, clase
@@ -861,7 +892,7 @@ virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A/AAAA con caché TTL
 acotada, más Intel e1000/e1000e mínimo con ARP e ICMP por
 sondeo sin IRQ (sin DHCP/TCP sobre e1000, sin TLS ni Wi-Fi
-todavía),
+todavía), cursor GOP por software sin aceleración gráfica,
 audio solo AC'97 en QEMU con IRQ PCI por el PIC 8259A y
 sondeo acotado de respaldo (sin IOAPIC/MSI ni HDA/USB audio
 todavía), USB solo enumeración xHCI de un dispositivo en
