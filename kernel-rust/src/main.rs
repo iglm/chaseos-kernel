@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12e (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12f (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -58,7 +58,9 @@
 //! recuperacion de #PF de usuario (etapa 12e, M-422): si el
 //! programa de anillo 3 toca memoria que no debe, el manejador
 //! termina solo ese programa con codigo 139 y el nucleo sigue
-//! vivo en la terminal, en vez de detener todo el equipo.
+//! vivo en la terminal, en vez de detener todo el equipo, y
+//! dormir como llamada (etapa 12f, M-423): la llamada 5 espera
+//! ticks del temporizador APIC con hlt, validando el limite.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -1612,7 +1614,15 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0005 (etapa 12, revision 5).
+//   3 version: devuelve 0x000C0006 (etapa 12, revision 6).
+//   4 salir: rdi = codigo de salida (etapa 12b).
+//   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
+//     12f, M-423); devuelve los ticks realmente transcurridos.
+//     Mas de 10000 devuelve -22 sin esperar y sin temporizador
+//     APIC devuelve -38: no se finge un sueno que no ocurrio.
+//     Es bloqueante con hlt (la CPU descansa y las IRQ siguen
+//     entrando); todavia no hay planificador que corra otra
+//     tarea mientras tanto, declarado.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1621,7 +1631,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0005;
+const SYSCALL_VERSION: u64 = 0x000C_0006;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1674,6 +1684,36 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
         // el stub, que restaura la pila del nucleo guardada por
         // el lanzador y vuelve a el sin regresar a anillo 3.
         4 => arg1,
+        // 5 dormir (etapa 12f, M-423): espera arg1 ticks del
+        // temporizador APIC. La puerta de interrupcion apago
+        // IF, asi que sin sti el tick nunca llegaria y esto
+        // colgaria: se encienden interrupciones, se duerme con
+        // hlt (no quemando CPU en un bucle) hasta alcanzar el
+        // objetivo y se apagan antes de volver; el iretq del
+        // stub restaura las banderas del que llamo. Limite
+        // duro 10000 ticks (~10 s a 1000 Hz): un programa no
+        // puede secuestrar el nucleo durmiendo para siempre.
+        5 => {
+            if arg1 > 10_000 {
+                return (-22i64) as u64;
+            }
+            if arg1 == 0 {
+                return 0;
+            }
+            if !APIC_OK.load(Ordering::Relaxed) {
+                return (-38i64) as u64;
+            }
+            let start = APIC_TICKS.load(Ordering::Relaxed);
+            let target = start + arg1;
+            unsafe {
+                asm!("sti", options(nomem, nostack));
+                while APIC_TICKS.load(Ordering::Relaxed) < target {
+                    asm!("hlt", options(nomem, nostack));
+                }
+                asm!("cli", options(nomem, nostack));
+            }
+            APIC_TICKS.load(Ordering::Relaxed) - start
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -1772,6 +1812,15 @@ unsafe fn report_syscall() {
     print("syscall escribir longitud invalida devolvio ");
     print_i64(invalid as i64);
     print("\n");
+    // Etapa 12f (M-423): dormir 20 ticks y limite invalido.
+    let slept = syscall(5, 20, 0);
+    print("syscall dormir 20 ticks devolvio ");
+    print_u64(slept);
+    print("\n");
+    let invalid_sleep = syscall(5, 10_001, 0);
+    print("syscall dormir invalido devolvio ");
+    print_i64(invalid_sleep as i64);
+    print("\n");
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     print("syscall llamadas contadas ");
     print_u64(before);
@@ -1782,7 +1831,9 @@ unsafe fn report_syscall() {
         && version == SYSCALL_VERSION
         && unknown as i64 == -38
         && invalid as i64 == -22
-        && after == before + 5
+        && (20..=200).contains(&slept)
+        && invalid_sleep as i64 == -22
+        && after == before + 7
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -1803,7 +1854,8 @@ unsafe fn report_syscall() {
 // promesa. Limites declarados: un solo programa, sin
 // planificador ni procesos, el rango validado en escribir es
 // ese par de paginas (etapa 12c), un #PF de usuario ya se
-// recupera matando solo al programa (etapa 12e), y salir vuelve al
+// recupera matando solo al programa (etapa 12e), dormir espera
+// ticks con hlt sin planificador todavia (etapa 12f), y salir vuelve al
 // lanzador del nucleo en vez de a un planificador que todavia
 // no existe. Ojo medido en QEMU (M-421): align(8192) en el
 // estatico NO lo honra el cargador PE/UEFI (la seccion queda
@@ -1841,7 +1893,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0005",
+    "cmp rax, 0x000c0006",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -1879,6 +1931,36 @@ global_asm!(
     "mov rax, 1",
     "int 0x80",
     "cmp rax, -14",
+    "jne 3f",
+    // Etapa 12f (M-423): dormir 50 ticks desde anillo 3 y
+    // verificar con la llamada 2 que el tiempo avanzo de
+    // verdad; dormir fuera de limite devuelve -22 sin colgar.
+    // Los ticks de antes se guardan en datos+16 (RW+NX).
+    "mov rax, 2",
+    "int 0x80",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov [rcx + 4112], rax",
+    "mov rax, 5",
+    "mov rdi, 50",
+    "int 0x80",
+    "cmp rax, 50",
+    "jb 3f",
+    "cmp rax, 200",
+    "ja 3f",
+    "mov rax, 2",
+    "int 0x80",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "sub rax, [rcx + 4112]",
+    "cmp rax, 50",
+    "jb 3f",
+    "cmp rax, 300",
+    "ja 3f",
+    "mov rax, 5",
+    "mov rdi, 10001",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -2155,8 +2237,9 @@ unsafe fn report_user() {
     print("\n");
     print("usuario punteros fuera de rango devolvieron -14 verificados\n");
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
+    print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 6 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 10 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -2167,6 +2250,9 @@ unsafe fn report_user() {
         if wx_ok {
             serial_write("CHASEOS_RUST_USER_NX_OK\n");
         }
+        // Y solo sale 42 si dormir avanzo los ticks y el
+        // limite invalido devolvio -22 (etapa 12f).
+        serial_write("CHASEOS_RUST_USER_SLEEP_OK\n");
     } else {
         print("usuario: alguna verificacion no paso, sin OK\n");
         return;
@@ -5493,7 +5579,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
-    print("  usuario   programa anillo 3 (sale 42) y #PF recuperado (139)\n");
+    print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks) y #PF recuperado (139)\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -5602,7 +5688,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12e: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12f: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

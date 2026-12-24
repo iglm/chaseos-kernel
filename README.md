@@ -256,9 +256,30 @@ con auxiliares según el equipo.
   versión `0x000C0005` por `int 0x80`, vivo. Límites
   honestos: un solo programa y un solo rango, sin mapa por
   proceso ni planificador preemptivo todavía.
+- **Dormir como llamada al sistema** (etapa 12f, M-423,
+  marcador `CHASEOS_RUST_USER_SLEEP_OK`): la llamada `5`
+  espera ticks del temporizador APIC (`rdi` = ticks,
+  0..=10000) y devuelve los ticks realmente transcurridos;
+  más de 10000 devuelve `-22` sin esperar, para que un
+  programa no secuestre el núcleo durmiendo para siempre, y
+  sin temporizador APIC devuelve `-38` en vez de fingir el
+  sueño. La espera es bloqueante con `hlt`: la CPU descansa
+  y las interrupciones siguen entrando (la puerta las apaga,
+  así que el manejador hace `sti` antes de dormir y `cli`
+  antes de volver), pero todavía no hay planificador que
+  corra otra tarea mientras tanto, declarado. El programa de
+  anillo 3 lo prueba en la misma corrida: lee los ticks,
+  duerme 50, comprueba que el tiempo avanzó al menos 50,
+  pide dormir 10001 y recibe `-22`, y sale 42 con 10
+  llamadas contadas y versión `0x000C0006`; el comando
+  `syscall` también duerme 20 ticks desde anillo 0 y recibe
+  `-22` con el límite inválido. Límites honestos: un solo
+  programa y un solo rango, sin mapa por proceso ni
+  planificador preemptivo todavía; dormir es la pieza que
+  ese planificador usará para bloquear tareas.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12e-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12f-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -290,7 +311,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12e), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12f), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni

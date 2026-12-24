@@ -134,9 +134,19 @@ aplique, prueba en hardware real declarada como tal.
    que escribe en su código RX: error `0x7`, `cr2` en su
    página, CS `0x002B`, versión `0x000C0005` respondida
    después, `CHASEOS_RUST_USER_PF_OK` en QEMU (evidencia
-   `evidencia/prueba-qemu-etapa12e-2026-12-24.log`). Falta:
-   procesos separados con mapa propio por proceso,
-   planificador preemptivo y dormir como llamada.
+   `evidencia/prueba-qemu-etapa12e-2026-12-24.log`).
+   ✅ Etapa 12f (2026-12-24, M-423): dormir como llamada —
+   la llamada 5 espera ticks del temporizador APIC con
+   `hlt` (0..=10000, más devuelve `-22`, sin APIC `-38`),
+   devuelve los ticks transcurridos y el programa de anillo
+   3 verifica durmiendo 50 ticks que el tiempo avanzó,
+   con versión `0x000C0006`, 10 llamadas y salida 42,
+   `CHASEOS_RUST_USER_SLEEP_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12f-2026-12-24.log`). Es
+   bloqueante: todavía no hay planificador que corra otra
+   tarea mientras duerme. Falta: procesos separados con
+   mapa propio por proceso y planificador preemptivo
+   sobre estos ticks y este dormir.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
