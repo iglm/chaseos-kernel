@@ -649,6 +649,26 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   abstracción o replicar DORA sobre este controlador. Prueba:
   `sh scripts/probar-qemu-e1000.sh`, registro en
   `evidencia/prueba-qemu-e1000-2026-12-24.log`.
+- **Escritura FAT acotada con diario simple** (M-442, marcador
+  `CHASEOS_RUST_FAT_WRITE_OK`, comando `fatw`): primera escritura
+  sobre virtio-blk legacy, deliberadamente mínima — un archivo
+  fijo `PRUEBA.TXT` de 77 bytes en la raíz FAT12/16, un solo
+  clúster, sin nombres largos ni subdirectorios — con diario por
+  copia-al-escribir: datos completos en un clúster libre nuevo,
+  marca de fin de cadena en todas las copias de la FAT y entrada
+  de directorio como punto de compromiso, con `flush` virtio
+  (`VIRTIO_BLK_F_FLUSH` negociado) y relectura entre fases; el
+  clúster viejo se libera solo después del compromiso y la
+  verificación final relee directorio, FAT y datos y comprueba
+  que `HOLA.TXT` sigue intacto. La prueba lo crea (clúster 4) y
+  lo reescribe (clúster 6, liberando el 4) y el anfitrión vuelve
+  a verificar el contenido en la imagen del disco tras apagar
+  QEMU. Límites honestos: no es FAT general (nombre y contenido
+  fijos, sin borrar/truncar, clúster ≤ 4 KiB, 1–2 FAT), no hay
+  diario en disco ni recuperación tras un corte — un corte en
+  mitad del sector de directorio puede dañar ese sector y uno
+  antes de liberar el clúster viejo solo lo filtra — y sin
+  `flush` del dispositivo la durabilidad física no se promete.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12t-m442-usb-2026-12-24.log` (la
@@ -724,8 +744,11 @@ ni USB HID en este kernel, así que la prueba seria hoy es QEMU.
 Paginación identidad con mapa propio por proceso en la ronda
 (etapa 12t: datos y código físico ajenos supervisor en cada
 mapa, código propio RX en la misma dirección virtual; sin
-ASLR ni espacios virtuales distintos todavía), disco solo virtio-blk legacy en QEMU con FAT
-de solo lectura (sin escritura ni NVMe/AHCI), red
+ASLR ni espacios virtuales distintos todavía), disco
+virtio-blk legacy en QEMU con FAT12/16 de lectura y una
+escritura acotada con diario simple (M-442: `PRUEBA.TXT` fijo
+de un clúster en la raíz; sin FAT general) más NVMe y
+SATA/AHCI de solo lectura, red
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A/AAAA con caché TTL
 acotada, más Intel e1000/e1000e mínimo con ARP e ICMP por
