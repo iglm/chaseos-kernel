@@ -1,0 +1,2 @@
+72a8d751aebd02ff1d1004069ca1e988aa507f58ffb7e82caad820d13c79025b  evidencia/BOOTX64.EFI
+b4731b93331898571084941ced8d08cca9e253d76c87a2da9d5095b30b1df18d  kernel-rust/src/main.rs
