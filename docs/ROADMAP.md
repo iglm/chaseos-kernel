@@ -469,6 +469,20 @@ aplique, prueba en hardware real declarada como tal.
    de calibración por carga). Límites: sin hubs, el ratón
    aún no mueve el cursor GOP. Evidencia
    `evidencia/prueba-qemu-m462-usb-mouse-2026-12-24.log`.
+6r. ✅ M-464 ratón USB mueve el cursor GOP visible
+   (2026-12-24): informes HID sumados en `pointer_poll`, la
+   misma ruta del PS/2, con dy HID positivo hacia abajo y
+   botones combinados; el segundo `usb` verifica píxeles y
+   desplazamiento completo aplicado antes del marcador
+   `CHASEOS_RUST_USB_MOUSE_CURSOR_OK`. En QEMU: 4 informes,
+   dx/dy 30/30 aplicados 30 de 30, 2 movimientos, posición
+   x=670 y=430, píxeles 106/106, captura PPM externa con los
+   65 blancos desplazados 30,30 y fondo anterior restaurado,
+   90 teclas, 178 IRQ xHCI 0 ajenas. Suite: 79 derivados, 78
+   exigibles, 1 exento ath9k (cierre con ensanche declarado
+   de calibración por carga, 516 ticks/s). Límites: sin hubs,
+   cursor por software. Evidencia
+   `evidencia/prueba-qemu-m464-usb-mouse-cursor-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

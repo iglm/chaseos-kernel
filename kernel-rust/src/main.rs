@@ -1220,6 +1220,16 @@ static mut POINTER_VISIBLE: bool = false;
 static mut POINTER_BUTTONS_DRAWN: u64 = 0;
 static mut POINTER_APPLIED_DX: i64 = 0;
 static mut POINTER_APPLIED_DY: i64 = 0;
+// M-464: el raton HID USB (M-462) mueve el mismo cursor por
+// esta misma ruta. Su dy es el contrario del PS/2: en HID
+// positivo es hacia abajo, como la y de pantalla, asi que se
+// suma tal cual; el del PS/2 se resta. Se lleva cuenta aparte
+// de lo aplicado del USB para verificarlo sin mezclarlo.
+static mut POINTER_LAST_USB_DX: i64 = 0;
+static mut POINTER_LAST_USB_DY: i64 = 0;
+static mut POINTER_APPLIED_USB_DX: i64 = 0;
+static mut POINTER_APPLIED_USB_DY: i64 = 0;
+static mut POINTER_USB_MOVES: u64 = 0;
 static mut POINTER_MOVES: u64 = 0;
 static mut POINTER_CLAMPED: u64 = 0;
 static mut POINTER_BG: [u32; (POINTER_W * POINTER_H) as usize] =
@@ -1309,7 +1319,11 @@ unsafe fn pointer_poll() {
     }
     let total_dx = MOUSE_DX_TOTAL.load(Ordering::Relaxed) as i64;
     let total_dy = MOUSE_DY_TOTAL.load(Ordering::Relaxed) as i64;
-    let buttons = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    // M-464: totales del raton USB persistente (0 si aun no se
+    // enumero; sus estaticos viven con el resto del HID USB).
+    let usb_dx = USB_MOUSE_DX_TOTAL;
+    let usb_dy = USB_MOUSE_DY_TOTAL;
+    let buttons = MOUSE_BUTTONS.load(Ordering::Relaxed) | USB_MOUSE_BUTTONS as u64;
     if !POINTER_INIT {
         // Nace en el centro; lo acumulado antes de existir no
         // lo desplaza de golpe.
@@ -1317,18 +1331,30 @@ unsafe fn pointer_poll() {
         POINTER_Y = (FB_HEIGHT / 2) as i64;
         POINTER_APPLIED_DX = total_dx;
         POINTER_APPLIED_DY = total_dy;
+        POINTER_LAST_USB_DX = usb_dx;
+        POINTER_LAST_USB_DY = usb_dy;
         POINTER_INIT = true;
     }
-    let raw_x = POINTER_X + (total_dx - POINTER_APPLIED_DX);
+    let usb_delta_x = usb_dx - POINTER_LAST_USB_DX;
+    let usb_delta_y = usb_dy - POINTER_LAST_USB_DY;
+    let raw_x = POINTER_X + (total_dx - POINTER_APPLIED_DX) + usb_delta_x;
     // PS/2: dy positivo hacia arriba; pantalla: y hacia abajo.
-    let raw_y = POINTER_Y - (total_dy - POINTER_APPLIED_DY);
+    // USB HID: dy positivo hacia abajo, igual que la pantalla.
+    let raw_y = POINTER_Y - (total_dy - POINTER_APPLIED_DY) + usb_delta_y;
     let (new_x, new_y) = pointer_clamp(raw_x, raw_y);
     if new_x != raw_x || new_y != raw_y {
         POINTER_CLAMPED += 1;
     }
     POINTER_APPLIED_DX = total_dx;
     POINTER_APPLIED_DY = total_dy;
+    POINTER_LAST_USB_DX = usb_dx;
+    POINTER_LAST_USB_DY = usb_dy;
+    POINTER_APPLIED_USB_DX += usb_delta_x;
+    POINTER_APPLIED_USB_DY += usb_delta_y;
     let moved = new_x != POINTER_X || new_y != POINTER_Y;
+    if moved && (usb_delta_x != 0 || usb_delta_y != 0) {
+        POINTER_USB_MOVES += 1;
+    }
     if POINTER_VISIBLE && !moved && buttons == POINTER_BUTTONS_DRAWN {
         return; // ya esta dibujado donde debe: no repintar
     }
@@ -1399,8 +1425,8 @@ unsafe fn report_cursor() {
         print("cursor GOP: sin framebuffer directo utilizable, no se dibuja\n");
         return;
     }
-    if !MOUSE_OK.load(Ordering::Relaxed) {
-        print("cursor GOP: raton PS/2 no confirmado, cursor sin movimiento real\n");
+    if !MOUSE_OK.load(Ordering::Relaxed) && USB_MOUSE_REPORTS == 0 {
+        print("cursor GOP: raton PS/2 no confirmado ni USB con informes, cursor sin movimiento real\n");
         return;
     }
     pointer_poll();
@@ -1421,7 +1447,8 @@ unsafe fn report_cursor() {
         && POINTER_Y >= 0
         && POINTER_X < FB_WIDTH as i64
         && POINTER_Y < FB_HEIGHT as i64;
-    let moved_ok = MOUSE_PACKETS.load(Ordering::Relaxed) > 0 && POINTER_MOVES > 0;
+    let moved_ok = (MOUSE_PACKETS.load(Ordering::Relaxed) > 0 || USB_MOUSE_REPORTS > 0)
+        && POINTER_MOVES > 0;
     print("cursor GOP visible 16x17 en x=");
     print_u64(POINTER_X as u64);
     print(" y=");
@@ -1435,7 +1462,13 @@ unsafe fn report_cursor() {
     print(", veces limitado por borde ");
     print_u64(POINTER_CLAMPED);
     print(", botones ");
-    print_u64(MOUSE_BUTTONS.load(Ordering::Relaxed));
+    print_u64(MOUSE_BUTTONS.load(Ordering::Relaxed) | USB_MOUSE_BUTTONS as u64);
+    print(", movimientos por raton USB ");
+    print_u64(POINTER_USB_MOVES);
+    print(" dx aplicado ");
+    print_i64(POINTER_APPLIED_USB_DX);
+    print(" dy aplicado ");
+    print_i64(POINTER_APPLIED_USB_DY);
     print("\n");
     print("cursor pixeles verificados releyendo GOP: ");
     print_u64(hits);
@@ -14561,8 +14594,9 @@ static mut USB_HID_PORT_GONE: bool = false;
 // informe boot (botones, dx, dy firmados) se demultiplexa por
 // la direccion del TRB pendiente, igual en el sondeo de la
 // terminal que en la espera del SET_REPORT de luces, y se
-// acumula sin tocar todavia el cursor GOP (eso va despues de
-// verificar que los informes llegan de verdad).
+// acumula y desde M-464 mueve el cursor GOP visible por la
+// misma ruta del raton PS/2 (pointer_poll, con el signo de dy
+// propio de HID: positivo hacia abajo).
 static mut USB_MOUSE_ACTIVE: bool = false;
 static mut USB_MOUSE_PORT: u32 = 0;
 static mut USB_MOUSE_SLOT: u32 = 0;
@@ -15936,6 +15970,42 @@ unsafe fn report_usb() {
                 && USB_MOUSE_ERRORS == 0
             {
                 serial_write("CHASEOS_RUST_USB_MOUSE_OK\n");
+            }
+            // M-464: el raton USB mueve el cursor GOP visible.
+            // Se aplica lo pendiente, se releen los pixeles del
+            // cursor en el framebuffer y solo se emite el
+            // marcador si el desplazamiento USB completo quedo
+            // aplicado al cursor y los pixeles cuadran.
+            pointer_poll();
+            let (opaque, hits) = pointer_verify_pixels();
+            print("usb raton cursor GOP: movimientos USB aplicados ");
+            print_u64(POINTER_USB_MOVES);
+            print(", dx aplicado ");
+            print_i64(POINTER_APPLIED_USB_DX);
+            print(" de ");
+            print_i64(USB_MOUSE_DX_TOTAL);
+            print(", dy aplicado ");
+            print_i64(POINTER_APPLIED_USB_DY);
+            print(" de ");
+            print_i64(USB_MOUSE_DY_TOTAL);
+            print(", posicion x=");
+            print_u64(POINTER_X as u64);
+            print(" y=");
+            print_u64(POINTER_Y as u64);
+            print(", pixeles cursor ");
+            print_u64(hits);
+            print("/");
+            print_u64(opaque);
+            print("\n");
+            if POINTER_USB_MOVES > 0
+                && POINTER_APPLIED_USB_DX == USB_MOUSE_DX_TOTAL
+                && POINTER_APPLIED_USB_DY == USB_MOUSE_DY_TOTAL
+                && (USB_MOUSE_DX_TOTAL != 0 || USB_MOUSE_DY_TOTAL != 0)
+                && USB_MOUSE_ERRORS == 0
+                && opaque > 0
+                && hits == opaque
+            {
+                serial_write("CHASEOS_RUST_USB_MOUSE_CURSOR_OK\n");
             }
         } else {
             print("usb raton hid: sin segundo dispositivo raton boot enumerado\n");

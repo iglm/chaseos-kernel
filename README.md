@@ -1008,6 +1008,32 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   buffered durante comandos largos, memoria DMA retenida
   hasta apagar, sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m462-usb-mouse-2026-12-24.log`.
+- **Ratón USB mueve el cursor GOP visible** (M-464, marcador
+  `CHASEOS_RUST_USB_MOUSE_CURSOR_OK`): los informes del ratón
+  HID USB persistente se suman en `pointer_poll`, la misma ruta
+  que dibuja el cursor del ratón PS/2, con el signo de dy
+  propio de cada uno (PS/2 positivo hacia arriba se resta;
+  HID positivo hacia abajo se suma, como la y de pantalla) y
+  los botones de ambos combinados para el relleno amarillo.
+  El segundo `usb` aplica lo pendiente, relee los píxeles del
+  cursor en el framebuffer y solo emite el marcador si el
+  desplazamiento USB completo quedó aplicado. En QEMU: 4
+  informes, dx 30 y dy 30 aplicados 30 de 30, 2 movimientos
+  USB aplicados, posición x=670 y=430 (centro 640,400 más el
+  neto 30,30), píxeles 106/106, y la verificación externa por
+  captura PPM vio los 65 blancos del cursor desplazados
+  exactamente 30,30 (caja 641,402 a 671,432) sin blancos
+  residuales en la caja anterior; teclado con 90 teclas,
+  0 errores y 178 interrupciones xHCI con 0 ajenas. Suite:
+  79 marcadores derivados, 78 exigibles en QEMU y 1 exento
+  ath9k; cierre con el ensanche declarado
+  `CHASEOS_TICKS_MIN=300` por carga del anfitrión (segunda
+  medición 516 ticks/s). Límites honestos: un solo ratón boot
+  en puerto raíz, sin hubs, cursor por software sin
+  aceleración, un solo informe buffered durante comandos
+  largos, memoria DMA retenida hasta apagar, sin WiFi real
+  todavía. Evidencia
+  `evidencia/prueba-qemu-m464-usb-mouse-cursor-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
