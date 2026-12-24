@@ -1,0 +1,26 @@
+# Hoja de ruta honesta
+
+Cada etapa entra solo con prueba automática en QEMU y, cuando
+aplique, prueba en hardware real declarada como tal.
+
+1. ✅ Semilla UEFI, terminal, ExitBootServices, asignador, GOP,
+   teclado PS/2, serial.
+2. ✅ Etapa 4 (2026-12-23): IDT propia probada con int3, PCI,
+   RTC, CPUID, tareas cooperativas, Chase init, drivers listados.
+3. Paginación propia, GDT propia, temporizador PIT/APIC con
+   interrupciones, teclado por IRQ.
+4. Disco virtio-blk en QEMU + FAT de solo lectura; luego NVMe/AHCI.
+5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
+6. Procesos y llamadas al sistema mínimas; primer programa de
+   usuario en Rust.
+7. Chase Go encima: primero init reducido compilado para nuestro
+   espacio de usuario; luego el agente completo con API/modelo.
+8. Gráfico liviano propio, USB HID, instalador y persistencia
+   estilo Puppy.
+9. Android: launcher Kotlin + Chase Go (ruta paralela, ver
+   ANDROID-KOTLIN.md).
+10. Wi-Fi e impresoras: chip por chip, sin promesa falsa; mientras
+    tanto ChaseOS Debian cubre el hardware real completo.
+
+Presupuesto de RAM como ley: kernel + init en pocos MB, sistema
+en reposo en cientos de MB como máximo, nunca GB obligatorios.
