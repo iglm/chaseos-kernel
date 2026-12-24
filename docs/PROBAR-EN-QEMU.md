@@ -86,20 +86,25 @@ disco FAT y OVMF como firmware, y teclear `ayuda` para ver la lista
 de comandos, `usuario` para ver la ronda de procesos de anillo 3 y
 `version` para ver la versión declarada por el propio kernel.
 
-Advertencia honesta de la etapa 12t: el texto del comando
-`version` todavía dice «etapa 12s» en el registro de evidencia,
-mientras la llamada al sistema de versión ya devuelve
-`0x000C0014` y el script declara la etapa 12t. Es un texto
-desactualizado dentro del kernel, no un avance escondido; queda
-anotado aquí para corregirlo en la siguiente etapa de código, y
-esta documentación no lo disfraza.
+Estado integrado M-442 (etapa 12u, 2026-12-24): el comando
+`version` declara «etapa 12u + consola GOP», la llamada de
+versión devuelve `0x000C0015` y la suite completa
+(`sh scripts/probar-qemu.sh`, regresión con
+`sh scripts/regresion-qemu.sh`) verifica 58/58 marcadores con
+dispositivos virtio, e1000, NVMe, AHCI, xHCI, virtio-rng y
+`-smp 2` en la misma corrida. Nota del arnés: tras enumerar el
+teclado USB, la prueba lo retira en caliente
+(`device_del usbkbd`) porque el `sendkey` de QEMU iría al HID
+USB, que el kernel aún no lee, y las teclas de consola deben
+llegar al PS/2 real.
 
 ## En USB real
 
 Partición FAT32 con `EFI/BOOT/BOOTX64.EFI` y arranque UEFI,
 desactivando el arranque seguro si el equipo lo exige. Ojo con el
-límite honesto: en hardware real todavía no hay Wi-Fi, ni NVMe/AHCI,
-ni USB HID en este kernel, así que la prueba seria hoy es QEMU y el
+límite honesto: en hardware real todavía no hay Wi-Fi ni informes
+USB HID en este kernel (NVMe/AHCI solo lectura y e1000 ARP/ICMP
+probados en QEMU), así que la prueba seria hoy es QEMU y el
 producto usable sigue siendo ChaseOS Debian. Probar en un equipo
 real sirve para ver pantalla, teclado PS/2 si lo hay y terminal;
 no prometa más de lo que el kernel hoy sabe hacer.

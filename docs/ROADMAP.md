@@ -68,8 +68,8 @@ aplique, prueba en hardware real declarada como tal.
    `HOLA.TXT` leído completo (1500 bytes) siguiendo clusters
    no contiguos 2 → 5 en una imagen FAT16 determinista de la
    prueba. Falta: escritura FAT con diario, nombres largos,
-   subdirectorios, IRQ de disco y luego NVMe/AHCI para
-   hardware real.
+   subdirectorios e IRQ de disco. NVMe/AHCI de solo lectura
+   llegaron en M-442 (ver punto 6b).
 5. 🟡 Red: ✅ etapa 10a (2026-12-23, M-404) virtio-net legacy
    propio (PCI `1AF4:1000`, MAC de config, colas RX/TX) con
    ARP real de ida y vuelta contra el gateway 10.0.2.2 de
@@ -98,9 +98,10 @@ aplique, prueba en hardware real declarada como tal.
    bloqueado (medido), así que responde un servidor DNS
    local determinista unido al hub de QEMU por socket, como
    el guestfwd del TCP; en hardware real responderá el DNS
-   del DHCP de la red. Falta: caché DNS y AAAA/CNAME,
-   retransmisión/ventana TCP, TLS, IRQ de red, e1000e/r8169
-   para hardware real y luego Wi-Fi chip por chip.
+   del DHCP de la red. Caché DNS TTL/AAAA y e1000/e1000e
+   ARP/ICMP llegaron en M-442 (ver punto 6b). Falta: CNAME,
+   retransmisión/ventana TCP, TLS, IRQ de red, DHCP/TCP sobre
+   e1000, r8169 y luego Wi-Fi chip por chip.
 6. 🟡 Procesos y llamadas al sistema mínimas; primer programa
    de usuario en Rust. ✅ Etapa 12a (2026-12-24, M-418):
    puerta `int 0x80` con DPL 3 en la IDT propia, ABI
@@ -220,14 +221,32 @@ aplique, prueba en hardware real declarada como tal.
    dirección virtual RX, código ajeno supervisor,
    `CHASEOS_RUST_USER_CODE_OK`, versión `0x000C0014`,
    evidencia `evidencia/prueba-qemu-etapa12t-2026-12-24.log`.
-   Límites honestos vigentes: máximo tres huecos en la ronda,
-   sin colas por nivel, sin ASLR ni espacios virtuales
-   distintos para el resto de la memoria, sin cargador de
-   programas desde disco y sin `fork`/`exec` todavía; los
-   programas de prueba vienen escritos dentro del kernel y el
-   texto del comando `version` todavía dice «etapa 12s»
-   aunque la llamada de versión ya devuelve `0x000C0014`,
-   desactualización declarada para corregir en código.
+   Límites de esa etapa, superados en M-442 (punto 6b):
+   máximo tres huecos, sin ASLR y sin cargador desde disco.
+6b. ✅ Etapa 12u / M-442 (2026-12-24): integración de los 16
+   carriles en una sola corrida QEMU verde, 58/58 marcadores
+   `CHASEOS_RUST_*_OK` sin negativos
+   (`evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`,
+   EFI 514.560 bytes): USB xHCI enumeración EP0, SMP MADT
+   INIT/SIPI con AP aparcados (`-smp 2`), IRQ AC'97, caché DNS
+   TTL/AAAA, escritura FAT acotada con diario, e1000/e1000e
+   ARP/ICMP, NVMe y SATA/AHCI de solo lectura, entropía
+   virtio-rng/RDRAND/RDSEED con llamada 12, ASLR por proceso
+   alimentado por ese RNG, ronda de seis procesos en bases
+   ASLR, cargador CHX1 desde FAT, cursor GOP verificado por
+   píxel y consola GOP con scroll/ANSI/historial tecleada por
+   PS/2 real. Versión syscall única `0x000C0015`. Límites
+   honestos vigentes: sin Wi-Fi en el kernel propio (ChaseOS
+   Debian sigue siendo el usable), AP aparcados sin
+   planificación ni x2APIC, USB sin informes HID/bulk ni hubs,
+   FAT escritura acotada sin FAT general, NVMe/AHCI sin
+   escritura, e1000 sin DHCP/TCP ni IRQ, cargador sin
+   ELF/relocalización/argumentos y fuera de la ronda, ASLR
+   solo en la ronda y entropía sin DRBG auditado. Siguiente
+   plan: Chase Go init reducido sobre el cargador, informes
+   USB HID, abstracción de enlace para DHCP/TCP sobre e1000,
+   escritura NVMe/AHCI con diario, planificación en AP y
+   Wi-Fi chip por chip.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

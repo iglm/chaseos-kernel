@@ -45,21 +45,27 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | 12l–12n | Cola de listos, preempción por tick y ronda de tres procesos | M-430 a M-432 |
 | 12o–12r | Prioridades ponderadas, prioridad propia, envejecimiento y ticks de CPU propios (llamadas 10 y 11) | M-433 a M-436 |
 | 12s–12t | Mapa propio por proceso con CR3 y código físico propio en la misma dirección virtual | M-438, M-439 |
+| 12u / M-442 | Integración de 16 carriles: USB xHCI, SMP, IRQ AC'97, caché DNS, escritura FAT acotada, e1000/e1000e, NVMe/AHCI lectura, RNG + llamada 12, ASLR, ronda de 6, cargador CHX1, cursor GOP, consola GOP con historial | M-442 |
 
-Lo que falta, declarado: cargador de programas desde disco, Chase
-Go corriendo encima, escritura FAT, NVMe/AHCI, TLS, USB HID,
-gráfico liviano, IRQ de disco/red/audio y Wi-Fi chip por chip. El
+Lo que falta, declarado: Chase Go corriendo encima, FAT general,
+escritura NVMe/AHCI, TLS, informes USB HID y bulk, gráfico
+liviano, IRQ de disco/red, planificación en los AP y Wi-Fi chip
+por chip. El
 detalle etapa por etapa, con medidas y límites, sigue abajo y en
 `docs/ROADMAP.md`.
 
 ## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **70.656
-  bytes** medido en el clon de la etapa 12t (SHA-256
-  `75c8074863dbad0057b2938251801c1131c222ea478abb3745415c6e245c30ce`).
-  La cifra anterior de 57.344 bytes era de la etapa 12i (M-426) y
-  el archivo `evidencia/BOOTX64.EFI` es de una etapa vieja: ninguno
-  de los dos debe citarse como medida actual.
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **514.560
+  bytes** medido en la integración M-442 etapa 12u (SHA-256
+  `038111086d1b5e654d16a7f821a76583f49dcf5bf4b2bc74035a7a0c4bd2220d`).
+  Creció desde los 70.656 bytes de la etapa 12t sobre todo por el
+  buffer de celdas de la consola GOP (320×128 celdas) y los 16
+  carriles integrados; el archivo `evidencia/BOOTX64.EFI` es de
+  una etapa vieja y no debe citarse como medida actual. La suite
+  completa verifica **58 de 58 marcadores**
+  `CHASEOS_RUST_*_OK` del fuente, sin negativos, con registro en
+  `evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`.
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
   PS/2 **por IRQ1 real** (etapa 8, M-400: PIC 8259A remapeado
@@ -732,7 +738,8 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   con `-smp 2`, teclea comandos reales por serial y exige
   respuestas reales, incluido el reporte del AP y el marcador
   SMP. Registro en
-  `evidencia/prueba-qemu-etapa12t-smp-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12t-smp-2026-12-24.log` y en la
+  corrida integrada M-442 con 58/58 marcadores.
 - **Entropía del kernel** (etapa 12u, M-442, comando `rng`,
   marcador `CHASEOS_RUST_RNG_OK`): servicio interno de
   aleatorio para ASLR y uso general con tres fuentes fuertes
@@ -748,8 +755,8 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   rango de anillo 3 que escribir (`-22` longitud/nulo, `-14`
   fuera de rango) y el servicio interno ofrece `rng_u64`,
   `rng_below` sin sesgo de modulo y `rng_aslr_offset` alineado
-  a página, listo para cuando el cargador admita bases
-  distintas (hoy la base de usuario es fija, declarado). En
+  a página, que la integración M-442 ya usa para sortear las
+  bases ASLR de la ronda. En
   QEMU la prueba presenta virtio-rng alimentado de
   `/dev/urandom` del anfitrión y CPU con `+rdrand,+rdseed`:
   dos llamadas de 32 bytes distintas, límites `-22`
@@ -763,8 +770,9 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   claves de larga vida hará falta un DRBG auditado sobre esta
   misma siembra; sigue sin Wi-Fi en el kernel propio y ChaseOS
   Debian sigue siendo el usable.
-- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
-  reales por serial y exige respuestas reales. Registro en
+- Prueba automática integrada: `sh scripts/probar-qemu.sh` y
+  `sh scripts/regresion-qemu.sh` (58/58 marcadores), registro en
+  `evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`.
 - **ASLR básico por proceso** (etapa 12u, M-442, marcador
   `CHASEOS_RUST_ASLR_OK`): en el mapa de cada hueco de la ronda,
   su código RX y su página de datos/pila RW+NX viven en
@@ -774,18 +782,21 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   así conocer la dirección física ya no basta para tocarlas. La
   validación de punteros de `escribir` exige el rango virtual
   sorteado del proceso que llama y W^X se reverifica releyendo
-  las hojas ASLR. Entropía declarada débil y no criptográfica:
-  mezcla de RDTSC, RTC CMOS y ticks APIC con splitmix64, sin
-  RDRAND todavía; en QEMU las bases cambian entre procesos y
-  entre corridas (medido en la evidencia de la etapa), pero
-  quien observe el momento de arranque puede acotar el sorteo.
+  las hojas ASLR. En la integración M-442 el sorteo se alimenta
+  del servicio RNG del núcleo (virtio-rng/RDRAND/RDSEED cuando
+  hay fuente fuerte) mezclado con RDTSC, RTC CMOS y ticks APIC,
+  y la salida lo declara (`entropia rng del nucleo +
+  rdtsc+rtc+ticks fuerte` o `debil sin fuente fuerte`); en QEMU
+  las bases cambian entre procesos y entre corridas. Sigue sin
+  ser un DRBG auditado.
   Límite honesto: solo código/datos/pila de la ronda (el
   programa suelto de `usuario` sigue en identidad, la pila
   comparte página con los datos y no hay ASLR del núcleo ni
   cargador de programas todavía); sigue sin Wi-Fi en el kernel
   propio y ChaseOS Debian sigue siendo el usable.
-- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
-  reales por serial y exige respuestas reales. Registro en
+- Prueba automática integrada: `sh scripts/probar-qemu.sh` y
+  `sh scripts/regresion-qemu.sh` (58/58 marcadores), registro en
+  `evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`.
 - **Ronda de seis procesos** (etapa 12u, M-442, marcador
   `CHASEOS_RUST_USER_SCHED6_OK`): la ronda pasa de tres a seis
   huecos. Seis programas de anillo 3 (C, D, E, F, G y H) que
@@ -803,12 +814,15 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   contexto y 13 impulsos de envejecimiento por corrida),
   con salidas 45/47/49/51/53/55 y cesiones 0/0/0/0/0/0,
   versión `0x000C0015`. Límite honesto:
-  máximo seis huecos en la ronda, sin colas por nivel, mismo
-  espacio virtual en identidad para el resto y sin ASLR ni
-  cargador de programas todavía; sigue sin Wi-Fi en el kernel
+  máximo seis huecos en la ronda, sin colas por nivel y mismo
+  espacio virtual en identidad para el resto; en la integración
+  M-442 cada hueco además vive en bases ASLR propias (ver ASLR)
+  y el cargador CHX1 existe fuera de la ronda. Sigue sin Wi-Fi
+  en el kernel
   propio y ChaseOS Debian sigue siendo el usable.
-- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
-  reales por serial y exige respuestas reales. Registro en
+- Prueba automática integrada: `sh scripts/probar-qemu.sh` y
+  `sh scripts/regresion-qemu.sh` (58/58 marcadores), registro en
+  `evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`.
 - **Cargador mínimo de programas desde disco FAT** (etapa 12u,
   M-442, comandos `cargador` y `cargar <archivo>`, marcador
   `CHASEOS_RUST_LOADER_OK`): un binario plano propio **CHX1**
@@ -823,7 +837,7 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   con el motivo y no se ejecuta ni un byte; si cuadra, entra
   en anillo 3 por la entrada declarada como proceso con pid y
   solo conoce la ABI `int 0x80`. En QEMU, `PROG.CHX` (1269
-  bytes en clusters no contiguos 6 → 9, código 157, datos
+  bytes en clusters no contiguos 12 → 15, código 157, datos
   1080, entrada 16 con `ud2` en el 0 para cazar a quien ignore
   la entrada) escribió desde su segmento de datos, verificó
   versión y pid, comprobó y reescribió su magic de datos y
@@ -837,7 +851,8 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   independiente de posición.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12u-cargador-2026-12-24.log` y en
+  la corrida integrada M-442 con 58/58 marcadores.
 - **Consola GOP completa** (M-442 carril 13, marcador
   `CHASEOS_RUST_CONSOLE_OK`): la pantalla GOP ya no se borra
   entera al llenarse; desplaza el framebuffer una fila de texto
@@ -893,7 +908,8 @@ sh scripts/probar-qemu.sh   # compila, arranca OVMF/QEMU y verifica
 ```
 
 La prueba pasa solo si al final se lee
-`PRUEBA QEMU OK: nucleo hibrido etapa 12t`. La guía completa, con
+`PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (...)` y la
+regresión `REGRESION QEMU OK: 58/58 marcadores`. La guía completa, con
 requisitos, qué hace el script paso a paso y qué mirar si algo
 falla, está en `docs/PROBAR-EN-QEMU.md`. Ejemplo de lectura: si
 usted ve `CHASEOS_RUST_USER_CODE_OK`, en esa corrida cada proceso
@@ -902,8 +918,10 @@ virtual, que es lo que la etapa 12t tenía que demostrar.
 
 En USB real: partición FAT32 con `EFI/BOOT/BOOTX64.EFI` y arranque
 UEFI (desactivar arranque seguro si el equipo lo exige). Ojo con el
-límite honesto: en hardware real todavía no hay Wi-Fi, ni NVMe/AHCI,
-ni USB HID en este kernel, así que la prueba seria hoy es QEMU.
+límite honesto: en hardware real todavía no hay Wi-Fi ni informes
+USB HID en este kernel (NVMe/AHCI y e1000 están probados en QEMU,
+de solo lectura y ARP/ICMP respectivamente), así que la prueba
+seria hoy es QEMU.
 
 ## Límites honestos
 

@@ -4,14 +4,16 @@ Autor: Lucas Mateo Tabares Franco · Escrito el 2026-12-24 desde el
 carril 16 (documentación y filosofía), sobre el estado real de la
 etapa 12t verificada en QEMU.
 
-Advertencia de honestidad, antes que todo: este documento es un
-plan, no un parte de avances. Ningún carril descrito aquí se da por
-hecho por estar escrito; cada pieza entra al kernel solo cuando su
-prueba automática en QEMU pasa y queda registrada en `evidencia/`,
-como se ha hecho de la etapa 5 a la 12t. Lo único verificado hoy es
-lo que dice el README y la hoja de ruta: etapa 12t, versión de
-llamada al sistema `0x000C0014`, sin Wi-Fi en el kernel propio y con
-ChaseOS Debian como producto usable.
+Advertencia de honestidad, antes que todo: este documento nació
+como plan, no como parte de avances. Estado al cierre de la
+integración (2026-12-24): los 16 carriles se integraron en la
+etapa 12u con la suite completa verde en QEMU, 58/58 marcadores
+`CHASEOS_RUST_*_OK` sin negativos y versión de llamada al sistema
+única `0x000C0015` (registro
+`evidencia/prueba-qemu-etapa12u-m442-integracion-2026-12-24.log`).
+Sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue siendo
+el producto usable; el siguiente plan está en `docs/ROADMAP.md`
+punto 6b.
 
 ## Por qué acelerar con carriles
 

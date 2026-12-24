@@ -138,10 +138,17 @@ disco virtio-blk con FAT12/16 de solo lectura, red virtio-net con
 ARP, ping ICMP, DHCP, cliente TCP mínimo y cliente DNS mínimo, y
 audio AC'97 con salida y micrófono por DMA.
 
-Todavía no, declarado sin humo: Wi-Fi (llega chip por chip),
-NVMe/AHCI para discos reales modernos, escritura en FAT, TLS,
-USB HID, HDA/USB audio, IRQ de disco/red/audio (hoy sondeo
-acotado) e impresora fuera de lo básico por decisión de Lucas.
+Desde la integración M-442 etapa 12u (2026-12-24, 58/58
+marcadores en QEMU) ya viven en el kernel: enumeración USB xHCI,
+SMP con AP aparcados, IRQ de audio AC'97, caché DNS TTL/AAAA,
+escritura FAT acotada con diario, e1000/e1000e ARP/ICMP, NVMe y
+SATA/AHCI de solo lectura, entropía virtio-rng/RDRAND/RDSEED con
+llamada 12, ASLR por proceso en la ronda de seis, cargador CHX1
+desde FAT, cursor GOP y consola GOP con historial. Todavía no,
+declarado sin humo: Wi-Fi (llega chip por chip), escritura
+NVMe/AHCI, FAT general, TLS, informes USB HID/bulk, HDA/USB
+audio, IRQ de disco/red (hoy sondeo acotado), planificación en
+los AP e impresora fuera de lo básico por decisión de Lucas.
 Mientras tanto, ChaseOS Debian sigue siendo el producto usable en
 hardware real completo; este kernel crece por etapas verificadas
 hasta reemplazarlo con evidencia, no con ilusión.

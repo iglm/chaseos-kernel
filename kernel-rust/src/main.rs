@@ -1032,11 +1032,10 @@ unsafe fn fb_putc(byte: u8) {
 //   atomicos. Dibujar dentro de la interrupcion pelearia con el
 //   texto que la terminal este escribiendo en ese instante.
 // - Quien dibuja es el contexto normal: la terminal sondea tras
-//   cada despertar (tick APIC o IRQ de raton/teclado) y al
-//   cerrar cada lote de print(); fb_putc oculta el cursor solo
-//   si la celda escrita pisa su rectangulo. Asi el fondo
-//   guardado nunca queda viejo bajo un caracter nuevo y el
-//   texto lejano no paga ocultar/redibujar.
+//   cada despertar (tick APIC o IRQ de raton/teclado), al
+//   cerrar cada lote de print() y tras cada fb_flush de la
+//   consola (que redibuja la pantalla y lo invalida). Asi el
+//   fondo guardado nunca queda viejo bajo un caracter nuevo.
 // - Antes de dibujar se guarda el fondo exacto del rectangulo
 //   16x17 y al mover u ocultar se restaura pixel a pixel: no
 //   quedan fantasmas ni se borra texto que hubiera debajo.
@@ -1085,14 +1084,6 @@ static mut POINTER_CLAMPED: u64 = 0;
 static mut POINTER_BG: [u32; (POINTER_W * POINTER_H) as usize] =
     [0; (POINTER_W * POINTER_H) as usize];
 
-unsafe fn fb_read_pixel(x: u32, y: u32) -> u32 {
-    if FB_BASE == 0 || x >= FB_WIDTH || y >= FB_HEIGHT {
-        return 0;
-    }
-    let offset = ((y * FB_STRIDE + x) * 4) as u64;
-    ptr::read_volatile((FB_BASE + offset) as *const u32)
-}
-
 unsafe fn pointer_usable() -> bool {
     FB_BASE != 0 && FB_WIDTH >= POINTER_W && FB_HEIGHT >= POINTER_H && FB_FORMAT <= 1
 }
@@ -1138,27 +1129,15 @@ unsafe fn pointer_draw() {
     POINTER_VISIBLE = true;
 }
 
-// Oculta solo si la celda de texto que se va a escribir pisa
-// el rectangulo del cursor. Ocultar y redibujar en cada
-// print() costaba cientos de escrituras al framebuffer por
-// linea y retrasaba caminos con prisa (medido en la prueba
-// completa bajo carga: el segmento TCP de datos se perdio
-// tras el ACK puro mientras se imprimia el segmento). Si el
-// texto no toca el cursor, su fondo guardado sigue valido y
-// no hay nada que repintar.
-unsafe fn pointer_hide_if_cell(x0: u32, y0: u32) {
-    if !POINTER_VISIBLE {
-        return;
-    }
-    let (px, py) = (POINTER_X, POINTER_Y);
-    let intersects = (x0 as i64) < px + POINTER_W as i64
-        && px < (x0 + CELL_W) as i64
-        && (y0 as i64) < py + POINTER_H as i64
-        && py < (y0 + CELL_H) as i64;
-    if intersects {
-        pointer_hide();
-    }
-}
+// Integracion cursor+consola (M-442): el texto ya no se
+// dibuja celda a celda en fb_putc; va al buffer de celdas y
+// fb_flush redibuja la pantalla al prompt/reposo. Ese redibujo
+// pisa el cursor, asi que fb_flush lo marca no visible y lo
+// redibuja guardando el fondo nuevo (ver fb_flush). Ocultar y
+// redibujar en cada print() costaba cientos de escrituras al
+// framebuffer por linea y retrasaba caminos con prisa (medido
+// en la prueba completa bajo carga: el segmento TCP de datos
+// se perdio tras el ACK puro mientras se imprimia).
 
 // Restaura el fondo guardado pixel a pixel y oculta.
 unsafe fn pointer_hide() {
@@ -1334,10 +1313,10 @@ unsafe fn report_cursor() {
     }
 }
 
-// M-442: lote de impresion. fb_putc oculta el cursor solo si
-// la celda escrita pisa su rectangulo; al cerrar el lote
-// exterior se sondea el raton y el cursor reaparece (si se
-// oculto) o se mueve aplicando el desplazamiento acumulado.
+// M-442: lote de impresion. Al cerrar el lote exterior se
+// sondea el raton y el cursor se mueve aplicando el
+// desplazamiento acumulado; el texto va al buffer de celdas
+// y fb_flush lo redibuja todo al prompt/reposo.
 // El lote evita sondear por digito de print_u64/print_hex.
 static mut PRINT_DEPTH: u32 = 0;
 
@@ -2521,7 +2500,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C000E (etapa 12, revision 14).
+//   3 version: devuelve 0x000C0015 (etapa 12, revision 21:
+//     12u con llamada 12 aleatorio, ASLR y ronda de seis).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -14134,7 +14114,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng)\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 (usb), virtio-rng legacy + RDRAND/RDSEED (rng), consola GOP con scroll/ANSI/historial (consola), SMP MADT INIT/SIPI con AP aparcados (smp), cargador CHX1 desde FAT (cargador/cargar)\n");
     print("siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), informes USB HID y bulk, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
