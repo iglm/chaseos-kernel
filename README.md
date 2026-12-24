@@ -188,14 +188,27 @@ con auxiliares según el equipo.
   desconocido devuelve `-38`, nunca finge éxito. En QEMU las
   cinco llamadas de la prueba verificaron: 48 de 48 bytes
   escritos, ticks reales, versión exacta, `-38` y `-22`, con
-  el contador de llamadas pasando de 0 a 5. Límite honesto:
-  todavía no hay anillo 3 ni procesos; el comando invoca la
-  puerta desde anillo 0 igual que lo haría un programa, y el
-  puntero de escribir aún no se valida contra un mapa de
-  proceso porque no hay procesos todavía.
+  el contador de llamadas pasando de 0 a 5.
+- **Primer programa en anillo 3** (etapa 12b, M-419, comando
+  `usuario`, marcador `CHASEOS_RUST_USER_RING3_OK`):
+  descriptores de código/datos de usuario DPL 3 en la GDT
+  (selectores `0x2B`/`0x33`), pila de núcleo propia en
+  `TSS.rsp0` para cruzar de usuario a núcleo, y una sola
+  página de 4 KiB marcada USER —la página grande de 2 MiB que
+  la contiene se parte en 512 páginas de 4 KiB, todas de
+  supervisor menos la del programa—. El programa mínimo, en
+  asm plano copiado a esa página, escribe por `int 0x80`,
+  verifica la versión `0x000C0002`, pide los ticks y sale con
+  código 42 por la llamada nueva `4` (salir); el núcleo
+  verifica el código, las 4 llamadas y que el CS guardado en
+  la puerta fue `0x002B`, es decir que llamó anillo 3 de
+  verdad. Límites honestos: un solo programa, sin
+  planificador preemptivo ni procesos separados, su página es
+  escribible y ejecutable porque aún no hay NX, y el puntero
+  de escribir todavía no se valida contra un mapa de proceso.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12a-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12b-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -232,10 +245,10 @@ virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
-audio todavía), puerta syscall `int 0x80` probada desde
-anillo 0 pero sin anillo 3 ni procesos de usuario todavía:
-el binario Go de Chase
-aún no corre encima. ChaseOS Debian sigue siendo el producto
+audio todavía), puerta syscall `int 0x80` con un primer
+programa en anillo 3 pero sin planificador ni procesos
+separados todavía: el binario Go de Chase aún no corre
+encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.
 

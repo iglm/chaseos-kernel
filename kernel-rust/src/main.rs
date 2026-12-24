@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12a (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12b (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -43,7 +43,12 @@
 //! nivel RMS medido (etapa 11b, M-416, comando `audio`) y
 //! puerta de llamadas al sistema int 0x80 (etapa 12a, M-418,
 //! comando `syscall`): escribir acotado, ticks APIC y version,
-//! con error claro para numero desconocido o argumento invalido.
+//! con error claro para numero desconocido o argumento invalido,
+//! y primer programa en anillo 3 (etapa 12b, M-419, comando
+//! `usuario`): descriptores de usuario en la GDT, pila de nucleo
+//! en el TSS (rsp0), una sola pagina de 4 KiB de usuario y el
+//! programa minimo escribe, verifica la version, pide ticks y
+//! sale con codigo 42 por la llamada 4 (salir).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -51,10 +56,11 @@
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), sin procesos de usuario todavia: la puerta
-//! syscall ya existe y se prueba desde anillo 0, pero aun no
-//! hay anillo 3 ni un programa separado que la use. Marcadores
-//! solo cuando son verdad.
+//! todavia), un solo programa de usuario en anillo 3 sin
+//! planificador preemptivo ni procesos separados todavia: su
+//! pagina es escribible y ejecutable (sin NX) y el puntero de
+//! escribir aun no se valida contra un mapa de proceso.
+//! Marcadores solo cuando son verdad.
 
 #![no_std]
 #![no_main]
@@ -631,12 +637,14 @@ struct GdtPointer {
 // puerta de #DF (vector 8): si la pila normal se desborda, el
 // doble fallo aterriza en una pila sana y puede contarse por
 // serial en vez de triple fault y reinicio silencioso.
-static mut GDT: [u64; 5] = [
+static mut GDT: [u64; 7] = [
     0x0000_0000_0000_0000, // nulo, obligatorio
-    0x00AF_9A00_0000_FFFF, // codigo: presente, anillo 0, 64 bits (L=1)
-    0x00CF_9200_0000_FFFF, // datos: presente, anillo 0, lectura/escritura
+    0x00AF_9A00_0000_FFFF, // codigo nucleo: presente, anillo 0, 64 bits
+    0x00CF_9200_0000_FFFF, // datos nucleo: presente, anillo 0, R/W
     0,                     // TSS parte baja, se rellena en gdt_init
     0,                     // TSS parte alta (base >> 32)
+    0x00AF_FA00_0000_FFFF, // codigo usuario DPL3 (selector 0x2B)
+    0x00CF_F200_0000_FFFF, // datos usuario DPL3 (selector 0x33)
 ];
 
 #[repr(C, packed)]
@@ -679,6 +687,10 @@ static mut TSS: Tss = Tss {
     iomap_base: 104,
 };
 static mut DF_STACK: AlignedStack = AlignedStack([0; 16 * 1024]);
+// Pila de nucleo para entrar desde anillo 3: el CPU la toma de
+// TSS.rsp0 en cada interrupcion que cruza de usuario a nucleo
+// (int 0x80, ticks APIC, teclado). Separada de la IST1 del #DF.
+static mut KERNEL_ENTRY_STACK: AlignedStack = AlignedStack([0; 16 * 1024]);
 
 global_asm!(
     ".global chase_gdt_reload",
@@ -704,7 +716,8 @@ unsafe fn gdt_init() {
     // Pila IST1 del #DF y descriptor TSS (tipo 0x9, presente).
     let df_top = ptr::addr_of!(DF_STACK) as u64 + 16 * 1024;
     (*ptr::addr_of_mut!(TSS)).ist1 = df_top;
-    (*ptr::addr_of_mut!(TSS)).rsp0 = df_top;
+    (*ptr::addr_of_mut!(TSS)).rsp0 =
+        ptr::addr_of!(KERNEL_ENTRY_STACK) as u64 + 16 * 1024;
     let base = ptr::addr_of!(TSS) as u64;
     let limit = (core::mem::size_of::<Tss>() - 1) as u64;
     let low = limit
@@ -714,7 +727,7 @@ unsafe fn gdt_init() {
     *ptr::addr_of_mut!(GDT[3]) = low;
     *ptr::addr_of_mut!(GDT[4]) = base >> 32;
     let pointer = GdtPointer {
-        limit: (core::mem::size_of::<[u64; 5]>() - 1) as u16,
+        limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
         base: ptr::addr_of!(GDT) as u64,
     };
     chase_gdt_reload(&pointer);
@@ -746,8 +759,8 @@ unsafe fn report_gdt() {
     print_hex(ss as u64, 4);
     print(" tr=");
     print_hex(tr as u64, 4);
-    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 con IST1 para #DF\n");
-    if limit == 39 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 && tr == 0x18 {
+    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 IST1 #DF / usuario 0x2b-0x33\n");
+    if limit == 55 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 && tr == 0x18 {
         serial_write("CHASEOS_RUST_GDT_OK\n");
     } else {
         print("GDT: FALLO de verificacion\n");
@@ -777,6 +790,7 @@ unsafe fn report_gdt() {
 
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
+const PTE_USER: u64 = 1 << 2; // anillo 3 puede tocar la pagina
 const PTE_PWT: u64 = 1 << 3;
 const PTE_PCD: u64 = 1 << 4;
 const PTE_HUGE: u64 = 1 << 7; // pagina de 2 MiB en el PD
@@ -844,7 +858,7 @@ unsafe fn map_high_window(gib_index: u64, uncached: bool, used: &mut usize) -> b
     fill_pd(table, gib_index, uncached);
     ptr::write_volatile(
         pte(pdpt, gib_index as usize),
-        table as u64 | PTE_PRESENT | PTE_WRITABLE,
+        table as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
     );
     true
 }
@@ -916,9 +930,12 @@ unsafe fn paging_init() {
         ptr::write_volatile(pte(pml4, index), 0);
         ptr::write_volatile(pte(pdpt, index), 0);
     }
+    // USER en los niveles superiores no abre nada por si solo:
+    // manda la hoja. Sin el, la unica pagina de usuario de la
+    // etapa 12b seria inalcanzable desde anillo 3.
     ptr::write_volatile(
         pte(pml4, 0),
-        pdpt as u64 | PTE_PRESENT | PTE_WRITABLE,
+        pdpt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
     );
     for gib_index in 0..4usize {
         let table = ptr::addr_of_mut!(PD_LOW[gib_index]);
@@ -926,7 +943,7 @@ unsafe fn paging_init() {
         fill_pd(table, gib_index as u64, gib_index == 3);
         ptr::write_volatile(
             pte(pdpt, gib_index),
-            table as u64 | PTE_PRESENT | PTE_WRITABLE,
+            table as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
         );
     }
 
@@ -953,7 +970,7 @@ unsafe fn paging_init() {
     );
     ok &= map_range_high(
         ptr::addr_of!(GDT) as u64,
-        core::mem::size_of::<[u64; 5]>() as u64,
+        core::mem::size_of::<[u64; 7]>() as u64,
         false,
         &mut used,
     );
@@ -1027,7 +1044,7 @@ unsafe fn report_paging() {
         && cr0 & (1 << 31) != 0 // CR0.PG: paginacion encendida
         && cr4 & (1 << 5) != 0 // CR4.PAE: tablas de 64 bits
         && ptr::read_volatile(pte(pml4, 0)) & !PTE_ACCESSED_DIRTY
-            == (pdpt as u64 | PTE_PRESENT | PTE_WRITABLE);
+            == (pdpt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER);
     for gib_index in 0..4usize {
         let table = ptr::addr_of_mut!(PD_LOW[gib_index]);
         let pdpte = ptr::read_volatile(pte(pdpt, gib_index));
@@ -1038,7 +1055,7 @@ unsafe fn report_paging() {
         }
         // El CPU marca Accessed/Dirty en las entradas vivas:
         // se comparan sin esos dos bits, el resto exacto.
-        ok &= pdpte & !PTE_ACCESSED_DIRTY == (table as u64 | PTE_PRESENT | PTE_WRITABLE)
+        ok &= pdpte & !PTE_ACCESSED_DIRTY == (table as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
             && pde & !PTE_ACCESSED_DIRTY == ((gib_index as u64) << 30) | want;
     }
     // Muestra MMIO real: la pagina de 2 MiB del APIC local.
@@ -1541,12 +1558,17 @@ unsafe fn idt_init() {
 // procesos: solo nulo y longitud acotada, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0001;
+const SYSCALL_VERSION: u64 = 0x000C_0002;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+// CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
+// el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
+// de que la llamada cruzo de anillo 3 de verdad.
+static LAST_SYSCALL_CS: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
-extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64) -> u64 {
+extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    LAST_SYSCALL_CS.store(caller_cs, Ordering::Relaxed);
     match num {
         1 => {
             if arg1 == 0 || arg2 == 0 || arg2 > 256 {
@@ -1565,6 +1587,10 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64) -> u64 {
         }
         2 => APIC_TICKS.load(Ordering::Relaxed),
         3 => SYSCALL_VERSION,
+        // 4 salir: rdi = codigo de salida. El retorno lo recoge
+        // el stub, que restaura la pila del nucleo guardada por
+        // el lanzador y vuelve a el sin regresar a anillo 3.
+        4 => arg1,
         _ => (-38i64) as u64,
     }
 }
@@ -1582,10 +1608,29 @@ global_asm!(
     "mov rcx, [rbp - 8]",  // numero: rax original
     "mov rdx, [rbp - 40]", // argumento 1: rdi original
     "mov r8, [rbp - 32]",  // argumento 2: rsi original
+    "mov r9, [rbp + 16]",  // CS del marco de interrupcion
+    "mov [rbp - 64], rcx",  // numero guardado: rcx muere en la llamada
     "and rsp, -16",
     "sub rsp, 32",
     "call chase_syscall_handler",
     "mov [rbp - 8], rax",
+    // Salida de usuario (etapa 12b): solo si la llamada es 4 y
+    // hay un programa de usuario corriendo; en cualquier otro
+    // caso el iretq normal de abajo. rax ya trae el codigo y
+    // el numero quedo guardado en el hueco de r10 salvado.
+    "cmp qword ptr [rbp - 64], 4",
+    "jne 2f",
+    "cmp qword ptr [rip + chase_user_running], 0",
+    "je 2f",
+    "mov qword ptr [rip + chase_user_running], 0",
+    "mov rsp, [rip + chase_user_kernel_rsp]",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
+    // La puerta de interrupcion apago IF y este camino no hace
+    // iretq: sin sti el nucleo quedaria sordo y el hlt de la
+    // terminal nunca despertaria (medido en QEMU, M-419).
+    "sti",
+    "ret",
+    "2:",
     "lea rsp, [rbp - 72]",
     "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
@@ -1649,7 +1694,7 @@ unsafe fn report_syscall() {
     print_u64(before);
     print(" -> ");
     print_u64(after);
-    print(" (aun sin anillo 3 ni procesos, declarado)\n");
+    print(" (desde anillo 0; anillo 3 en el comando usuario)\n");
     if written == msg.len() as u64
         && version == SYSCALL_VERSION
         && unknown as i64 == -38
@@ -1659,6 +1704,192 @@ unsafe fn report_syscall() {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
         print("syscall: alguna verificacion no paso, sin OK\n");
+    }
+}
+
+
+// ---------------- anillo 3: primer programa (etapa 12b, M-419) ----------------
+// El programa minimo vive en una sola pagina de 4 KiB marcada
+// USER: para eso la pagina grande de 2 MiB que la contiene se
+// parte en una tabla de 512 paginas de 4 KiB identidad, todas
+// de supervisor menos la del programa. Asi anillo 3 solo puede
+// tocar su pagina (codigo, mensaje y pila comparten los 4 KiB)
+// y el resto del nucleo sigue cerrado por paginacion, no por
+// promesa. Limites declarados: un solo programa, sin
+// planificador ni procesos, pagina escribible y ejecutable
+// porque aun no hay NX, y salir vuelve al lanzador del nucleo
+// en vez de a un planificador que todavia no existe.
+
+#[repr(C, align(4096))]
+struct UserPage([u8; 4096]);
+static mut USER_PAGE: UserPage = UserPage([0; 4096]);
+static mut USER_PT: PageTable = EMPTY_TABLE;
+
+// Estado del lanzador, leido por el stub de int 0x80 en la
+// llamada 4 (salir). Nombres sin mangling para el asm.
+#[no_mangle]
+static mut chase_user_running: u64 = 0;
+#[no_mangle]
+static mut chase_user_kernel_rsp: u64 = 0;
+
+// Programa de usuario en asm plano: se copia tal cual a la
+// pagina USER y nunca se ejecuta en el nucleo. Solo conoce la
+// ABI int 0x80; si algo no verifica, sale con 99 en vez de 42.
+global_asm!(
+    ".global chase_user_program_start",
+    ".global chase_user_program_end",
+    "chase_user_program_start:",
+    "mov rax, 1",
+    "lea rdi, [rip + chase_user_msg]",
+    "lea rsi, [rip + chase_user_msg_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "cmp rax, rsi",
+    "jne 3f",
+    "mov rax, 3",
+    "int 0x80",
+    "cmp rax, 0x000c0002",
+    "jne 3f",
+    "mov rax, 2",
+    "int 0x80",
+    "test rax, rax",
+    "je 3f",
+    "mov rax, 4",
+    "mov rdi, 42",
+    "int 0x80",
+    "3:",
+    "mov rax, 4",
+    "mov rdi, 99",
+    "int 0x80",
+    "jmp 3b",
+    "chase_user_msg:",
+    ".ascii \"usuario anillo 3: hola por int 0x80\\n\"",
+    "chase_user_msg_end:",
+    "chase_user_program_end:",
+);
+
+// Lanzador: guarda los registros que el nucleo espera vivos y
+// su pila, y entra a anillo 3 con iretq (CS 0x2B, SS 0x33,
+// interrupciones encendidas para que el tick APIC siga). La
+// llamada 4 restaura esa pila en el stub y el `ret` de alli
+// aterriza en quien llamo aqui, con rax = codigo de salida.
+global_asm!(
+    ".global chase_enter_user",
+    "chase_enter_user:",
+    "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
+    "mov [rip + chase_user_kernel_rsp], rsp",
+    "mov qword ptr [rip + chase_user_running], 1",
+    "push 0x33",
+    "push rsi",
+    "push 0x202",
+    "push 0x2b",
+    "push rdi",
+    "iretq",
+);
+
+extern "sysv64" {
+    fn chase_enter_user(entry: u64, stack_top: u64) -> u64;
+}
+extern "C" {
+    static chase_user_program_start: u8;
+    static chase_user_program_end: u8;
+}
+
+// Parte la PDE de 2 MiB de la pagina de usuario y la marca
+// USER; devuelve (pagina, hoja USER, vecina supervisor)
+// verificados releyendo la tabla. Sin paginacion propia no se
+// entra: con las tablas de UEFI no podemos prometer aislamiento.
+unsafe fn prepare_user_page() -> Option<(u64, bool, bool)> {
+    if !PAGING_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let page = ptr::addr_of!(USER_PAGE) as u64;
+    if page & 0xFFF != 0 || page >= 512 * GIB {
+        return None;
+    }
+    let pdpt = ptr::addr_of_mut!(PDPT);
+    let pdpte = ptr::read_volatile(pte(pdpt, (page >> 30) as usize));
+    if pdpte & PTE_PRESENT == 0 {
+        return None;
+    }
+    let pd = (pdpte & !0xFFF) as *mut PageTable;
+    let pde_index = ((page >> 21) & 0x1FF) as usize;
+    let pde = ptr::read_volatile(pte(pd, pde_index));
+    let pt = ptr::addr_of_mut!(USER_PT);
+    if pde & PTE_HUGE != 0 {
+        let base2m = page & !0x1F_FFFF;
+        let flags = pde & (PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_PWT);
+        let user_index = ((page >> 12) & 0x1FF) as usize;
+        for i in 0..512usize {
+            let mut entry = base2m + (i as u64) * 4096 | flags;
+            if i == user_index {
+                entry |= PTE_USER;
+            }
+            ptr::write_volatile(pte(pt, i), entry);
+        }
+        ptr::write_volatile(
+            pte(pd, pde_index),
+            pt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        // Recargar CR3 tira la TLB: la pagina grande vieja no
+        // puede seguir viva en cache tras partirla.
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    } else if pde & !0xFFF != pt as u64 {
+        return None; // ya partida por otro: no tocar
+    }
+    let user_index = ((page >> 12) & 0x1FF) as usize;
+    let leaf = ptr::read_volatile(pte(pt, user_index));
+    let neighbor_index = if user_index == 511 { 510 } else { user_index + 1 };
+    let neighbor = ptr::read_volatile(pte(pt, neighbor_index));
+    // Copiar el programa a su pagina y limpiar el resto.
+    let start = ptr::addr_of!(chase_user_program_start) as u64;
+    let end = ptr::addr_of!(chase_user_program_end) as u64;
+    let len = (end - start) as usize;
+    if len == 0 || len > 2048 {
+        return None;
+    }
+    for i in 0..4096usize {
+        ptr::write_volatile((page as *mut u8).add(i), 0);
+    }
+    for i in 0..len {
+        let byte = ptr::read_volatile((start as *const u8).add(i));
+        ptr::write_volatile((page as *mut u8).add(i), byte);
+    }
+    Some((
+        page,
+        leaf & (PTE_PRESENT | PTE_USER) == (PTE_PRESENT | PTE_USER),
+        neighbor & PTE_USER == 0,
+    ))
+}
+
+unsafe fn report_user() {
+    let (page, leaf_user, neighbor_supervisor) = match prepare_user_page() {
+        Some(v) => v,
+        None => {
+            print("usuario: sin paginacion propia no se entra a anillo 3, sin OK\n");
+            return;
+        }
+    };
+    print("usuario anillo 3: pagina 4 KiB ");
+    print_hex(page, 16);
+    print(" cs=0x002b ss=0x0033, resto supervisor\n");
+    let before = SYSCALL_COUNT.load(Ordering::Relaxed);
+    let exit_code = chase_enter_user(page, page + 4096);
+    let after = SYSCALL_COUNT.load(Ordering::Relaxed);
+    let cs = LAST_SYSCALL_CS.load(Ordering::Relaxed);
+    print("usuario salio codigo ");
+    print_u64(exit_code);
+    print(" llamadas ");
+    print_u64(after - before);
+    print(" cs puerta ");
+    print_hex(cs, 4);
+    print("\n");
+    if exit_code == 42 && after == before + 4 && cs == 0x2B && leaf_user && neighbor_supervisor {
+        serial_write("CHASEOS_RUST_USER_RING3_OK\n");
+    } else {
+        print("usuario: alguna verificacion no paso, sin OK\n");
     }
 }
 
@@ -4937,6 +5168,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
+    print("  usuario   primer programa en anillo 3 (escribe y sale 42)\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -5035,6 +5267,8 @@ unsafe fn execute(line: &[u8]) {
         report_audio();
     } else if eq(cmd, "syscall") || eq(cmd, "llamadas") {
         report_syscall();
+    } else if eq(cmd, "usuario") || eq(cmd, "anillo3") {
+        report_user();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -5043,10 +5277,11 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12a: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12b: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
-        print("con microfono por DMA, puerta syscall int 0x80, sin Linux ni\n");
+        print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
+        print("programa en anillo 3, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {

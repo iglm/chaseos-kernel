@@ -96,10 +96,20 @@ aplique, prueba en hardware real declarada como tal.
    escribir acotado, ticks APIC y versión, errores `-22`/`-38`
    verificados y contador de llamadas, comando `syscall`,
    `CHASEOS_RUST_SYSCALL_OK` en QEMU (evidencia
-   `evidencia/prueba-qemu-etapa12a-2026-12-24.log`). Falta:
-   anillo 3 con GDT/TSS de usuario, primer programa separado,
-   validación de punteros contra el mapa del proceso,
-   planificador preemptivo y salir/dormir como llamadas.
+   `evidencia/prueba-qemu-etapa12a-2026-12-24.log`).
+   ✅ Etapa 12b (2026-12-24, M-419): primer programa en
+   anillo 3 — GDT con código/datos de usuario DPL 3
+   (`0x2B`/`0x33`), `TSS.rsp0` con pila de núcleo propia, una
+   sola página de 4 KiB USER partida de su página de 2 MiB
+   (la vecina sigue supervisor, verificado), programa asm
+   mínimo que escribe, verifica versión, pide ticks y sale
+   42 por la llamada 4, con CS de la puerta `0x002B`
+   verificado, comando `usuario`,
+   `CHASEOS_RUST_USER_RING3_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12b-2026-12-24.log`). Falta:
+   procesos separados con mapa propio, validación de
+   punteros contra ese mapa, NX, planificador preemptivo y
+   dormir como llamada.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
