@@ -53,5 +53,8 @@ aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.
 
-Documentos: `docs/DISENO-HIBRIDO.md`, `docs/COSECHA-GITHUB.md`,
-`docs/ANDROID-KOTLIN.md`, `docs/ROADMAP.md`.
+Documentos: `docs/FILOSOFIA.md` (filosofía canónica: kernel básico,
+pesado Chase, controladores bajo demanda y modelo de negocio),
+`docs/DISENO-HIBRIDO.md`, `docs/COSECHA-GITHUB.md`,
+`docs/ANDROID-KOTLIN.md`, `docs/ROADMAP.md`. Código de controladores
+bajo demanda en Go: `controladores-go/` (`go test -race ./...`).

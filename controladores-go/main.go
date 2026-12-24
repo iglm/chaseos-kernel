@@ -1,0 +1,204 @@
+// Prototipo seguro de controladores bajo demanda para Chase/ChaseOS.
+// Go puro, solo biblioteca estándar. No descarga ni ejecuta código ajeno:
+// planifica, verifica licencia/firma/huella y genera esqueleto Rust desde
+// una especificación de registros (clean-room), nunca transpila a ciegas.
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+)
+
+type Device struct {
+	Bus      string `json:"bus"` // pci | usb
+	VendorID string `json:"vendor_id"`
+	DeviceID string `json:"device_id"`
+	Class    string `json:"class"` // network | storage | display | input | printer
+}
+
+type Entry struct {
+	ID                string `json:"id"`
+	Bus               string `json:"bus"`
+	VendorID          string `json:"vendor_id"`
+	DeviceID          string `json:"device_id"`
+	License           string `json:"license"`
+	Source            string `json:"source"`
+	ArtifactSHA256    string `json:"artifact_sha256"`
+	SignatureB64      string `json:"signature_b64"` // Ed25519 sobre Canonical()
+	Transform         string `json:"transform"`     // existing-rust | existing-go | spec-codegen | c2rust-sandbox
+	Redistributable   bool   `json:"redistributable"`
+	FirmwareBlob      bool   `json:"firmware_blob"`
+	Class             string `json:"class"`              // network|storage|display|input|printer|audio
+	EnterprisePreload bool   `json:"enterprise_preload"` // precarga de fabrica pagada por empresa
+	PreloadPaid       bool   `json:"preload_paid"`
+}
+
+func (e Entry) Canonical() []byte {
+	return []byte(strings.Join([]string{e.ID, e.Bus, e.VendorID, e.DeviceID,
+		e.License, e.Source, e.ArtifactSHA256, e.Transform, e.Class,
+		fmt.Sprint(e.EnterprisePreload), fmt.Sprint(e.PreloadPaid)}, "|"))
+}
+
+var permissive = map[string]bool{
+	"MIT": true, "Apache-2.0": true, "BSD-2-Clause": true,
+	"BSD-3-Clause": true, "ISC": true, "0BSD": true, "CC0-1.0": true,
+}
+
+// LicenseGate decide dónde puede vivir el controlador según su licencia.
+func LicenseGate(e Entry) (mode string, ok bool, reason string) {
+	switch {
+	case permissive[e.License]:
+		return "kernel-o-usuario", true, "licencia permisiva con crédito"
+	case e.License == "MPL-2.0":
+		return "modulo-separado", true, "MPL: archivos separados, cambios publicados"
+	case strings.HasPrefix(e.License, "GPL") || strings.HasPrefix(e.License, "LGPL"):
+		// Nunca enlazar GPL dentro del kernel MIT de ChaseOS.
+		return "proceso-aislado", true, "GPL solo como proceso separado con fuente ofrecida, nunca enlazado al kernel"
+	case e.FirmwareBlob && e.Redistributable:
+		return "firmware-blob", true, "firmware privativo solo si la licencia permite redistribuir"
+	default:
+		return "", false, "licencia desconocida o no redistribuible: no se cosecha código"
+	}
+}
+
+func Verify(e Entry, artifact []byte, trusted ed25519.PublicKey) error {
+	sum := sha256.Sum256(artifact)
+	if hex.EncodeToString(sum[:]) != strings.ToLower(e.ArtifactSHA256) {
+		return fmt.Errorf("huella SHA-256 no coincide")
+	}
+	sig, err := base64.StdEncoding.DecodeString(e.SignatureB64)
+	if err != nil || !ed25519.Verify(trusted, e.Canonical(), sig) {
+		return fmt.Errorf("firma Ed25519 inválida o clave no confiable")
+	}
+	return nil
+}
+
+func Match(dev Device, catalog []Entry) (Entry, bool) {
+	for _, e := range catalog {
+		if e.Bus == dev.Bus && e.VendorID == dev.VendorID && e.DeviceID == dev.DeviceID {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+type Plan struct {
+	Device  Device   `json:"device"`
+	EntryID string   `json:"entry_id"`
+	Mode    string   `json:"mode"`
+	Steps   []string `json:"steps"`
+}
+
+// BuildPlan: solo el controlador del hardware presente; nada precargado.
+func BuildPlan(dev Device, catalog []Entry) (Plan, error) {
+	e, found := Match(dev, catalog)
+	if !found {
+		return Plan{}, fmt.Errorf("sin controlador catalogado para %s %s:%s; Chase pide especificación/fuente, no inventa uno", dev.Bus, dev.VendorID, dev.DeviceID)
+	}
+	if !BasicClass(dev.Class) {
+		return Plan{}, fmt.Errorf("clase %q fuera de lo basico de ChaseOS (wifi/red, discos, pantalla, teclado/raton, impresora, audio); no se carga por defecto", dev.Class)
+	}
+	if e.EnterprisePreload && !e.PreloadPaid {
+		return Plan{}, fmt.Errorf("precarga empresarial sin pago verificado: para la persona es bajo demanda; la precarga de fabrica es servicio comercial pagado")
+	}
+	mode, ok, reason := LicenseGate(e)
+	if !ok {
+		return Plan{}, fmt.Errorf("puerta de licencia: %s", reason)
+	}
+	transform := map[string]string{
+		"existing-rust":  "usar puerto Rust existente verificado",
+		"existing-go":    "usar puerto Go existente verificado",
+		"spec-codegen":   "generar Rust desde especificación de registros (clean-room), sin copiar código",
+		"c2rust-sandbox": "transpilar C a Rust solo en caja de arena sin red, revisión humana obligatoria",
+	}[e.Transform]
+	if transform == "" {
+		return Plan{}, fmt.Errorf("transformación no permitida: %s", e.Transform)
+	}
+	return Plan{Device: dev, EntryID: e.ID, Mode: mode, Steps: []string{
+		"detectar hardware presente (PCI/USB), no cargar catálogo completo en RAM",
+		"descargar solo este controlador: " + e.Source,
+		"verificar SHA-256 y firma Ed25519 contra clave confiable de Chase",
+		"puerta de licencia: " + reason,
+		"transformar: " + transform,
+		"compilar en caja de arena sin red ni credenciales",
+		"probar en máquina virtual / proceso aislado con límites de memoria y tiempo",
+		"pedir aprobación de la persona en lenguaje simple",
+		"cargar como " + mode + " con foto previa para revertir",
+		"guardar en caché firmada; al retirar el hardware, descargar de memoria",
+	}}, nil
+}
+
+type Register struct {
+	Name   string `json:"name"`
+	Offset int    `json:"offset"`
+	Bits   int    `json:"bits"`
+}
+
+// CodegenRust genera un esqueleto seguro desde la especificación pública
+// de registros. Es la vía honesta de "transformar": especificación -> Rust,
+// no copiar ni traducir código con licencia incompatible.
+func CodegenRust(driver string, regs []Register) string {
+	sort.Slice(regs, func(i, j int) bool { return regs[i].Offset < regs[j].Offset })
+	var b strings.Builder
+	fmt.Fprintf(&b, "// Generado por Chase desde especificación pública. Revisar antes de cargar.\npub struct %s { base: usize }\nimpl %s {\n", driver, driver)
+	for _, r := range regs {
+		typ := "u32"
+		if r.Bits == 8 {
+			typ = "u8"
+		} else if r.Bits == 16 {
+			typ = "u16"
+		}
+		fmt.Fprintf(&b, "    pub const %s: usize = %#x; // %s\n", strings.ToUpper(r.Name), r.Offset, typ)
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func main() {
+	dev := Device{Bus: "pci", VendorID: "1af4", DeviceID: "1000", Class: "network"}
+	catalog := []Entry{{ID: "virtio-net", Bus: "pci", VendorID: "1af4", DeviceID: "1000",
+		License: "MIT", Source: "catalogo-chase firmado", Transform: "existing-rust", Redistributable: true}}
+	plan, err := BuildPlan(dev, catalog)
+	if err != nil {
+		panic(err)
+	}
+	out, _ := json.MarshalIndent(plan, "", "  ")
+	fmt.Println(string(out))
+	fmt.Print(CodegenRust("VirtioNet", []Register{{"status", 0x12, 8}, {"queue_sel", 0x0e, 16}}))
+}
+
+// BasicClass: filosofia Lucas 2026-12-23. ChaseOS no carga camaras ni
+// miles de dispositivos por defecto; solo lo basico para que el equipo
+// funcione y Chase haga lo pesado por API/modelo local.
+func BasicClass(class string) bool {
+	switch strings.ToLower(class) {
+	case "network", "wifi", "storage", "display", "input", "printer", "audio":
+		return true
+	}
+	return false
+}
+
+// PlansForDevices planifica en paralelo (goroutines) solo el hardware
+// presente. Un dispositivo sin controlador no tumba a los demas: su error
+// queda registrado y Chase lo explica en simple, sin inventar driver.
+func PlansForDevices(devices []Device, catalog []Entry) ([]Plan, []error) {
+	plans := make([]Plan, len(devices))
+	errs := make([]error, len(devices))
+	var wg sync.WaitGroup
+	for i, dev := range devices {
+		wg.Add(1)
+		go func(i int, dev Device) {
+			defer wg.Done()
+			plans[i], errs[i] = BuildPlan(dev, catalog)
+		}(i, dev)
+	}
+	wg.Wait()
+	return plans, errs
+}
