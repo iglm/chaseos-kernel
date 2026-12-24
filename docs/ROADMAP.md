@@ -243,11 +243,24 @@ aplique, prueba en hardware real declarada como tal.
    escritura, e1000 sin DHCP/TCP ni IRQ, cargador sin
    ELF/relocalización/argumentos y fuera de la ronda, ASLR
    solo en la ronda y entropía sin DRBG auditado. Siguiente
-   plan: Chase Go init reducido sobre el cargador, informes
+   plan: Chase Go init reducido sobre el cargador (primer
+   paso hecho en 6c), informes
    USB HID, abstracción de enlace para DHCP/TCP sobre e1000,
    escritura NVMe/AHCI con diario, planificación en AP y
    Wi-Fi chip por chip.
-6c. 🟡 M-444 carril 1 (2026-12-24): pila 802.11 común en
+6c. ✅ Etapa 12v / M-443 (2026-12-24): argumentos al cargador
+   CHX1 — `cargar PROG.CHX <argumentos>` pasa hasta 128 bytes
+   imprimibles y la llamada 13 los copia al bufer del programa
+   validando rango (`-14` fuera, `-22` nulo/capacidad fuera de
+   1..=256, devuelve longitud total para declarar
+   truncamiento); se limpian al salir. En QEMU `PROG.CHX`
+   recogió `chase-init` exacto y salió 77,
+   `CHASEOS_RUST_LOADER_ARGS_OK`, versión `0x000C0016`,
+   evidencia `evidencia/prueba-qemu-etapa12v-2026-12-24.log`,
+   EFI 515.072 bytes. Es el paso previo al init reducido:
+   un programa cargado ya puede recibir su orden de arranque.
+   Sigue sin ELF/relocalización y fuera de la ronda.
+6d. 🟡 M-444 WiFi integrado (carril 1 y demas carriles) (2026-12-24): pila 802.11 común en
    `kernel-rust/src/wifi80211.rs` (gestión, RSN, escaneo
    pasivo/activo, estación, apretón WPA2-PSK de 4 vías, CCMP y
    criptografía propia verificada contra vectores), probada en

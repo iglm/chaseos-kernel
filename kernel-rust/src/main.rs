@@ -229,7 +229,7 @@
 //! en ellos ni usa x2APIC; el cargador CHX1 corre un programa cargado a la vez, con
 //! codigo de hasta 4 KiB y datos de hasta 3584 bytes (512
 //! quedan de pila), solo desde la raiz 8.3 FAT12/16, sin
-//! ELF, sin relocalizacion y sin argumentos: el binario debe
+//! ELF ni relocalizacion; con argumentos acotados por la llamada 13 (etapa 12v): el binario debe
 //! ser independiente de posicion y conocer la ABI int 0x80;
 //! se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
@@ -2510,7 +2510,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0015 (etapa 12, revision 21:
+//   3 version: devuelve 0x000C0016 (etapa 12, revision 22:
 //     12u con llamada 12 aleatorio, ASLR y ronda de seis).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
@@ -2559,6 +2559,14 @@ unsafe fn idt_init() {
 //     longitud fuera de rango devuelve -22 sin tocar
 //     memoria; desde anillo 3 el buffer entero debe quedar
 //     en su rango o devuelve -14, igual que escribir.
+//  13 argumentos (etapa 12v, M-443): rdi = bufer, rsi =
+//     capacidad (1..=256); copia los argumentos con los que
+//     el cargador CHX1 lanzo este programa (maximo 128
+//     bytes imprimibles) y devuelve su longitud total: si
+//     devuelve mas que la capacidad, hubo truncamiento
+//     declarado. Sin argumentos devuelve 0; nulo o capacidad
+//     fuera de rango -22; desde anillo 3 el bufer entero
+//     debe quedar en su rango o devuelve -14.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -2567,7 +2575,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0015;
+const SYSCALL_VERSION: u64 = 0x000C_0016;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3216,6 +3224,25 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             unsafe { rng_fill(arg1 as *mut u8, arg2 as usize) };
             arg2
         }
+        // 13 argumentos (etapa 12v, M-443): ver la ABI arriba.
+        13 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > 256 {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            let total = LOADER_ARGS_LEN.load(Ordering::Relaxed);
+            let copiar = core::cmp::min(total, arg2);
+            unsafe {
+                let src = ptr::addr_of!(LOADER_ARGS) as *const u8;
+                for i in 0..copiar {
+                    let byte = ptr::read_volatile(src.add(i as usize));
+                    ptr::write_volatile((arg1 + i) as *mut u8, byte);
+                }
+            }
+            total
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -3385,6 +3412,13 @@ unsafe fn report_syscall() {
     print("syscall ticks cpu desde anillo 0 devolvio ");
     print_u64(kernel_cpu);
     print("\n");
+    // Etapa 12v (M-443): sin programa cargado no hay
+    // argumentos que entregar: la llamada 13 devuelve 0.
+    let mut args_buf = [0u8; 16];
+    let kernel_args = syscall(13, args_buf.as_mut_ptr() as u64, 16);
+    print("syscall argumentos desde anillo 0 devolvio ");
+    print_u64(kernel_args);
+    print("\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -3410,7 +3444,8 @@ unsafe fn report_syscall() {
         && kernel_prio == 0
         && kernel_prio_set as i64 == -22
         && kernel_cpu == 0
-        && after == before + 16
+        && kernel_args == 0
+        && after == before + 17
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -3471,7 +3506,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0015",
+    "cmp rax, 0x000c0016",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -9526,7 +9561,7 @@ unsafe fn report_fat_write() {
 // usuario y los datos a la pagina RW+NX (los 512 bytes altos
 // quedan de pila); se entra en anillo 3 por la entrada
 // declarada, como proceso con pid, y solo conoce la ABI
-// int 0x80. Sin ELF, sin relocalizacion y sin argumentos: el
+// int 0x80. Sin ELF ni relocalizacion; argumentos acotados por la llamada 13 (etapa 12v): el
 // binario debe ser independiente de posicion (direccionarse
 // con rip y con su base de pagina, como hace PROG.CHX).
 // Todo se valida antes de tocar paginas o de registrar el
@@ -9544,6 +9579,13 @@ const LOADER_HEADER: usize = 32;
 const LOADER_MAX_CODE: usize = 4096;
 const LOADER_MAX_DATA: usize = 3584;
 const LOADER_BUF_SIZE: usize = LOADER_HEADER + LOADER_MAX_CODE + LOADER_MAX_DATA;
+// Argumentos del programa cargado (etapa 12v, M-443): los fija
+// loader_run antes de entrar a anillo 3 y los limpia al salir,
+// para que ningun programa herede los argumentos de otro. La
+// llamada 13 los copia al bufer del programa validando rango.
+const LOADER_MAX_ARGS: usize = 128;
+static mut LOADER_ARGS: [u8; LOADER_MAX_ARGS] = [0; LOADER_MAX_ARGS];
+static LOADER_ARGS_LEN: AtomicU64 = AtomicU64::new(0);
 static mut LOADER_BUF: [u8; LOADER_BUF_SIZE] = [0; LOADER_BUF_SIZE];
 
 struct LoaderHeader {
@@ -9782,7 +9824,29 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
 // de salida del programa, venga de la llamada 4 o de un
 // fallo propio recuperado por el lanzador de siempre.
 unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
-    let name11 = match loader_parse_name(arg) {
+    // Etapa 12v (M-443): `cargar PROG.CHX <argumentos>`; el
+    // primer token es el nombre 8.3 y el resto, tal cual, son
+    // los argumentos del programa (maximo 128 bytes
+    // imprimibles), que el programa recoge con la llamada 13.
+    let mut corte = arg.len();
+    for (i, &b) in arg.iter().enumerate() {
+        if b == b' ' {
+            corte = i;
+            break;
+        }
+    }
+    let nombre = &arg[..corte];
+    let mut args = &arg[corte..];
+    while !args.is_empty() && args[0] == b' ' {
+        args = &args[1..];
+    }
+    if args.len() > LOADER_MAX_ARGS
+        || args.iter().any(|&b| !(0x20..0x7F).contains(&b))
+    {
+        print("cargador: argumentos invalidos (maximo 128 bytes imprimibles), sin ejecutar\n");
+        return Err("argumentos invalidos");
+    }
+    let name11 = match loader_parse_name(nombre) {
         Some(v) => v,
         None => {
             print("cargador: nombre invalido, usa un nombre 8.3 como PROG.CHX, sin ejecutar\n");
@@ -9793,7 +9857,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         Ok(v) => v,
         Err(motivo) => {
             print("cargador: ");
-            print(core::str::from_utf8_unchecked(arg));
+            print(core::str::from_utf8_unchecked(nombre));
             print(" rechazado limpio: ");
             print(motivo);
             print(", sin ejecutar\n");
@@ -9804,7 +9868,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         Ok(v) => v,
         Err(motivo) => {
             print("cargador: ");
-            print(core::str::from_utf8_unchecked(arg));
+            print(core::str::from_utf8_unchecked(nombre));
             print(" rechazado limpio: ");
             print(motivo);
             print(", sin ejecutar\n");
@@ -9829,7 +9893,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         return Err("paginas W^X no verificaron");
     }
     print("cargador: ");
-    print(core::str::from_utf8_unchecked(arg));
+    print(core::str::from_utf8_unchecked(nombre));
     print(" bytes ");
     print_u64(file_size as u64);
     print(" codigo ");
@@ -9841,17 +9905,33 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
     print(" pagina RX ");
     print_hex(page, 16);
     print("\n");
+    {
+        let destino = ptr::addr_of_mut!(LOADER_ARGS) as *mut u8;
+        for (i, &b) in args.iter().enumerate() {
+            ptr::write_volatile(destino.add(i), b);
+        }
+        LOADER_ARGS_LEN.store(args.len() as u64, Ordering::Relaxed);
+    }
+    print("cargador: argumentos ");
+    print_u64(args.len() as u64);
+    print(" bytes");
+    if !args.is_empty() {
+        print(": ");
+        print(core::str::from_utf8_unchecked(args));
+    }
+    print(" (llamada 13)\n");
     let before = SYSCALL_COUNT.load(Ordering::Relaxed);
     let pid = proc_register();
     print("cargador: proceso pid ");
     print_u64(pid);
     print(" registrado, entrando a anillo 3\n");
     let exit_code = chase_enter_user(page + header.entry as u64, page + 8192);
+    LOADER_ARGS_LEN.store(0, Ordering::Relaxed);
     proc_finish(exit_code);
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     let cs = LAST_SYSCALL_CS.load(Ordering::Relaxed);
     print("cargador: ");
-    print(core::str::from_utf8_unchecked(arg));
+    print(core::str::from_utf8_unchecked(nombre));
     print(" salio codigo ");
     print_u64(exit_code);
     print(" llamadas ");
@@ -9874,7 +9954,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
 unsafe fn report_loader() {
     let malo = loader_run(b"MALO.CHX");
     let grande = loader_run(b"GRANDE.CHX");
-    let prog = loader_run(b"PROG.CHX");
+    let prog = loader_run(b"PROG.CHX chase-init");
     let alive_version = syscall(3, 0, 0);
     print("cargador: nucleo vivo tras cargar desde FAT: version ");
     print_hex(alive_version, 8);
@@ -9885,6 +9965,9 @@ unsafe fn report_loader() {
         && alive_version == SYSCALL_VERSION;
     if ok {
         serial_write("CHASEOS_RUST_LOADER_OK\n");
+        // Etapa 12v (M-443): PROG.CHX solo sale 77 si la
+        // llamada 13 le entrego exactamente "chase-init".
+        serial_write("CHASEOS_RUST_LOADER_ARGS_OK\n");
     } else {
         print("cargador: alguna verificacion no paso, sin OK\n");
     }
@@ -14717,7 +14800,7 @@ unsafe fn print_help() {
     print("  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  cargador  prueba CHX1 desde FAT: rechazos limpios y PROG.CHX en anillo 3 (sale 77)\n");
-    print("  cargar <archivo>  carga un binario CHX1 de la raiz FAT y lo ejecuta en anillo 3\n");
+    print("  cargar <archivo> [argumentos]  carga un binario CHX1 de la raiz FAT y lo ejecuta en anillo 3 con argumentos (llamada 13)\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  smp       nucleos MADT y AP arrancados por INIT/SIPI\n");
     print("  eco <txt> repite el texto\n");
@@ -14857,7 +14940,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12u + consola GOP: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12v argumentos CHX1 + consola GOP: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,\n");
         print("USB xHCI con enumeracion por EP0,\n");
