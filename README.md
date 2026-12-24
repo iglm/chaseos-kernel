@@ -202,9 +202,10 @@ con auxiliares según el equipo.
   código 42 por la llamada nueva `4` (salir); el núcleo
   verifica el código, las 4 llamadas y que el CS guardado en
   la puerta fue `0x002B`, es decir que llamó anillo 3 de
-  verdad. Límites honestos: un solo programa, sin
-  planificador preemptivo ni procesos separados, y su página es
-  escribible y ejecutable porque aún no hay NX.
+  verdad. Límites honestos de esa etapa: un solo programa, sin
+  planificador preemptivo ni procesos separados, y su página
+  era escribible y ejecutable porque aún no había NX (la
+  etapa 12d lo cerró, ver abajo).
 - **Validación de punteros de usuario** (etapa 12c, M-420,
   marcador `CHASEOS_RUST_USER_PTR_OK`): al preparar la página
   de usuario el núcleo registra su rango, y la llamada
@@ -216,12 +217,31 @@ con auxiliares según el equipo.
   núcleo por la consola. El programa de anillo 3 lo prueba en
   la misma corrida: escritura válida, versión `0x000C0003`,
   ticks, los dos punteros malos con `-14` y salida 42, 6
-  llamadas contadas. Límite honesto: el rango es uno solo, el
-  de la única página de usuario; todavía no hay mapa por
-  proceso, NX ni planificador.
+  llamadas contadas. Límite honesto de esa etapa: el rango era
+  uno solo, el de la única página de usuario; todavía no había
+  mapa por proceso, NX ni planificador.
+- **NX y W^X en páginas de usuario** (etapa 12d, M-421,
+  marcador `CHASEOS_RUST_USER_NX_OK`): el núcleo enciende
+  `EFER.NXE` solo si CPUID anuncia NX (sin NX en la CPU no
+  entra a anillo 3 y lo declara, no lo simula) y el programa
+  pasa a dos páginas USER: código RX sin bit de escritura y
+  datos/pila RW con bit NX. El programa ejecuta desde la
+  página RX, escribe y relee un patrón en la página RW+NX con
+  su pila allí, verifica la versión `0x000C0004`, los dos
+  punteros malos con `-14` y sale 42; el núcleo verifica los
+  bits de ambas PTE y `EFER.NXE` releyéndolos. La prueba corre
+  `usuario` dos veces seguidas para probar que repreparar con
+  la hoja de código ya RX también funciona. Hallazgo medido
+  en QEMU: `align(8192)` en un estático no lo honra el
+  cargador PE/UEFI y el compilador optimizaba fuera la
+  comprobación de alineación, con `#PF` al entrar; se reserva
+  12288 bytes y la base útil se alinea a 8192 en ejecución.
+  Límites honestos: un solo programa y un solo rango, sin
+  mapa por proceso ni planificador, y un `#PF` de usuario
+  todavía no se recupera matando solo al programa.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12c-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12d-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -252,15 +272,17 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 ## Límites honestos
 
 Paginación identidad de anillo 0 todavía sin protección entre
-procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
+procesos (NX/W^X ya rige en las páginas del programa de
+usuario, etapa 12d), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), puerta syscall `int 0x80` con un primer
-programa en anillo 3 con punteros validados contra su página
-pero sin planificador ni procesos separados todavía: el
+programa en anillo 3 con punteros validados contra su rango
+y páginas W^X, pero sin planificador ni procesos separados
+todavía: el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

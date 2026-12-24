@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12c (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12d (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -50,8 +50,11 @@
 //! programa minimo escribe, verifica la version, pide ticks y
 //! sale con codigo 42 por la llamada 4 (salir), y validacion de
 //! punteros de usuario (etapa 12c, M-420): si llama anillo 3, el
-//! buffer de escribir debe quedar entero dentro de su pagina de
-//! usuario o la llamada devuelve -14 sin tocar memoria.
+//! buffer de escribir debe quedar entero dentro de su rango de
+//! usuario o la llamada devuelve -14 sin tocar memoria, y NX
+//! (etapa 12d, M-421): EFER.NXE encendido si la CPU lo soporta,
+//! pagina de codigo de usuario RX sin escritura y pagina de
+//! datos/pila RW con bit NX, W^X verificado releyendo las PTE.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -60,9 +63,10 @@
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
 //! todavia), un solo programa de usuario en anillo 3 sin
-//! planificador preemptivo ni procesos separados todavia: su
-//! pagina es escribible y ejecutable (sin NX) y el mapa de
-//! usuario es un solo rango (su pagina), no un mapa por proceso.
+//! planificador preemptivo ni procesos separados todavia: el
+//! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
+//! no un mapa por proceso, y un #PF de usuario todavia no se
+//! recupera matando solo al programa.
 //! Marcadores solo cuando son verdad.
 
 #![no_std]
@@ -797,6 +801,7 @@ const PTE_USER: u64 = 1 << 2; // anillo 3 puede tocar la pagina
 const PTE_PWT: u64 = 1 << 3;
 const PTE_PCD: u64 = 1 << 4;
 const PTE_HUGE: u64 = 1 << 7; // pagina de 2 MiB en el PD
+const PTE_NX: u64 = 1 << 63; // no ejecutar (exige EFER.NXE, etapa 12d)
 const PTE_ACCESSED_DIRTY: u64 = (1 << 5) | (1 << 6); // los pone el CPU al usar la pagina
 const GIB: u64 = 1 << 30;
 
@@ -1557,7 +1562,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0001 (etapa 12, revision 1).
+//   3 version: devuelve 0x000C0004 (etapa 12, revision 4).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1566,14 +1571,14 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0003;
+const SYSCALL_VERSION: u64 = 0x000C_0004;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
 // de que la llamada cruzo de anillo 3 de verdad.
 static LAST_SYSCALL_CS: AtomicU64 = AtomicU64::new(0);
 // Rango de memoria del programa de usuario (etapa 12c): lo
-// registra prepare_user_page al marcar la pagina USER y la
+// registra prepare_user_pages al marcar las paginas USER y la
 // llamada escribir lo exige entero cuando llama anillo 3.
 // Cero = sin programa preparado: anillo 3 no puede escribir.
 static USER_RANGE_START: AtomicU64 = AtomicU64::new(0);
@@ -1737,21 +1742,30 @@ unsafe fn report_syscall() {
 
 
 // ---------------- anillo 3: primer programa (etapa 12b, M-419) ----------------
-// El programa minimo vive en una sola pagina de 4 KiB marcada
-// USER: para eso la pagina grande de 2 MiB que la contiene se
-// parte en una tabla de 512 paginas de 4 KiB identidad, todas
-// de supervisor menos la del programa. Asi anillo 3 solo puede
-// tocar su pagina (codigo, mensaje y pila comparten los 4 KiB)
+// El programa minimo vive en dos paginas de 4 KiB marcadas
+// USER (etapa 12d, M-421): codigo RX sin bit de escritura y
+// datos/pila RW con bit NX, W^X de verdad. Para eso la pagina
+// grande de 2 MiB que las contiene se parte en una tabla de
+// 512 paginas de 4 KiB identidad, todas de supervisor menos
+// esas dos. Asi anillo 3 solo puede tocar su rango (codigo y
+// mensaje en la primera pagina, datos y pila en la segunda)
 // y el resto del nucleo sigue cerrado por paginacion, no por
 // promesa. Limites declarados: un solo programa, sin
-// planificador ni procesos, pagina escribible y ejecutable
-// porque aun no hay NX, el rango validado en escribir es esa
-// unica pagina (etapa 12c), y salir vuelve al lanzador del nucleo
-// en vez de a un planificador que todavia no existe.
+// planificador ni procesos, el rango validado en escribir es
+// ese par de paginas (etapa 12c), un #PF de usuario todavia
+// no se recupera matando solo al programa, y salir vuelve al
+// lanzador del nucleo en vez de a un planificador que todavia
+// no existe. Ojo medido en QEMU (M-421): align(8192) en el
+// estatico NO lo honra el cargador PE/UEFI (la seccion queda
+// alineada a 4096 y el compilador, que si cree la alineacion,
+// optimiza fuera la comprobacion): la base salio en
+// 0x...d000, impar, y la entrada a anillo 3 fallo #PF. Por eso
+// se reservan 12288 bytes alineados a 4096 y la base util se
+// alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
 #[repr(C, align(4096))]
-struct UserPage([u8; 4096]);
-static mut USER_PAGE: UserPage = UserPage([0; 4096]);
+struct UserPages([u8; 12288]);
+static mut USER_PAGES: UserPages = UserPages([0; 12288]);
 static mut USER_PT: PageTable = EMPTY_TABLE;
 
 // Estado del lanzador, leido por el stub de int 0x80 en la
@@ -1777,12 +1791,26 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0003",
+    "cmp rax, 0x000c0004",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
     "test rax, rax",
     "je 3f",
+    // Etapa 12d: la pagina de datos (base + 4096, RW+NX) se
+    // escribe y se relee desde anillo 3; la pila ya vive alli.
+    // Si NX/W^X quedara mal puesta, esto o la ejecucion misma
+    // fallaria y no habria salida 42.
+    "lea rax, [rip]",
+    "and rax, -4096",
+    "mov rcx, 0x43484153454f5331",
+    "mov [rax + 4096], rcx",
+    "cmp [rax + 4096], rcx",
+    "jne 3f",
+    "push rcx",
+    "pop rdx",
+    "cmp rdx, rcx",
+    "jne 3f",
     // Etapa 12c: puntero fuera de su pagina (memoria baja del
     // nucleo) debe volver -14 sin que el nucleo lea nada.
     "mov rax, 1",
@@ -1792,10 +1820,11 @@ global_asm!(
     "cmp rax, -14",
     "jne 3f",
     // Y un buffer que empieza dentro pero cruza el fin de su
-    // pagina (base alineada de rip + 4092, 8 bytes) tambien -14.
+    // rango de dos paginas (base alineada de rip + 8188, 8
+    // bytes) tambien -14.
     "lea rax, [rip]",
     "and rax, -4096",
-    "lea rdi, [rax + 4092]",
+    "lea rdi, [rax + 8188]",
     "mov rsi, 8",
     "mov rax, 1",
     "int 0x80",
@@ -1842,16 +1871,89 @@ extern "C" {
     static chase_user_program_end: u8;
 }
 
-// Parte la PDE de 2 MiB de la pagina de usuario y la marca
-// USER; devuelve (pagina, hoja USER, vecina supervisor)
-// verificados releyendo la tabla. Sin paginacion propia no se
-// entra: con las tablas de UEFI no podemos prometer aislamiento.
-unsafe fn prepare_user_page() -> Option<(u64, bool, bool)> {
+// Enciende EFER.NXE (etapa 12d, M-421) solo si CPUID
+// 0x80000001 EDX bit 20 anuncia NX; devuelve el bit releido
+// tras wrmsr. Sin NX en la CPU no se finge: quien llama no
+// entra a anillo 3 y el comando lo declara sin marcador.
+// Encenderlo es seguro aqui porque ninguna PTE viva trae el
+// bit 63 puesto todavia (identidad sin NX hasta esta etapa).
+unsafe fn enable_nxe() -> bool {
+    let max_ext: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 0x8000_0000u32 => max_ext,
+        out("ecx") _,
+        out("edx") _,
+        options(nomem, nostack),
+    );
+    if max_ext < 0x8000_0001 {
+        return false;
+    }
+    let edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 0x8000_0001u32 => _,
+        out("ecx") _,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    if edx & (1 << 20) == 0 {
+        return false; // CPU sin NX: declarado, no simulado
+    }
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") 0xC000_0080u32, // IA32_EFER
+        out("eax") low,
+        out("edx") high,
+        options(nomem, nostack),
+    );
+    let efer = ((high as u64) << 32) | low as u64;
+    if efer & (1 << 11) == 0 {
+        let wanted = efer | (1 << 11); // NXE
+        asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0080u32,
+            in("eax") wanted as u32,
+            in("edx") (wanted >> 32) as u32,
+            options(nomem, nostack),
+        );
+    }
+    let low2: u32;
+    let high2: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") 0xC000_0080u32,
+        out("eax") low2,
+        out("edx") high2,
+        options(nomem, nostack),
+    );
+    (((high2 as u64) << 32) | low2 as u64) & (1 << 11) != 0
+}
+
+// Parte la PDE de 2 MiB de las paginas de usuario y las marca
+// USER con W^X (etapa 12d): codigo RX sin WRITABLE, datos/pila
+// RW con NX. Devuelve (base, hojas USER, vecina supervisor,
+// W^X verificado) releyendo la tabla y EFER. Sin paginacion
+// propia o sin NX en la CPU no se entra: no se promete un
+// aislamiento que el hardware no este aplicando.
+unsafe fn prepare_user_pages() -> Option<(u64, bool, bool, bool)> {
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
-    let page = ptr::addr_of!(USER_PAGE) as u64;
-    if page & 0xFFF != 0 || page >= 512 * GIB {
+    // Base util alineada a 8192 dentro de la reserva de 12288:
+    // las dos paginas caen siempre en la misma pagina de 2 MiB.
+    let raw = ptr::addr_of!(USER_PAGES) as u64;
+    let page = (raw + 0x1FFF) & !0x1FFF;
+    if page + 8192 > raw + 12288 || page >= 512 * GIB {
+        return None;
+    }
+    if !enable_nxe() {
         return None;
     }
     let pdpt = ptr::addr_of_mut!(PDPT);
@@ -1863,72 +1965,105 @@ unsafe fn prepare_user_page() -> Option<(u64, bool, bool)> {
     let pde_index = ((page >> 21) & 0x1FF) as usize;
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((page >> 12) & 0x1FF) as usize;
+    let data_index = code_index + 1; // alineacion 8192: nunca 512
     if pde & PTE_HUGE != 0 {
         let base2m = page & !0x1F_FFFF;
         let flags = pde & (PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_PWT);
-        let user_index = ((page >> 12) & 0x1FF) as usize;
         for i in 0..512usize {
-            let mut entry = base2m + (i as u64) * 4096 | flags;
-            if i == user_index {
-                entry |= PTE_USER;
-            }
+            let entry = base2m + (i as u64) * 4096 | flags;
             ptr::write_volatile(pte(pt, i), entry);
         }
         ptr::write_volatile(
             pte(pd, pde_index),
             pt as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
         );
-        // Recargar CR3 tira la TLB: la pagina grande vieja no
-        // puede seguir viva en cache tras partirla.
-        let cr3: u64;
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
-        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
     } else if pde & !0xFFF != pt as u64 {
         return None; // ya partida por otro: no tocar
     }
-    let user_index = ((page >> 12) & 0x1FF) as usize;
-    let leaf = ptr::read_volatile(pte(pt, user_index));
-    let neighbor_index = if user_index == 511 { 510 } else { user_index + 1 };
-    let neighbor = ptr::read_volatile(pte(pt, neighbor_index));
-    // Copiar el programa a su pagina y limpiar el resto.
+    // Copiar con el codigo todavia escribible de supervisor:
+    // en la segunda corrida la hoja ya es RX y, con CR0.WP,
+    // ni anillo 0 podria reescribirla. Se abre solo para la
+    // copia, se tira la TLB y al final quedan los permisos
+    // W^X definitivos, tambien con TLB tirada.
+    let cache_flags = pde & (PTE_PCD | PTE_PWT);
+    ptr::write_volatile(
+        pte(pt, code_index),
+        page | PTE_PRESENT | PTE_WRITABLE | cache_flags,
+    );
+    ptr::write_volatile(
+        pte(pt, data_index),
+        page + 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
+    );
+    let cr3: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack));
     let start = ptr::addr_of!(chase_user_program_start) as u64;
     let end = ptr::addr_of!(chase_user_program_end) as u64;
     let len = (end - start) as usize;
     if len == 0 || len > 2048 {
         return None;
     }
-    for i in 0..4096usize {
+    for i in 0..8192usize {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
     for i in 0..len {
         let byte = ptr::read_volatile((start as *const u8).add(i));
         ptr::write_volatile((page as *mut u8).add(i), byte);
     }
+    // Permisos finales W^X (etapa 12d): codigo USER RX (sin
+    // WRITABLE, sin NX: se ejecuta, no se escribe) y datos
+    // USER RW+NX (se escribe y es la pila, no se ejecuta).
+    ptr::write_volatile(
+        pte(pt, code_index),
+        page | PTE_PRESENT | PTE_USER | cache_flags,
+    );
+    ptr::write_volatile(
+        pte(pt, data_index),
+        page + 4096 | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags,
+    );
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    // Y fuera cualquier traduccion vieja de las dos paginas.
+    asm!("invlpg [{}]", in(reg) page, options(nostack));
+    asm!("invlpg [{}]", in(reg) page + 4096, options(nostack));
+    let code_leaf = ptr::read_volatile(pte(pt, code_index));
+    let data_leaf = ptr::read_volatile(pte(pt, data_index));
+    let neighbor_index = if data_index == 511 { 509 } else { data_index + 1 };
+    let neighbor = ptr::read_volatile(pte(pt, neighbor_index));
     // Etapa 12c: registrar el rango que la llamada escribir
-    // exigira a anillo 3. Se registra solo con la pagina ya
-    // marcada USER y el programa copiado.
+    // exigira a anillo 3: ahora las dos paginas (8192 bytes).
     USER_RANGE_START.store(page, Ordering::Relaxed);
-    USER_RANGE_END.store(page + 4096, Ordering::Relaxed);
+    USER_RANGE_END.store(page + 8192, Ordering::Relaxed);
+    let wx_ok = code_leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+        == (PTE_PRESENT | PTE_USER)
+        && data_leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+            == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX);
     Some((
         page,
-        leaf & (PTE_PRESENT | PTE_USER) == (PTE_PRESENT | PTE_USER),
+        code_leaf & PTE_USER != 0 && data_leaf & PTE_USER != 0,
         neighbor & PTE_USER == 0,
+        wx_ok,
     ))
 }
 
 unsafe fn report_user() {
-    let (page, leaf_user, neighbor_supervisor) = match prepare_user_page() {
+    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages() {
         Some(v) => v,
         None => {
-            print("usuario: sin paginacion propia no se entra a anillo 3, sin OK\n");
+            print("usuario: sin paginacion propia o sin NX en la CPU no se entra a anillo 3, sin OK\n");
             return;
         }
     };
-    print("usuario anillo 3: pagina 4 KiB ");
+    print("usuario anillo 3: codigo RX pagina 4 KiB ");
     print_hex(page, 16);
+    print(" datos RW+NX ");
+    print_hex(page + 4096, 16);
     print(" cs=0x002b ss=0x0033, resto supervisor\n");
+    print("usuario NX: EFER.NXE si, W^X verificado releyendo PTE: ");
+    print(if wx_ok { "si\n" } else { "no\n" });
     let before = SYSCALL_COUNT.load(Ordering::Relaxed);
-    let exit_code = chase_enter_user(page, page + 4096);
+    // La pila de usuario vive al final de la pagina de datos.
+    let exit_code = chase_enter_user(page, page + 8192);
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     let cs = LAST_SYSCALL_CS.load(Ordering::Relaxed);
     print("usuario salio codigo ");
@@ -1939,11 +2074,17 @@ unsafe fn report_user() {
     print_hex(cs, 4);
     print("\n");
     print("usuario punteros fuera de rango devolvieron -14 verificados\n");
-    if exit_code == 42 && after == before + 6 && cs == 0x2B && leaf_user && neighbor_supervisor {
+    print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
+    if exit_code == 42 && after == before + 6 && cs == 0x2B && leaves_user && neighbor_supervisor {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
         // volvieron -14 (etapa 12c): este marcador lo declara.
         serial_write("CHASEOS_RUST_USER_PTR_OK\n");
+        // Y solo sale 42 ejecutando desde la pagina RX y
+        // escribiendo/releyendo la RW+NX (etapa 12d).
+        if wx_ok {
+            serial_write("CHASEOS_RUST_USER_NX_OK\n");
+        }
     } else {
         print("usuario: alguna verificacion no paso, sin OK\n");
     }
@@ -5333,12 +5474,12 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12c: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12d: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
-        print("programa en anillo 3 con punteros validados, sin Linux ni\n");
-        print("Windows debajo. Chase init en terminal;\n");
+        print("programa en anillo 3 con punteros validados y NX W^X, sin\n");
+        print("Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
         print("Para equipos humildes y personas sin plata para licencias:\n");

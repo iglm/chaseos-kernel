@@ -114,9 +114,20 @@ aplique, prueba en hardware real declarada como tal.
    núcleo y buffer que cruza el borde devuelven `-14` sin
    leer memoria, versión `0x000C0003`, 6 llamadas y salida
    42, `CHASEOS_RUST_USER_PTR_OK` en QEMU (evidencia
-   `evidencia/prueba-qemu-etapa12c-2026-12-24.log`). Falta:
-   procesos separados con mapa propio por proceso, NX,
-   planificador preemptivo y dormir como llamada.
+   `evidencia/prueba-qemu-etapa12c-2026-12-24.log`).
+   ✅ Etapa 12d (2026-12-24, M-421): NX/W^X de usuario —
+   `EFER.NXE` encendido solo si CPUID anuncia NX, dos páginas
+   USER (código RX sin escritura, datos/pila RW+NX), programa
+   que ejecuta desde RX, escribe/relee datos RW+NX, versión
+   `0x000C0004`, punteros `-14`, salida 42 dos veces seguidas
+   en la misma prueba, bits PTE y NXE verificados releyendo,
+   `CHASEOS_RUST_USER_NX_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12d-2026-12-24.log`; hallazgo:
+   `align(8192)` no lo honra el cargador PE/UEFI, base alineada
+   en ejecución dentro de una reserva de 12288 bytes). Falta:
+   procesos separados con mapa propio por proceso,
+   recuperación de `#PF` de usuario, planificador preemptivo
+   y dormir como llamada.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
