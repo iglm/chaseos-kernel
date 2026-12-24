@@ -1,0 +1,73 @@
+// Chase init en Go: la capa pesada vive aqui, no en el kernel.
+//
+// Hoy corre sobre el sistema de desarrollo para probar el contrato;
+// en ChaseOS correra como PID 1 sobre las llamadas al sistema del
+// kernel Rust. Detecta la RAM del equipo y sugiere modelo local o
+// API propia, como ordeno Lucas: nada precargado, todo segun equipo.
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+func ramMiB() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					kb, _ := strconv.Atoi(fields[1])
+					return kb / 1024
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func sugerenciaModelo(ram int) string {
+	switch {
+	case ram == 0:
+		return "RAM desconocida: pegar API propia o elegir fuente (Hugging Face u otra)"
+	case ram < 2048:
+		return "equipo humilde: solo herramientas locales o API propia; modelo local no recomendado"
+	case ram < 4096:
+		return "modelo local pequeno (1B-3B cuantizado) desde Hugging Face o API propia"
+	case ram < 8192:
+		return "modelo local mediano (3B-7B cuantizado) desde Hugging Face o API propia"
+	default:
+		return "modelo local grande (7B+) desde Hugging Face o API propia"
+	}
+}
+
+func main() {
+	ram := ramMiB()
+	fmt.Println("Chase init (Go) - capa pesada fuera del kernel")
+	fmt.Printf("sistema anfitrion de desarrollo: %s/%s, RAM MiB: %d\n", runtime.GOOS, runtime.GOARCH, ram)
+	fmt.Println("sugerencia:", sugerenciaModelo(ram))
+
+	// Auxiliares concurrentes con goroutines: asi gestiona Chase
+	// modelos incluso sin capacidades agenticas.
+	servicios := []string{"consola", "memoria-editable", "herramientas", "avisos", "respaldo"}
+	var wg sync.WaitGroup
+	resultados := make(chan string, len(servicios))
+	for _, s := range servicios {
+		wg.Add(1)
+		go func(nombre string) {
+			defer wg.Done()
+			resultados <- nombre + " listo"
+		}(s)
+	}
+	wg.Wait()
+	close(resultados)
+	for r := range resultados {
+		fmt.Println(" servicio:", r)
+	}
+	fmt.Println("CHASE_INIT_GO_OK")
+}
