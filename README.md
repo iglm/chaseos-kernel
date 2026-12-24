@@ -437,9 +437,27 @@ con auxiliares según el equipo.
   envejecimiento contra inanición ni mapa propio por
   proceso; sigue sin Wi-Fi en el kernel propio y ChaseOS
   Debian sigue siendo el usable.
+- **Envejecimiento contra inanición** (etapa 12q, M-435,
+  marcador `CHASEOS_RUST_USER_AGING_OK`): cada tick que un
+  proceso listo espera mientras otro corre suma a su espera, y
+  al entrar su prioridad efectiva es la base más un punto por
+  cada 40 ticks de espera, con tope 4; el quantum usa la
+  efectiva y la espera se reinicia al entrar, así quien lleva
+  mucho esperando no queda relegado siempre tras una prioridad
+  base mayor. La prueba corre la ronda con prioridades 4/1/1:
+  D y E esperan el quantum largo de C y entran impulsados de
+  1 a 2 (medido en QEMU: espera máxima 60 ticks, 2 impulsos,
+  ticks de CPU C 40, D 35 y E 40, orden `CCDECDEDE`, salidas
+  45/47/49 y cesiones 0/0/0), versión `0x000C0011`; las rondas
+  1/1/1 y 2/1/1 no cambian (orden `CDECDECDE` y C 40, D 25,
+  E 30) porque su espera nunca llega a 40. Límite honesto:
+  envejecimiento solo sobre el quantum de la ronda de tres
+  huecos, sin colas por nivel ni mapa propio por proceso;
+  sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
+  siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12p-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12q-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -483,9 +501,10 @@ páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
 listos en ronda de hasta tres procesos con preempción por
-quantum ponderado por prioridad ajustable por el propio
-proceso con la llamada 10 (etapas 12l, 12m, 12n, 12o y
-12p), pero sin colas por nivel, sin envejecimiento ni mapa propio
+quantum ponderado por prioridad efectiva con envejecimiento
+por espera, ajustable por el propio proceso con la llamada
+10 (etapas 12l, 12m, 12n, 12o, 12p y 12q), pero sin colas por
+nivel ni mapa propio
 completo por proceso
 todavía: el
 binario Go de Chase aún no corre
