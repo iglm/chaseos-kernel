@@ -30,12 +30,18 @@ aplique, prueba en hardware real declarada como tal.
    transporte legacy PCI propio (BAR0 de E/S, negociación,
    virtqueue con descriptores cabecera/datos/estado, DMA y
    sondeo del anillo usado sin IRQ de disco todavía); el
-   comando `disco` lee el sector 0 de un raw de 16 MiB y solo
+   comando `disco` lee el sector 0 de un disco de 16 MiB y solo
    declara `CHASEOS_RUST_VIRTIO_BLK_OK` si la marca
    `CHASEOS-DISCO-ETAPA9` vuelve por DMA (QEMU: PCI 0:3.0,
-   cola 256, 513 bytes usados, estado 0). Falta: FAT de solo
-   lectura sobre esa lectura, escritura, IRQ de disco y luego
-   NVMe/AHCI para hardware real.
+   cola 256, 513 bytes usados, estado 0). ✅ Etapa 9b
+   (2026-12-23, M-403): FAT12/16 de solo lectura sobre esa
+   lectura por sector (comando `fat`,
+   `CHASEOS_RUST_FAT_OK`): BPB validado, raíz 8.3 listada y
+   `HOLA.TXT` leído completo (1500 bytes) siguiendo clusters
+   no contiguos 2 → 5 en una imagen FAT16 determinista de la
+   prueba. Falta: escritura FAT con diario, nombres largos,
+   subdirectorios, IRQ de disco y luego NVMe/AHCI para
+   hardware real.
 5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.

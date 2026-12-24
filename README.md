@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **25.600
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **29.696
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -36,10 +36,21 @@ con auxiliares según el equipo.
 - **Disco virtio-blk legacy propio** (etapa 9a, M-402, comando
   `disco`, marcador `CHASEOS_RUST_VIRTIO_BLK_OK`): descubrimiento
   PCI `1AF4:1001`, BAR0 de E/S, negociación legacy y virtqueue
-  propia con DMA; en QEMU leyó el sector 0 de un disco raw de
+  propia con DMA; en QEMU leyó el sector 0 de un disco de
   16 MiB (PCI 0:3.0, cola 256) y la marca
-  `CHASEOS-DISCO-ETAPA9` volvió en memoria con estado 0. Sin
-  FAT, sin escritura y sin NVMe/AHCI todavía.
+  `CHASEOS-DISCO-ETAPA9` volvió en memoria con estado 0.
+- **FAT12/16 de solo lectura** (etapa 9b, M-403, comando `fat`,
+  marcador `CHASEOS_RUST_FAT_OK`): sobre esa lectura por sector
+  el kernel parsea el BPB, valida firma y geometría, lista el
+  directorio raíz 8.3 y sigue la cadena de clusters de
+  `HOLA.TXT` hasta fin de cadena con guarda anticiclos. En
+  QEMU, sobre una imagen FAT16 determinista generada por la
+  propia prueba (sin `mkfs.fat`), listó la etiqueta de volumen,
+  `HOLA.TXT` (cluster 2, 1500 bytes) y `LEEME.TXT`, y leyó
+  `HOLA.TXT` completo en 2 clusters no contiguos (2 → 5)
+  verificando el prefijo `CHASEOS-FAT-ETAPA9B`. Sin escritura,
+  sin nombres largos LFN, sin subdirectorios todavía y sin
+  NVMe/AHCI todavía.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -72,7 +83,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa8-2026-12-23.log` (la prueba
+  `evidencia/prueba-qemu-etapa9b-2026-12-23.log` (la prueba
   inyecta teclas PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
@@ -102,9 +113,9 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 ## Límites honestos
 
 Paginación identidad de anillo 0 todavía sin protección entre
-procesos ni NX, disco solo virtio-blk legacy en QEMU (sin
-FAT ni NVMe/AHCI), sin red/Wi-Fi, sin sistema de
-archivos, sin procesos de usuario todavía: el binario Go de Chase
+procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
+de solo lectura (sin escritura ni NVMe/AHCI), sin red/Wi-Fi,
+sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.

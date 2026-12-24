@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 9a (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 9b (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -24,12 +24,15 @@
 //! cooperativas (la preempcion llega cuando el planificador
 //! use esos ticks) y disco virtio-blk legacy por PCI con
 //! virtqueue propia: el comando `disco` lee el sector 0 por
-//! DMA y verifica su marca (etapa 9a, M-402).
+//! DMA y verifica su marca (etapa 9a, M-402) y el comando
+//! `fat` monta FAT12/16 de solo lectura sobre esa lectura:
+//! BPB, directorio raiz 8.3 y cadena de clusters de HOLA.TXT
+//! verificada byte a byte en su prefijo (etapa 9b, M-403).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
-//! legacy en QEMU (sin NVMe/AHCI ni FAT todavia), sin red/Wi-Fi,
-//! sin sistema de archivos, sin procesos de usuario. Marcadores
+//! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
+//! escritura), sin red/Wi-Fi, sin procesos de usuario. Marcadores
 //! solo cuando son verdad.
 
 #![no_std]
@@ -2147,7 +2150,7 @@ unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
     outl(0xCFC, value);
 }
 
-// ---------------- disco virtio-blk legacy (etapa 9a, M-402) ----------------
+// ---------------- disco virtio-blk legacy (etapas 9a/9b) ----------------
 // Transporte legacy PCI (virtio 0.9.5): BAR0 es puertos de E/S.
 // Registros: +0x00 host features, +0x04 guest features,
 // +0x08 queue address (PFN), +0x0C queue size, +0x0E queue
@@ -2155,10 +2158,30 @@ unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
 // +0x14 config del bloque (capacidad u64 en sectores de 512).
 // La lectura es DMA real: tres descriptores (cabecera, datos,
 // estado) en una virtqueue propia y sondeo del anillo usado,
-// sin IRQ de disco todavia. Solo se declara OK si el sector 0
-// trae la marca que la prueba escribio en la imagen.
+// sin IRQ de disco todavia. Etapa 9a (M-402) leyo el sector 0;
+// etapa 9b (M-403) reutiliza esa lectura por sector para un
+// FAT12/16 de solo lectura: BPB, directorio raiz 8.3 y cadena
+// de clusters de un archivo, sin escribir un solo byte.
 
-unsafe fn report_disk() {
+struct VirtioBlk {
+    io: u16,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    capacity: u64,
+    qsize: u64,
+    host_features: u32,
+    queue: *mut u8,
+    buffers: *mut u8,
+    used_off: u64,
+    desc_bytes: u64,
+    avail_idx: u16,
+    used_seen: u16,
+    last_used_len: u32,
+    mark: u64,
+}
+
+unsafe fn virtio_blk_open() -> Option<VirtioBlk> {
     // Buscar virtio-blk legacy: vendedor 0x1AF4, dispositivo
     // 0x1001 (el moderno 0x1042 llega con transporte MMIO/PCIe).
     let mut found: Option<(u32, u32, u32)> = None;
@@ -2182,8 +2205,8 @@ unsafe fn report_disk() {
         Some(v) => v,
         None => {
             print("disco virtio-blk legacy: no encontrado en PCI\n");
-            print("sin promesa falsa: NVMe/AHCI y FAT llegan despues; Debian cubre hardware real\n");
-            return;
+            print("sin promesa falsa: NVMe/AHCI llegan despues; Debian cubre hardware real\n");
+            return None;
         }
     };
     // Encender E/S y bus mastering (DMA) en el comando PCI.
@@ -2192,7 +2215,7 @@ unsafe fn report_disk() {
     let bar0 = pci_read(bus, dev, func, 0x10);
     if bar0 & 0x1 == 0 {
         print("disco virtio-blk: BAR0 no es de E/S, transporte no soportado todavia\n");
-        return;
+        return None;
     }
     let io = (bar0 & !0x3) as u16;
     // Reinicio y reconocimiento segun el protocolo legacy.
@@ -2207,7 +2230,7 @@ unsafe fn report_disk() {
     let qsize = inw(io + 0x0C) as u64;
     if qsize == 0 || qsize > 1024 {
         print("disco virtio-blk: tamano de cola invalido\n");
-        return;
+        return None;
     }
     // Memoria de la virtqueue: descriptores, anillo disponible
     // y anillo usado alineado a pagina (exigencia legacy).
@@ -2221,16 +2244,13 @@ unsafe fn report_disk() {
     if queue.is_null() || buffers.is_null() {
         print("disco virtio-blk: sin memoria para la virtqueue\n");
         arena_rewind(mark);
-        return;
+        return None;
     }
     ptr::write_bytes(queue, 0, (used_off + used_bytes) as usize);
     ptr::write_bytes(buffers, 0, 4096);
-    // Cabecera de peticion en buffers+0: tipo 0 (leer), sector 0.
-    // Datos en buffers+512, byte de estado en buffers+1024.
-    let header = buffers;
-    let data = buffers.add(512);
-    let status = buffers.add(1024);
-    ptr::write_volatile(status, 0xFF);
+    // Cabecera de peticion en buffers+0, datos en buffers+512,
+    // byte de estado en buffers+1024. Descriptores fijos: cada
+    // lectura solo cambia el sector de la cabecera.
     let desc = |i: u64, addr: *mut u8, len: u32, flags: u16, next: u16| {
         let d = queue.add((16 * i) as usize);
         ptr::write_volatile(d as *mut u64, addr as u64);
@@ -2238,73 +2258,379 @@ unsafe fn report_disk() {
         ptr::write_volatile(d.add(12) as *mut u16, flags);
         ptr::write_volatile(d.add(14) as *mut u16, next);
     };
-    desc(0, header, 16, 1, 1); // NEXT
-    desc(1, data, 512, 1 | 2, 2); // NEXT | WRITE (el disco escribe)
-    desc(2, status, 1, 2, 0); // WRITE
-    // Anillo disponible: sin IRQ (bit 0), una entrada: descriptor 0.
+    desc(0, buffers, 16, 1, 1); // NEXT
+    desc(1, buffers.add(512), 512, 1 | 2, 2); // NEXT | WRITE
+    desc(2, buffers.add(1024), 1, 2, 0); // WRITE
+    // Anillo disponible sin IRQ (bit 0); el indice avanza por
+    // lectura y la entrada siempre apunta al descriptor 0.
     let avail = queue.add(desc_bytes as usize);
     ptr::write_volatile(avail as *mut u16, 1);
-    ptr::write_volatile(avail.add(4) as *mut u16, 0);
-    core::sync::atomic::fence(Ordering::SeqCst);
-    ptr::write_volatile(avail.add(2) as *mut u16, 1);
     // Entregar la cola al dispositivo y declarar DRIVER_OK.
     outl(io + 0x08, (queue as u64 >> 12) as u32);
     outb(io + 0x12, 0x07); // ACK | DRIVER | DRIVER_OK
-    core::sync::atomic::fence(Ordering::SeqCst);
-    outw(io + 0x10, 0); // notify cola 0
-    // Sondear el anillo usado con espera acotada.
-    let used = queue.add(used_off as usize);
-    let mut spins: u64 = 0;
-    while ptr::read_volatile(used.add(2) as *const u16) == 0 && spins < 50_000_000 {
-        asm!("pause", options(nomem, nostack));
-        spins += 1;
+    Some(VirtioBlk {
+        io,
+        bus,
+        dev,
+        func,
+        capacity,
+        qsize,
+        host_features,
+        queue,
+        buffers,
+        used_off,
+        desc_bytes,
+        avail_idx: 0,
+        used_seen: 0,
+        last_used_len: 0,
+        mark,
+    })
+}
+
+impl VirtioBlk {
+    unsafe fn read_sector(&mut self, sector: u64, out: &mut [u8; 512]) -> bool {
+        if sector >= self.capacity {
+            return false;
+        }
+        let header = self.buffers;
+        let data = self.buffers.add(512);
+        let status = self.buffers.add(1024);
+        // Cabecera virtio-blk: tipo 0 (leer), reservado, sector.
+        ptr::write_volatile(header as *mut u32, 0);
+        ptr::write_volatile(header.add(4) as *mut u32, 0);
+        ptr::write_volatile(header.add(8) as *mut u64, sector);
+        ptr::write_volatile(status, 0xFF);
+        let avail = self.queue.add(self.desc_bytes as usize);
+        let slot = (self.avail_idx as u64 % self.qsize) as usize;
+        ptr::write_volatile(avail.add(4 + 2 * slot) as *mut u16, 0);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        ptr::write_volatile(avail.add(2) as *mut u16, self.avail_idx);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        outw(self.io + 0x10, 0); // notify cola 0
+        let used = self.queue.add(self.used_off as usize);
+        let mut spins: u64 = 0;
+        while ptr::read_volatile(used.add(2) as *const u16) == self.used_seen
+            && spins < 50_000_000
+        {
+            asm!("pause", options(nomem, nostack));
+            spins += 1;
+        }
+        let used_idx = ptr::read_volatile(used.add(2) as *const u16);
+        if used_idx == self.used_seen {
+            return false; // el disco no respondio: sin inventar
+        }
+        let entry = (self.used_seen as u64 % self.qsize) as usize;
+        self.last_used_len =
+            ptr::read_volatile(used.add(4 + 8 * entry + 4) as *const u32);
+        self.used_seen = used_idx;
+        if ptr::read_volatile(status) != 0 {
+            return false;
+        }
+        for i in 0..512usize {
+            out[i] = ptr::read_volatile(data.add(i));
+        }
+        true
     }
-    let used_idx = ptr::read_volatile(used.add(2) as *const u16);
-    let used_len = ptr::read_volatile(used.add(8) as *const u32);
-    let st = ptr::read_volatile(status);
+
+    unsafe fn close(self) {
+        arena_rewind(self.mark);
+    }
+}
+
+unsafe fn print_disk_info(blk: &VirtioBlk) {
     print("disco virtio-blk legacy pci ");
-    print_u64(bus as u64);
+    print_u64(blk.bus as u64);
     print(":");
-    print_u64(dev as u64);
+    print_u64(blk.dev as u64);
     print(".");
-    print_u64(func as u64);
+    print_u64(blk.func as u64);
     print(" io ");
-    print_hex(io as u64, 4);
+    print_hex(blk.io as u64, 4);
     print(" capacidad MiB ");
-    print_u64(capacity * 512 / (1024 * 1024));
+    print_u64(blk.capacity * 512 / (1024 * 1024));
     print(" cola ");
-    print_u64(qsize);
+    print_u64(blk.qsize);
     print(" host-features ");
-    print_hex(host_features as u64, 8);
+    print_hex(blk.host_features as u64, 8);
     print("\n");
+}
+
+unsafe fn report_disk() {
+    let mut blk = match virtio_blk_open() {
+        Some(v) => v,
+        None => return,
+    };
+    print_disk_info(&blk);
+    let mut sector = [0u8; 512];
+    let leido = blk.read_sector(0, &mut sector);
+    // La marca vive en el area de codigo de arranque del sector
+    // FAT (desplazamiento 62): se busca en todo el sector y se
+    // declara donde aparecio, no se supone el desplazamiento 0.
     let expected = b"CHASEOS-DISCO-ETAPA9";
-    let mut marca_ok = used_idx >= 1 && st == 0;
-    for i in 0..expected.len() {
-        if ptr::read_volatile(data.add(i)) != expected[i] {
-            marca_ok = false;
+    let mut marca_en: Option<usize> = None;
+    if leido {
+        for i in 0..=(512 - expected.len()) {
+            if &sector[i..i + expected.len()] == expected {
+                marca_en = Some(i);
+                break;
+            }
         }
     }
     print("sector 0 leido por DMA, usado idx ");
-    print_u64(used_idx as u64);
+    print_u64(blk.used_seen as u64);
     print(" bytes ");
-    print_u64(used_len as u64);
-    print(" estado ");
-    print_u64(st as u64);
-    print(" inicio \"");
-    for i in 0..expected.len() {
-        let b = [ptr::read_volatile(data.add(i))];
-        if b[0] >= 0x20 && b[0] < 0x7F {
-            print(core::str::from_utf8_unchecked(&b));
-        } else {
-            print(".");
+    print_u64(blk.last_used_len as u64);
+    print(" marca ");
+    match marca_en {
+        Some(i) => {
+            print("\"CHASEOS-DISCO-ETAPA9\" en desplazamiento ");
+            print_u64(i as u64);
+            print("\n");
         }
+        None => print("no encontrada\n"),
     }
-    print("\"\n");
-    arena_rewind(mark);
-    if marca_ok {
+    let ok = leido && marca_en.is_some();
+    blk.close();
+    if ok {
         serial_write("CHASEOS_RUST_VIRTIO_BLK_OK\n");
     } else {
         print("disco virtio-blk: la marca del sector 0 no coincide, sin OK\n");
+    }
+}
+
+// ---------------- FAT12/16 solo lectura (etapa 9b, M-403) ----------------
+// Lee el BPB del sector 0, lista el directorio raiz en formato
+// 8.3 y sigue la cadena de clusters de HOLA.TXT hasta el fin
+// de cadena, verificando su contenido. Nada se escribe: no hay
+// camino de escritura en el driver todavia, a proposito.
+
+fn le16(buf: &[u8; 512], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn le32(buf: &[u8; 512], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+unsafe fn fat_next(
+    blk: &mut VirtioBlk,
+    fat_start: u64,
+    cluster: u32,
+    fat12: bool,
+    buf: &mut [u8; 512],
+) -> Option<u32> {
+    if fat12 {
+        // Entrada de 12 bits: puede cruzar el borde del sector.
+        let off = cluster as u64 + cluster as u64 / 2;
+        if !blk.read_sector(fat_start + off / 512, buf) {
+            return None;
+        }
+        let lo = buf[(off % 512) as usize] as u32;
+        let hi = if off % 512 == 511 {
+            if !blk.read_sector(fat_start + off / 512 + 1, buf) {
+                return None;
+            }
+            buf[0] as u32
+        } else {
+            buf[(off % 512) as usize + 1] as u32
+        };
+        let v = lo | (hi << 8);
+        Some(if cluster % 2 == 0 { v & 0x0FFF } else { v >> 4 })
+    } else {
+        let off = cluster as u64 * 2;
+        if !blk.read_sector(fat_start + off / 512, buf) {
+            return None;
+        }
+        Some(le16(buf, (off % 512) as usize) as u32)
+    }
+}
+
+unsafe fn report_fat() {
+    let mut blk = match virtio_blk_open() {
+        Some(v) => v,
+        None => return,
+    };
+    print_disk_info(&blk);
+    let mut buf = [0u8; 512];
+    let mut ok = false;
+    'fat: {
+        if !blk.read_sector(0, &mut buf) {
+            print("fat: no se pudo leer el sector 0\n");
+            break 'fat;
+        }
+        let bytes_sector = le16(&buf, 11) as u64;
+        let sectores_cluster = buf[13] as u64;
+        let reservados = le16(&buf, 14) as u64;
+        let fats = buf[16] as u64;
+        let entradas_raiz = le16(&buf, 17) as u64;
+        let total16 = le16(&buf, 19) as u64;
+        let sectores_fat = le16(&buf, 22) as u64;
+        let total32 = le32(&buf, 32) as u64;
+        let total = if total16 != 0 { total16 } else { total32 };
+        if buf[510] != 0x55 || buf[511] != 0xAA || bytes_sector != 512
+            || sectores_cluster == 0 || sectores_cluster > 128
+            || !sectores_cluster.is_power_of_two()
+            || reservados == 0 || fats == 0 || entradas_raiz == 0
+            || total == 0 || total > blk.capacity
+        {
+            print("fat: BPB no valido para FAT12/16 de 512 bytes/sector, sin OK\n");
+            break 'fat;
+        }
+        if sectores_fat == 0 {
+            print("fat: sectores por FAT en 0 (FAT32) todavia no soportado, sin OK\n");
+            break 'fat;
+        }
+        let fat_start = reservados;
+        let raiz_start = reservados + fats * sectores_fat;
+        let raiz_sectores = (entradas_raiz * 32).div_ceil(512);
+        let datos_start = raiz_start + raiz_sectores;
+        if datos_start >= total {
+            print("fat: la zona de datos cae fuera del volumen, sin OK\n");
+            break 'fat;
+        }
+        let clusters = (total - datos_start) / sectores_cluster;
+        let fat12 = clusters < 4085;
+        print("fat");
+        print(if fat12 { "12" } else { "16" });
+        print(" solo lectura: sectores/cluster ");
+        print_u64(sectores_cluster);
+        print(" FAT en sector ");
+        print_u64(fat_start);
+        print(" raiz en sector ");
+        print_u64(raiz_start);
+        print(" datos en sector ");
+        print_u64(datos_start);
+        print(" clusters ");
+        print_u64(clusters);
+        print("\n");
+        // Directorio raiz 8.3: listar y localizar HOLA.TXT.
+        let mut hola_cluster: u32 = 0;
+        let mut hola_size: u32 = 0;
+        let mut listados: u64 = 0;
+        let mut fin_raiz = false;
+        for s in 0..raiz_sectores {
+            if fin_raiz || !blk.read_sector(raiz_start + s, &mut buf) {
+                break;
+            }
+            for e in 0..16usize {
+                let ent = &buf[e * 32..e * 32 + 32];
+                if ent[0] == 0x00 {
+                    fin_raiz = true;
+                    break;
+                }
+                if ent[0] == 0xE5 || ent[11] == 0x0F {
+                    continue; // borrado o nombre largo LFN
+                }
+                let attr = ent[11];
+                let cluster = le16(&buf, e * 32 + 26) as u32;
+                let size = le32(&buf, e * 32 + 28);
+                print("  ");
+                for i in 0..8 {
+                    if ent[i] != b' ' {
+                        print(core::str::from_utf8_unchecked(&[ent[i]]));
+                    }
+                }
+                if ent[8] != b' ' {
+                    print(".");
+                    for i in 8..11 {
+                        if ent[i] != b' ' {
+                            print(core::str::from_utf8_unchecked(&[ent[i]]));
+                        }
+                    }
+                }
+                if attr & 0x08 != 0 {
+                    print(" (etiqueta de volumen)\n");
+                    continue;
+                }
+                if attr & 0x10 != 0 {
+                    print(" (directorio)");
+                }
+                print(" cluster ");
+                print_u64(cluster as u64);
+                print(" bytes ");
+                print_u64(size as u64);
+                print("\n");
+                listados += 1;
+                if &ent[0..11] == b"HOLA    TXT" {
+                    hola_cluster = cluster;
+                    hola_size = size;
+                }
+            }
+        }
+        if hola_cluster < 2 || hola_size == 0 {
+            print("fat: HOLA.TXT no encontrado en la raiz, sin OK\n");
+            break 'fat;
+        }
+        // Seguir la cadena de clusters hasta fin de cadena,
+        // con guarda contra ciclos en una FAT corrupta.
+        let esperado = b"CHASEOS-FAT-ETAPA9B";
+        let mut cluster = hola_cluster;
+        let mut leidos: u64 = 0;
+        let mut visitados: u64 = 0;
+        let mut prefijo_ok = true;
+        let mut impresos: u64 = 0;
+        print("contenido HOLA.TXT: \"");
+        loop {
+            if cluster < 2 || cluster as u64 >= clusters + 2 || visitados > clusters {
+                print("\"\nfat: cadena de clusters invalida o ciclica, sin OK\n");
+                break 'fat;
+            }
+            visitados += 1;
+            let base = datos_start + (cluster as u64 - 2) * sectores_cluster;
+            for s in 0..sectores_cluster {
+                if leidos >= hola_size as u64 {
+                    break;
+                }
+                if !blk.read_sector(base + s, &mut buf) {
+                    print("\"\nfat: fallo leyendo datos del archivo, sin OK\n");
+                    break 'fat;
+                }
+                let quedan = hola_size as u64 - leidos;
+                let tomar = core::cmp::min(512, quedan) as usize;
+                for i in 0..tomar {
+                    let pos = leidos as usize + i;
+                    if pos < esperado.len() && buf[i] != esperado[pos] {
+                        prefijo_ok = false;
+                    }
+                    if impresos < 96 && buf[i] >= 0x20 && buf[i] < 0x7F {
+                        print(core::str::from_utf8_unchecked(&[buf[i]]));
+                        impresos += 1;
+                    }
+                }
+                leidos += tomar as u64;
+            }
+            let siguiente = match fat_next(&mut blk, fat_start, cluster, fat12, &mut buf) {
+                Some(v) => v,
+                None => {
+                    print("\"\nfat: fallo leyendo la tabla FAT, sin OK\n");
+                    break 'fat;
+                }
+            };
+            let fin = if fat12 { siguiente >= 0x0FF8 } else { siguiente >= 0xFFF8 };
+            if fin {
+                break;
+            }
+            cluster = siguiente;
+        }
+        print("\"\n");
+        print("fat: HOLA.TXT leido ");
+        print_u64(leidos);
+        print(" de ");
+        print_u64(hola_size as u64);
+        print(" bytes en ");
+        print_u64(visitados);
+        print(" clusters, entradas raiz ");
+        print_u64(listados);
+        print("\n");
+        ok = prefijo_ok && leidos == hola_size as u64 && visitados >= 2;
+        if !ok {
+            print("fat: el contenido no verifico completo, sin OK\n");
+        }
+    }
+    blk.close();
+    if ok {
+        serial_write("CHASEOS_RUST_FAT_OK\n");
     }
 }
 
@@ -2322,6 +2648,7 @@ unsafe fn report_init() {
     print("  calibracion APIC vs RTC ..... comando calibrar\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
+    print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -2347,8 +2674,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (comando disco)\n");
-    print("siguientes: FAT de solo lectura sobre virtio-blk, virtio-net, USB HID, NVMe/AHCI\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat)\n");
+    print("siguientes: escritura FAT con diario, virtio-net, USB HID, NVMe/AHCI\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -2447,6 +2774,7 @@ unsafe fn print_help() {
     print("  reloj     fecha y hora RTC\n");
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
+    print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -2507,6 +2835,8 @@ unsafe fn execute(line: &[u8]) {
         report_drivers();
     } else if eq(cmd, "disco") || eq(cmd, "disk") {
         report_disk();
+    } else if eq(cmd, "fat") || eq(cmd, "archivos") {
+        report_fat();
     } else if eq(cmd, "tareas") {
         run_tasks();
     } else if eq(cmd, "gdt") {
@@ -2550,8 +2880,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 9a: Rust no_std, cero crates,\n");
-        print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, sin Linux ni\n");
+        print("ChaseOS nucleo hibrido etapa 9b: Rust no_std, cero crates,\n");
+        print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
+        print("lectura, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
