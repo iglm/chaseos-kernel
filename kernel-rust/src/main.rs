@@ -181,7 +181,19 @@
 //! USB solo enumeracion xHCI de un dispositivo en el puerto
 //! raiz por comando (sin hubs, sin informes HID ni bulk de
 //! almacenamiento y sin estado persistente todavia),
-//! planificador en ronda de hasta tres procesos con
+//! planificador en ronda de hasta seis procesos con
+//! ronda de seis procesos (etapa 12u, M-442): C, D, E, F, G
+//! y H nunca ceden y el quantum APIC los alterna en ronda
+//! (orden CDEFGH tres veces), cada uno con su mapa (CR3),
+//! su pagina fisica de codigo RX en la misma direccion
+//! virtual, su pagina de datos/pila RW+NX y su pila de
+//! nucleo; prioridades ponderadas y envejecimiento de las
+//! etapas 12o/12q siguen intactos sobre la ronda ampliada.
+//!
+//! Limites honestos: paginacion identidad de anillo 0 (sin
+//! proteccion entre procesos todavia), disco solo virtio-blk
+//! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
+//! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
 //! mapa por proceso ya tiene codigo y datos propios, pero
@@ -1913,9 +1925,11 @@ static PROC_CPU_TICKS: [AtomicU64; PROC_SLOTS] =
 // cooperativo, sin preempcion por ticks todavia. El orden de
 // escritura se registra para verificar ABABAB, no se declara.
 static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
-// Etapa 12n (M-432): tres huecos en ronda; los modos de dos
-// procesos dejan el tercer hueco en pid 0 y nunca lo eligen.
-const SCHED_SLOTS: usize = 3;
+// Etapa 12n (M-432): huecos en ronda; los modos de dos y
+// tres procesos dejan los huecos sobrantes en pid 0 y nunca
+// los eligen. Etapa 12u (M-442): seis huecos, para la ronda
+// C/D/E/F/G/H con mapa/codigo/datos/pila propios por hueco.
+const SCHED_SLOTS: usize = 6;
 static SCHED_PIDS: [AtomicU64; SCHED_SLOTS] = [const { AtomicU64::new(0) }; SCHED_SLOTS];
 static SCHED_DATA: [AtomicU64; SCHED_SLOTS] = [const { AtomicU64::new(0) }; SCHED_SLOTS];
 static SCHED_CODE: AtomicU64 = AtomicU64::new(0);
@@ -1959,7 +1973,7 @@ fn sched_quantum(slot: usize) -> u64 {
     SCHED_QUANTUM_TICKS * SCHED_EFF_PRIO[slot].load(Ordering::Relaxed).max(1)
 }
 static SCHED_ORDER_LEN: AtomicU64 = AtomicU64::new(0);
-static SCHED_ORDER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static SCHED_ORDER: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 #[no_mangle]
 static mut chase_sched_switch: u64 = 0;
 #[no_mangle]
@@ -1969,6 +1983,9 @@ static mut chase_sched_next_rsp: u64 = 0;
 static mut SCHED_SAVED_RSP: [u64; SCHED_SLOTS] = [0; SCHED_SLOTS];
 static mut SCHED_KSTACK_TOP: [u64; SCHED_SLOTS] = [0; SCHED_SLOTS];
 static mut SCHED_STACKS: [AlignedStack; SCHED_SLOTS] = [
+    AlignedStack([0; 16 * 1024]),
+    AlignedStack([0; 16 * 1024]),
+    AlignedStack([0; 16 * 1024]),
     AlignedStack([0; 16 * 1024]),
     AlignedStack([0; 16 * 1024]),
     AlignedStack([0; 16 * 1024]),
@@ -2269,7 +2286,7 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 }
                 if SCHED_ACTIVE.load(Ordering::Relaxed) {
                     let n = SCHED_ORDER_LEN.load(Ordering::Relaxed);
-                    if n < 16 {
+                    if n < 32 {
                         let byte = unsafe { ptr::read_volatile(arg1 as *const u8) };
                         SCHED_ORDER[n as usize].store(byte as u64, Ordering::Relaxed);
                         SCHED_ORDER_LEN.store(n + 1, Ordering::Relaxed);
@@ -2735,8 +2752,8 @@ unsafe fn report_syscall() {
 // alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
 #[repr(C, align(4096))]
-struct UserPages([u8; 65536]);
-static mut USER_PAGES: UserPages = UserPages([0; 65536]);
+struct UserPages([u8; 131072]);
+static mut USER_PAGES: UserPages = UserPages([0; 131072]);
 static mut USER_PT: PageTable = EMPTY_TABLE;
 
 // Estado del lanzador, leido por el stub de int 0x80 en la
@@ -3132,6 +3149,51 @@ global_asm!(
     "chase_sched_e_end:",
 );
 
+
+// Programa generico de la ronda de seis (etapa 12u, M-442):
+// el mismo codigo se copia a la pagina fisica de codigo de
+// cada hueco y cada proceso lee su letra y su codigo de
+// salida de su propia pagina de datos (el nucleo los escribe
+// antes de lanzar; la pila vive al final de esa pagina y no
+// los pisa; la base sale de rsp-8 porque el tope de pila
+// ya es la pagina siguiente). Escribe su letra desde su
+// pila, espera 55 ticks
+// sondeando la llamada 2 y nunca cede. La espera supera el
+// quantum maximo posible (prioridad efectiva tope 4 por 10
+// ticks = 40): con 25 ticks, como en la ronda de tres, el
+// envejecimiento de un ciclo de seis subia el quantum a 30
+// y un proceso escribia dos veces en el mismo turno
+// (medido en QEMU: CDEFGHCDEEFFGGHHCD, sin OK). Con 55 y un
+// ciclo minimo de 60 ticks, cada letra sale una vez por
+// turno y el orden CDEFGH tres veces prueba la ronda.
+// Letra en r9 y salida en r11: ambos stubs los guardan y
+// restauran; r10 no sirve porque el stub de int 0x80
+// guarda ahi el numero de llamada (medido: salida 1).
+global_asm!(
+    ".global chase_sched6_start",
+    ".global chase_sched6_end",
+    "chase_sched6_start:",
+    "lea rax, [rsp - 8]",
+    "and rax, -4096",
+    "movzx r9, byte ptr [rax]",
+    "mov r11, [rax + 8]",
+    "push r9", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched6_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 55]",
+    "chase_sched6_wait0:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched6_wait0",
+    "push r9", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched6_fail", "pop rcx",
+    "mov rax, 2", "int 0x80", "lea r8, [rax + 55]",
+    "chase_sched6_wait1:", "mov rax, 2", "int 0x80", "cmp rax, r8", "jb chase_sched6_wait1",
+    "push r9", "mov rax, 1", "mov rdi, rsp", "mov rsi, 1", "int 0x80",
+    "cmp rax, 1", "jne chase_sched6_fail", "pop rcx",
+    "mov rax, 4", "mov rdi, r11", "int 0x80",
+    "chase_sched6_fail:",
+    "mov rax, 4", "mov rdi, 99", "int 0x80",
+    "jmp chase_sched6_fail",
+    "chase_sched6_end:",
+);
+
 extern "sysv64" {
     fn chase_enter_user(entry: u64, stack_top: u64) -> u64;
 }
@@ -3152,6 +3214,8 @@ extern "C" {
     static chase_sched_d_end: u8;
     static chase_sched_e_start: u8;
     static chase_sched_e_end: u8;
+    static chase_sched6_start: u8;
+    static chase_sched6_end: u8;
 }
 
 // Enciende EFER.NXE (etapa 12d, M-421) solo si CPUID
@@ -3326,7 +3390,7 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
     // vuelva a ser vecina de verdad.
     // Etapa 12n: tambien la cuarta hoja (datos del tercer
     // proceso) vuelve a supervisor al volver a un programa.
-    for extra in 1..3usize {
+    for extra in 1..6usize {
         if data_index + extra < 512 {
             ptr::write_volatile(
                 pte(pt, data_index + extra),
@@ -3362,19 +3426,24 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
 }
 
 
-// Paginas del planificador (etapa 12l): codigo RX compartido
-// (A en la base, B a 512 bytes) y una pagina de datos/pila
-// RW+NX por proceso. Mismo partido de la pagina de 2 MiB y
-// mismos permisos W^X que prepare_user_pages, con tres hojas
-// USER en vez de dos. Devuelve la base o None sin prometer.
-// mode: 0 cooperativo A/B, 1 preempcion C/D, 2 ronda C/D/E (12n).
+// Paginas del planificador (etapa 12l, ampliado en 12u):
+// una direccion virtual de codigo RX y, por hueco, una
+// pagina de datos/pila RW+NX y una pagina fisica de codigo
+// RX propia que solo su mapa expone en esa direccion
+// virtual. Diseno de 13 paginas desde la base: +0 codigo
+// virtual, +1..+6 datos de los huecos 0..5, +7..+12 codigo
+// fisico de los huecos 0..5. Mismo partido de la pagina de
+// 2 MiB y mismos permisos W^X que prepare_user_pages.
+// Devuelve la base o None sin prometer.
+// mode: 0 cooperativo A/B, 1 preempcion C/D, 2 ronda C/D/E
+// (12n), 3 ronda de seis C/D/E/F/G/H (12u, M-442).
 unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 28672 > raw + 65536 || page >= 512 * GIB || !enable_nxe() {
+    if page + 53248 > raw + 131072 || page >= 512 * GIB || !enable_nxe() {
         return None;
     }
     let pdpt = ptr::addr_of_mut!(PDPT);
@@ -3387,14 +3456,14 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
     let code_index = ((page >> 12) & 0x1FF) as usize;
-    if code_index + 6 >= 512 {
-        return None; // las 7 hojas no caben en esta tabla
+    if code_index + 12 >= 512 {
+        return None; // las 13 hojas no caben en esta tabla
     }
     if pde & !0xFFF != pt as u64 {
         return None; // prepare_user_pages ya partio la pagina
     }
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    for i in 0..7usize {
+    for i in 0..13usize {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
@@ -3403,59 +3472,97 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..28672usize {
+    for i in 0..53248usize {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
-    // Etapa 12m/12n: segun el modo se copian A/B (ceden),
-    // C/D (preempcion) o C/D/E (ronda de tres). Etapa 12t:
-    // cada programa va a la pagina fisica de codigo de su
-    // hueco (base + 16384 + hueco*4096), no a una compartida.
-    let c_prog = (
+    // Segun el modo se copian A/B (ceden), C/D (preempcion),
+    // C/D/E (ronda de tres) o C/D/E/F/G/H (ronda de seis).
+    // Cada programa va a la pagina fisica de codigo de su
+    // hueco (base + 28672 + hueco*4096), no a una compartida.
+    let prog = |start: u64, end: u64, slot: usize| (start, end, slot);
+    let c_prog = prog(
         ptr::addr_of!(chase_sched_c_start) as u64,
         ptr::addr_of!(chase_sched_c_end) as u64,
-        0usize,
+        0,
     );
-    let d_prog = (
+    let d_prog = prog(
         ptr::addr_of!(chase_sched_d_start) as u64,
         ptr::addr_of!(chase_sched_d_end) as u64,
-        1usize,
+        1,
     );
-    let programs: [(u64, u64, usize); 3] = if mode == 2 {
+    let e_prog = prog(
+        ptr::addr_of!(chase_sched_e_start) as u64,
+        ptr::addr_of!(chase_sched_e_end) as u64,
+        2,
+    );
+    let empty = (0u64, 0u64, 0usize);
+    let programs: [(u64, u64, usize); SCHED_SLOTS] = if mode == 3 {
+        // Ronda de seis: el programa generico va a la pagina
+        // fisica de codigo de cada hueco; letra y salida de
+        // cada proceso viven en su pagina de datos.
         [
-            c_prog,
-            d_prog,
-            (
-                ptr::addr_of!(chase_sched_e_start) as u64,
-                ptr::addr_of!(chase_sched_e_end) as u64,
-                2usize,
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                0,
+            ),
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                1,
+            ),
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                2,
+            ),
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                3,
+            ),
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                4,
+            ),
+            prog(
+                ptr::addr_of!(chase_sched6_start) as u64,
+                ptr::addr_of!(chase_sched6_end) as u64,
+                5,
             ),
         ]
+    } else if mode == 2 {
+        [c_prog, d_prog, e_prog, empty, empty, empty]
     } else if mode == 1 {
-        [c_prog, d_prog, (0, 0, 0)]
+        [c_prog, d_prog, empty, empty, empty, empty]
     } else {
         [
-            (
+            prog(
                 ptr::addr_of!(chase_sched_a_start) as u64,
                 ptr::addr_of!(chase_sched_a_end) as u64,
-                0usize,
+                0,
             ),
-            (
+            prog(
                 ptr::addr_of!(chase_sched_b_start) as u64,
                 ptr::addr_of!(chase_sched_b_end) as u64,
-                1usize,
+                1,
             ),
-            (0, 0, 0),
+            empty,
+            empty,
+            empty,
+            empty,
         ]
     };
     for (start, end, slot) in programs {
         if start == 0 {
-            continue; // hueco vacio en modos de dos procesos
+            continue; // hueco vacio en modos de menos procesos
         }
         let len = (end - start) as usize;
         if len == 0 || len > 4096 {
             return None;
         }
-        let dest = page + 16384 + (slot as u64) * 4096;
+        let dest = page + 28672 + (slot as u64) * 4096;
         for i in 0..len {
             let byte = ptr::read_volatile((start as *const u8).add(i));
             ptr::write_volatile((dest as *mut u8).add(i), byte);
@@ -3468,7 +3575,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         pte(pt, code_index),
         page | PTE_PRESENT | cache_flags,
     );
-    for i in 1..4usize {
+    for i in 1..7usize {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096
@@ -3479,14 +3586,14 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
                 | cache_flags,
         );
     }
-    for i in 4..7usize {
+    for i in 7..13usize {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | cache_flags,
         );
     }
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..7u64 {
+    for i in 0..13u64 {
         asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
     }
     // Etapa 12s (M-438): construir el mapa propio de cada
@@ -3510,15 +3617,17 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         // del proceso (ni sus datos): si el alias identidad
         // quedara abierto, el ASLR seria decorativo porque la
         // direccion fisica conocida seguiria tocable.
-        for i in 1..4usize {
+        for i in 1..7usize {
             let leaf = ptr::read_volatile(pte(pt_p, code_index + i));
             ptr::write_volatile(pte(pt_p, code_index + i), leaf & !PTE_USER);
         }
         // Etapa 12t/12u: la pagina fisica de codigo propia se
         // expone solo en la direccion virtual sorteada de este
         // hueco (abajo), USER RX; en identidad queda
-        // supervisor, como las fisicas ajenas (+4..+6).
-        let own_code = page + 16384 + (slot as u64) * 4096;
+        // supervisor, como las fisicas ajenas (+7..+12). Con
+        // seis huecos las fisicas de codigo van tras las seis
+        // de datos: base + 28672 + hueco*4096.
+        let own_code = page + 28672 + (slot as u64) * 4096;
         let own_data = page + 4096 + (slot as u64) * 4096;
         SCHED_CODE_PHYS[slot].store(own_code, Ordering::Relaxed);
         ptr::write_volatile(
@@ -3604,7 +3713,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         let code_leaf = ptr::read_volatile(pte(pt_p, code_index));
         maps_ok &= code_leaf & PTE_USER == 0
             && code_leaf & !0xFFF == own_code;
-        for i in 1..7usize {
+        for i in 1..13usize {
             maps_ok &= ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER == 0;
         }
         let aslr_code_leaf = ptr::read_volatile(pte(
@@ -3633,6 +3742,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         maps_ok &= pml4 as u64 != kernel_cr3();
         for other in 0..slot {
             maps_ok &= SCHED_CR3[other].load(Ordering::Relaxed) != pml4 as u64;
+            maps_ok &= SCHED_CODE_PHYS[other].load(Ordering::Relaxed) != own_code;
         }
     }
     // Estado de ronda limpio en cada preparacion: sin esto la
@@ -3666,7 +3776,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         print(" debil sin fuente fuerte\n");
     }
     USER_RANGE_START.store(page, Ordering::Relaxed);
-    USER_RANGE_END.store(page + 16384, Ordering::Relaxed);
+    USER_RANGE_END.store(page + 28672, Ordering::Relaxed);
     Some(page)
 }
 
@@ -3690,7 +3800,9 @@ unsafe fn report_sched() {
     let pid_b = proc_register_ready();
     SCHED_PIDS[0].store(pid_a, Ordering::Relaxed);
     SCHED_PIDS[1].store(pid_b, Ordering::Relaxed);
-    SCHED_PIDS[2].store(0, Ordering::Relaxed);
+    for i in 2..SCHED_SLOTS {
+        SCHED_PIDS[i].store(0, Ordering::Relaxed);
+    }
     SCHED_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
     for i in 0..2usize {
@@ -3844,7 +3956,9 @@ unsafe fn report_sched_preempt() {
     let pid_d = proc_register_ready();
     SCHED_PIDS[0].store(pid_c, Ordering::Relaxed);
     SCHED_PIDS[1].store(pid_d, Ordering::Relaxed);
-    SCHED_PIDS[2].store(0, Ordering::Relaxed);
+    for i in 2..SCHED_SLOTS {
+        SCHED_PIDS[i].store(0, Ordering::Relaxed);
+    }
     SCHED_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_PREEMPTS.store(0, Ordering::Relaxed);
     SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
@@ -3934,7 +4048,7 @@ unsafe fn report_sched_preempt() {
 // verifica orden CDECDECDE, al menos 6 preempciones, salidas
 // 45/47/49 y cesiones 0/0/0. Si la ronda eligiera mal (por
 // ejemplo siempre el mismo otro), el orden no saldria.
-unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
+unsafe fn report_sched_preempt3(prios: [u64; 3]) {
     if !APIC_OK.load(Ordering::Relaxed) {
         print("usuario preempcion3: sin temporizador APIC no se finge, sin OK\n");
         return;
@@ -3951,15 +4065,18 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
         proc_register_ready(),
         proc_register_ready(),
     ];
-    for i in 0..SCHED_SLOTS {
+    for i in 0..3usize {
         SCHED_PIDS[i].store(pids[i], Ordering::Relaxed);
         SCHED_KSTACK_TOP[i] = ptr::addr_of!(SCHED_STACKS[i]) as u64 + 16 * 1024;
         SCHED_SAVED_RSP[i] = 0;
     }
+    for i in 3..SCHED_SLOTS {
+        SCHED_PIDS[i].store(0, Ordering::Relaxed);
+    }
     SCHED_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_PREEMPTS.store(0, Ordering::Relaxed);
     SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
-    for i in 0..SCHED_SLOTS {
+    for i in 0..3usize {
         SCHED_PRIO[i].store(prios[i], Ordering::Relaxed);
         PROC_PRIO[proc_slot(pids[i])].store(prios[i], Ordering::Relaxed);
         SCHED_TICKS[i].store(0, Ordering::Relaxed);
@@ -4116,6 +4233,180 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
         serial_write("CHASEOS_RUST_USER_AGING_OK\n");
     } else {
         print("usuario envejecimiento: alguna verificacion no paso, sin OK\n");
+    }
+}
+
+// Ronda de seis procesos (etapa 12u, M-442): C, D, E, F, G
+// y H nunca ceden; el quantum APIC ponderado por prioridad
+// efectiva con envejecimiento (12o/12q, intactos) los
+// alterna en ronda y cada uno tiene su mapa propio (CR3),
+// su pagina fisica de codigo RX en la misma direccion
+// virtual, su pagina de datos/pila RW+NX y su pila de
+// nucleo. Se verifica el orden CDEFGH tres veces registrado
+// por la llamada escribir, preempciones reales, salidas
+// 45/47/49/51/53/55, cesiones 0 en los seis y CR3/codigo/
+// datos distintos por hueco releyendo los registros de la
+// ronda. Con seis en ronda la espera por ciclo supera el
+// paso de envejecimiento (40 ticks), asi que los impulsos
+// tambien se cuentan y se imprimen, sin exigirlos: el
+// marcador de envejecimiento ya lo prueba la ronda 4/1/1.
+unsafe fn report_sched_preempt6() {
+    if !APIC_OK.load(Ordering::Relaxed) {
+        print("usuario ronda6: sin temporizador APIC no se finge, sin OK\n");
+        return;
+    }
+    let page = match prepare_sched_pages(3) {
+        Some(v) => v,
+        None => {
+            print("usuario ronda6: no se pudieron preparar paginas, sin OK\n");
+            return;
+        }
+    };
+    let mut pids = [0u64; SCHED_SLOTS];
+    for i in 0..SCHED_SLOTS {
+        pids[i] = proc_register_ready();
+        SCHED_PIDS[i].store(pids[i], Ordering::Relaxed);
+        SCHED_KSTACK_TOP[i] = ptr::addr_of!(SCHED_STACKS[i]) as u64 + 16 * 1024;
+        SCHED_SAVED_RSP[i] = 0;
+        SCHED_PRIO[i].store(1, Ordering::Relaxed);
+        PROC_PRIO[proc_slot(pids[i])].store(1, Ordering::Relaxed);
+        SCHED_TICKS[i].store(0, Ordering::Relaxed);
+        SCHED_WAIT[i].store(0, Ordering::Relaxed);
+        SCHED_EFF_PRIO[i].store(1, Ordering::Relaxed);
+    }
+    // Letra y salida de cada proceso en su pagina de datos:
+    // el programa generico las lee de ahi al arrancar.
+    for (i, (letter, exit)) in [(b'C', 45u64), (b'D', 47), (b'E', 49), (b'F', 51), (b'G', 53), (b'H', 55)]
+        .iter()
+        .enumerate()
+    {
+        // SCHED_DATA guarda la base virtual ASLR; desde el
+        // mapa del nucleo se escribe la fisica de datos.
+        let data = page + (1 + i as u64) * 4096;
+        ptr::write_volatile(data as *mut u8, *letter);
+        ptr::write_volatile((data + 8) as *mut u64, *exit);
+    }
+    SCHED_SWITCHES.store(0, Ordering::Relaxed);
+    SCHED_PREEMPTS.store(0, Ordering::Relaxed);
+    SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
+    SCHED_AGED_BOOSTS.store(0, Ordering::Relaxed);
+    SCHED_MAX_WAIT.store(0, Ordering::Relaxed);
+    // Marcos iniciales de D..H: entrada y pila en las bases
+    // virtuales ASLR de su hueco (etapa 12u), distintas de C.
+    for slot in 1..SCHED_SLOTS {
+        let stack = SCHED_DATA[slot].load(Ordering::Relaxed) + 4096;
+        let entry = SCHED_CODE_VIRT[slot].load(Ordering::Relaxed);
+        let frame = [
+            0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, entry, 0x2B, 0x202, stack, 0x33,
+        ];
+        let saved = SCHED_KSTACK_TOP[slot] - (frame.len() as u64) * 8;
+        for (i, value) in frame.iter().enumerate() {
+            ptr::write_volatile((saved as *mut u64).add(i), *value);
+        }
+        SCHED_SAVED_RSP[slot] = saved;
+    }
+    PROC_STATE[proc_slot(pids[0])].store(1, Ordering::Relaxed);
+    CURRENT_PID.store(pids[0], Ordering::Relaxed);
+    SCHED_QUANTUM_END.store(
+        APIC_TICKS.load(Ordering::Relaxed) + sched_quantum(0),
+        Ordering::Relaxed,
+    );
+    SCHED_PREEMPT.store(true, Ordering::Relaxed);
+    SCHED_ACTIVE.store(true, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[0];
+    print("usuario ronda6: pids ");
+    for (i, pid) in pids.iter().enumerate() {
+        if i > 0 {
+            print("/");
+        }
+        print_u64(*pid);
+    }
+    print(" en ronda, quantum 10 ticks sin ceder\n");
+    load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
+    let last_exit = chase_enter_user(
+        SCHED_CODE_VIRT[0].load(Ordering::Relaxed),
+        SCHED_DATA[0].load(Ordering::Relaxed) + 4096,
+    );
+    load_cr3(kernel_cr3());
+    SCHED_PREEMPT.store(false, Ordering::Relaxed);
+    SCHED_ACTIVE.store(false, Ordering::Relaxed);
+    CURRENT_PID.store(0, Ordering::Relaxed);
+    (*ptr::addr_of_mut!(TSS)).rsp0 =
+        ptr::addr_of!(KERNEL_ENTRY_STACK) as u64 + 16 * 1024;
+    let order_len = SCHED_ORDER_LEN.load(Ordering::Relaxed);
+    print("usuario ronda6 orden ");
+    let want: [u8; 18] = *b"CDEFGHCDEFGHCDEFGH";
+    let mut order_ok = order_len == 18;
+    for (i, w) in want.iter().enumerate() {
+        let byte = SCHED_ORDER[i].load(Ordering::Relaxed) as u8;
+        if byte != *w {
+            order_ok = false;
+        }
+        if byte.is_ascii_graphic() {
+            let b = [byte];
+            print(core::str::from_utf8_unchecked(&b));
+        }
+    }
+    let preempts = SCHED_PREEMPTS.load(Ordering::Relaxed);
+    let switches = SCHED_SWITCHES.load(Ordering::Relaxed);
+    let boosts = SCHED_AGED_BOOSTS.load(Ordering::Relaxed);
+    print(" preempciones ");
+    print_u64(preempts);
+    print(" cambios ");
+    print_u64(switches);
+    print(" impulsos envejecimiento ");
+    print_u64(boosts);
+    print("\n");
+    // Mapa/codigo/datos propios: los seis CR3, las seis
+    // paginas fisicas de codigo y las seis de datos deben
+    // ser todos distintos entre si, y los mapas ya quedaron
+    // verificados hoja por hoja en prepare_sched_pages.
+    let mut own_ok = SCHED_MAP_OK.load(Ordering::Relaxed)
+        && SCHED_CODE_OK.load(Ordering::Relaxed)
+        && SCHED_ASLR_OK.load(Ordering::Relaxed);
+    for i in 0..SCHED_SLOTS {
+        for j in 0..i {
+            own_ok &= SCHED_CR3[i].load(Ordering::Relaxed)
+                != SCHED_CR3[j].load(Ordering::Relaxed);
+            own_ok &= SCHED_CODE_PHYS[i].load(Ordering::Relaxed)
+                != SCHED_CODE_PHYS[j].load(Ordering::Relaxed);
+            own_ok &= SCHED_DATA[i].load(Ordering::Relaxed)
+                != SCHED_DATA[j].load(Ordering::Relaxed);
+        }
+    }
+    print("usuario ronda6 cr3 ");
+    print_hex(SCHED_CR3[0].load(Ordering::Relaxed), 16);
+    print("..");
+    print_hex(SCHED_CR3[5].load(Ordering::Relaxed), 16);
+    print(" codigo fisico ");
+    print_hex(SCHED_CODE_PHYS[0].load(Ordering::Relaxed), 16);
+    print("..");
+    print_hex(SCHED_CODE_PHYS[5].load(Ordering::Relaxed), 16);
+    print(" direccion virtual aslr rx, datos propios\n");
+    let mut procs_ok = last_exit == 55;
+    for (i, want_exit) in [45u64, 47, 49, 51, 53, 55].iter().enumerate() {
+        match proc_info(pids[i]) {
+            Some((2, exit, calls)) if exit == *want_exit && calls > 10 => {}
+            _ => procs_ok = false,
+        }
+        if PROC_YIELDS[proc_slot(pids[i])].load(Ordering::Relaxed) != 0 {
+            procs_ok = false;
+        }
+    }
+    print("usuario ronda6 salidas 45/47/49/51/53/55 cesiones 0/0/0/0/0/0\n");
+    print("usuario ronda6 verificacion orden ");
+    print_u64(order_ok as u64);
+    print(" procesos ");
+    print_u64(procs_ok as u64);
+    print(" propios ");
+    print_u64(own_ok as u64);
+    print(" ultima salida ");
+    print_u64(last_exit);
+    print("\n");
+    if order_ok && preempts >= 10 && switches >= 15 && procs_ok && own_ok {
+        serial_write("CHASEOS_RUST_USER_SCHED6_OK\n");
+    } else {
+        print("usuario ronda6: alguna verificacion no paso, sin OK\n");
     }
 }
 
@@ -4412,6 +4703,8 @@ unsafe fn report_user() {
     report_sched_preempt3([2, 1, 1]);
     // Etapa 12q (M-435): envejecimiento con 4/1/1.
     report_sched_preempt3([4, 1, 1]);
+    // Etapa 12u (M-442): ronda de seis procesos sin ceder.
+    report_sched_preempt6();
 }
 
 // ---------------- temporizador APIC (etapa 6, M-390) ----------------

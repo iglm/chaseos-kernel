@@ -755,6 +755,29 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   propio y ChaseOS Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
+- **Ronda de seis procesos** (etapa 12u, M-442, marcador
+  `CHASEOS_RUST_USER_SCHED6_OK`): la ronda pasa de tres a seis
+  huecos. Seis programas de anillo 3 (C, D, E, F, G y H) que
+  **nunca ceden**, cada uno con su mapa propio (CR3 cargado en
+  cada cambio de contexto), su página física de código RX
+  distinta expuesta en la misma dirección virtual de código,
+  su página de datos/pila RW+NX (las ajenas supervisor en su
+  mapa) y su pila de núcleo, alternan por el quantum del
+  temporizador APIC con prioridades ponderadas y
+  envejecimiento por espera intactos (las rondas 2/1/1 y
+  4/1/1 de las etapas 12o/12q siguen verificando en la misma
+  corrida). El orden registrado por la llamada escribir es
+  `CDEFGHCDEFGHCDEFGH` (medido en QEMU en las dos corridas
+  del comando `usuario`: 12 preempciones, 17 cambios de
+  contexto y 13 impulsos de envejecimiento por corrida),
+  con salidas 45/47/49/51/53/55 y cesiones 0/0/0/0/0/0,
+  versión `0x000C0015`. Límite honesto:
+  máximo seis huecos en la ronda, sin colas por nivel, mismo
+  espacio virtual en identidad para el resto y sin ASLR ni
+  cargador de programas todavía; sigue sin Wi-Fi en el kernel
+  propio y ChaseOS Debian sigue siendo el usable.
+- Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
+  reales por serial y exige respuestas reales. Registro en
   `evidencia/prueba-qemu-etapa12u-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
@@ -820,7 +843,7 @@ programa en anillo 3 con punteros validados contra su rango,
 páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
-listos en ronda de hasta tres procesos con preempción por
+listos en ronda de hasta seis procesos con preempción por
 quantum ponderado por prioridad efectiva con envejecimiento
 por espera, ajustable por el propio proceso con la llamada
 10, con ticks de CPU propios consultables por la llamada 11 y
