@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12n (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12o (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -81,7 +81,12 @@
 //! de tres procesos (etapa 12n, M-432): C, D y E nunca ceden
 //! y el quantum los alterna en ronda (orden CDECDECDE, salidas
 //! 45/47/49 y cesiones 0/0/0 verificados), cada uno con su
-//! pagina de datos/pila y su pila de nucleo.
+//! pagina de datos/pila y su pila de nucleo, y prioridades
+//! ponderadas (etapa 12o, M-433): cada proceso de la ronda
+//! tiene prioridad y su quantum es 10 ticks por su prioridad
+//! (C con prioridad 2 corre 20 ticks por turno, D y E con 1
+//! corren 10), con ticks de CPU contados por proceso y
+//! verificados: C acumula mas CPU que D y que E sin ceder.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -90,8 +95,8 @@
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
 //! todavia), planificador en ronda de hasta tres procesos con
-//! preempcion por quantum de ticks (sin prioridades ni
-//! colas por nivel todavia): el
+//! preempcion por quantum ponderado por prioridad (sin
+//! colas por nivel ni envejecimiento todavia): el
 //! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
 //! no un mapa por proceso; se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
@@ -1722,7 +1727,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_000E;
+const SYSCALL_VERSION: u64 = 0x000C_000F;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1778,6 +1783,19 @@ static SCHED_PREEMPT: AtomicBool = AtomicBool::new(false);
 static SCHED_QUANTUM_END: AtomicU64 = AtomicU64::new(0);
 static SCHED_PREEMPTS: AtomicU64 = AtomicU64::new(0);
 const SCHED_QUANTUM_TICKS: u64 = 10;
+// Prioridades ponderadas (etapa 12o, M-433): prioridad por
+// hueco (1 = normal) y ticks de CPU acumulados por hueco.
+// El quantum de un proceso es SCHED_QUANTUM_TICKS por su
+// prioridad: quien tiene prioridad 2 corre el doble por
+// turno, sin colas por nivel ni envejecimiento todavia.
+static SCHED_PRIO: [AtomicU64; SCHED_SLOTS] =
+    [const { AtomicU64::new(1) }; SCHED_SLOTS];
+static SCHED_TICKS: [AtomicU64; SCHED_SLOTS] =
+    [const { AtomicU64::new(0) }; SCHED_SLOTS];
+
+fn sched_quantum(slot: usize) -> u64 {
+    SCHED_QUANTUM_TICKS * SCHED_PRIO[slot].load(Ordering::Relaxed).max(1)
+}
 static SCHED_ORDER_LEN: AtomicU64 = AtomicU64::new(0);
 static SCHED_ORDER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 #[no_mangle]
@@ -1840,6 +1858,14 @@ unsafe fn sched_switch_to_ready(save_current: bool) -> bool {
     (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[other];
     chase_sched_switch = 1;
     SCHED_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    // Etapa 12o: el quantum del que entra es segun su
+    // prioridad, tambien cuando entra porque otro salio.
+    if SCHED_PREEMPT.load(Ordering::Relaxed) {
+        SCHED_QUANTUM_END.store(
+            APIC_TICKS.load(Ordering::Relaxed) + sched_quantum(other),
+            Ordering::Relaxed,
+        );
+    }
     true
 }
 
@@ -2365,7 +2391,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c000e",
+    "cmp rax, 0x000c000f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -3229,7 +3255,7 @@ unsafe fn report_sched_preempt() {
 // verifica orden CDECDECDE, al menos 6 preempciones, salidas
 // 45/47/49 y cesiones 0/0/0. Si la ronda eligiera mal (por
 // ejemplo siempre el mismo otro), el orden no saldria.
-unsafe fn report_sched_preempt3() {
+unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     if !APIC_OK.load(Ordering::Relaxed) {
         print("usuario preempcion3: sin temporizador APIC no se finge, sin OK\n");
         return;
@@ -3254,6 +3280,10 @@ unsafe fn report_sched_preempt3() {
     SCHED_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_PREEMPTS.store(0, Ordering::Relaxed);
     SCHED_ORDER_LEN.store(0, Ordering::Relaxed);
+    for i in 0..SCHED_SLOTS {
+        SCHED_PRIO[i].store(prios[i], Ordering::Relaxed);
+        SCHED_TICKS[i].store(0, Ordering::Relaxed);
+    }
     // Marcos iniciales de D y E: entrada a 512/1024 bytes del
     // codigo compartido, pila al final de su pagina de datos.
     for (slot, entry, stack) in [
@@ -3272,7 +3302,7 @@ unsafe fn report_sched_preempt3() {
     PROC_STATE[proc_slot(pids[0])].store(1, Ordering::Relaxed);
     CURRENT_PID.store(pids[0], Ordering::Relaxed);
     SCHED_QUANTUM_END.store(
-        APIC_TICKS.load(Ordering::Relaxed) + SCHED_QUANTUM_TICKS,
+        APIC_TICKS.load(Ordering::Relaxed) + sched_quantum(0),
         Ordering::Relaxed,
     );
     SCHED_PREEMPT.store(true, Ordering::Relaxed);
@@ -3325,10 +3355,32 @@ unsafe fn report_sched_preempt3() {
         }
     }
     print("usuario preempcion3 salidas 45/47/49 cesiones 0/0/0\n");
-    if order_ok && preempts >= 6 && switches >= 8 && procs_ok {
-        serial_write("CHASEOS_RUST_USER_PREEMPT3_OK\n");
+    if prios == [1, 1, 1] {
+        if order_ok && preempts >= 6 && switches >= 8 && procs_ok {
+            serial_write("CHASEOS_RUST_USER_PREEMPT3_OK\n");
+        } else {
+            print("usuario preempcion3: alguna verificacion no paso, sin OK\n");
+        }
+        return;
+    }
+    // Etapa 12o (M-433): con prioridades 2/1/1, C debe
+    // acumular claramente mas ticks de CPU que D y que E
+    // (quantum 20 contra 10), con el mismo orden de ronda.
+    let ticks_c = SCHED_TICKS[0].load(Ordering::Relaxed);
+    let ticks_d = SCHED_TICKS[1].load(Ordering::Relaxed);
+    let ticks_e = SCHED_TICKS[2].load(Ordering::Relaxed);
+    print("usuario prioridades 2/1/1 ticks cpu C ");
+    print_u64(ticks_c);
+    print(" D ");
+    print_u64(ticks_d);
+    print(" E ");
+    print_u64(ticks_e);
+    print("\n");
+    let prio_ok = ticks_c >= 35 && ticks_c > ticks_d + 5 && ticks_c > ticks_e + 5;
+    if order_ok && procs_ok && prio_ok {
+        serial_write("CHASEOS_RUST_USER_PRIO_OK\n");
     } else {
-        print("usuario preempcion3: alguna verificacion no paso, sin OK\n");
+        print("usuario prioridades: alguna verificacion no paso, sin OK\n");
     }
 }
 
@@ -3588,7 +3640,9 @@ unsafe fn report_user() {
     // Etapa 12m (M-431): preempcion por tick sin ceder.
     report_sched_preempt();
     // Etapa 12n (M-432): ronda de tres procesos sin ceder.
-    report_sched_preempt3();
+    report_sched_preempt3([1, 1, 1]);
+    // Etapa 12o (M-433): prioridades ponderadas 2/1/1.
+    report_sched_preempt3([2, 1, 1]);
 }
 
 // ---------------- temporizador APIC (etapa 6, M-390) ----------------
@@ -3637,12 +3691,26 @@ extern "C" fn chase_apic_timer_handler(caller_cs: u64) {
         // listo (3); si no hay otro listo, solo se renueva el
         // quantum. Interrupciones en anillo 0 nunca preemptan:
         // el nucleo no se cambia a si mismo.
+        // Etapa 12o: contar el tick de CPU del proceso
+        // corriente para verificar la ponderacion con datos.
+        if caller_cs & 3 == 3
+            && SCHED_ACTIVE.load(Ordering::Relaxed)
+            && SCHED_PREEMPT.load(Ordering::Relaxed)
+        {
+            if let Some(idx) = sched_index(CURRENT_PID.load(Ordering::Relaxed)) {
+                SCHED_TICKS[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if caller_cs & 3 == 3
             && SCHED_ACTIVE.load(Ordering::Relaxed)
             && SCHED_PREEMPT.load(Ordering::Relaxed)
             && ticks >= SCHED_QUANTUM_END.load(Ordering::Relaxed)
         {
-            SCHED_QUANTUM_END.store(ticks + SCHED_QUANTUM_TICKS, Ordering::Relaxed);
+            // Renovacion ponderada; si hay cambio, el cambio
+            // fija el quantum del que entra (etapa 12o).
+            let cur_idx = sched_index(CURRENT_PID.load(Ordering::Relaxed));
+            let q = cur_idx.map(sched_quantum).unwrap_or(SCHED_QUANTUM_TICKS);
+            SCHED_QUANTUM_END.store(ticks + q, Ordering::Relaxed);
             let pid = CURRENT_PID.load(Ordering::Relaxed);
             if pid != 0 {
                 PROC_STATE[proc_slot(pid)].store(3, Ordering::Relaxed);
@@ -7014,7 +7082,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12n: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12o: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

@@ -407,9 +407,21 @@ con auxiliares según el equipo.
   ni mapa propio por proceso (comparten código y tablas);
   sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
   siendo el usable.
+- **Prioridades ponderadas** (etapa 12o, M-433, marcador
+  `CHASEOS_RUST_USER_PRIO_OK`): cada proceso de la ronda tiene
+  prioridad y su quantum es 10 ticks por su prioridad. Con
+  prioridades 2/1/1, C corre 20 ticks por turno y D y E corren
+  10; el núcleo cuenta los ticks de CPU por proceso y la
+  prueba verifica el orden `CDECDECDE` con C acumulando más
+  CPU que D y que E (medido en QEMU: C 40, D 25, E 30 ticks),
+  salidas 45/47/49 y cesiones 0/0/0, versión `0x000C000F`.
+  Límite honesto: ponderación de quantum sin colas por nivel
+  ni envejecimiento, máximo tres huecos y sin mapa propio por
+  proceso; sigue sin Wi-Fi en el kernel propio y ChaseOS
+  Debian sigue siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12n-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12o-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -453,8 +465,8 @@ páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
 listos en ronda de hasta tres procesos con preempción por
-quantum de ticks (etapas 12l, 12m y 12n), pero sin
-prioridades ni mapa propio
+quantum ponderado por prioridad (etapas 12l, 12m, 12n y
+12o), pero sin colas por nivel ni mapa propio
 completo por proceso
 todavía: el
 binario Go de Chase aún no corre
