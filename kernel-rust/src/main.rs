@@ -1659,7 +1659,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0007 (etapa 12, revision 7).
+//   3 version: devuelve 0x000C0008 (etapa 12, revision 8).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1668,6 +1668,9 @@ unsafe fn idt_init() {
 //     Es bloqueante con hlt (la CPU descansa y las IRQ siguen
 //     entrando); todavia no hay planificador que corra otra
 //     tarea mientras tanto, declarado.
+//   6 pid: devuelve el pid del proceso de anillo 3 que llama
+//     (etapa 12h, M-425); desde anillo 0 devuelve 0, que es el
+//     nucleo mismo y no un proceso de usuario.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1676,7 +1679,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0007;
+const SYSCALL_VERSION: u64 = 0x000C_0008;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1689,10 +1692,78 @@ static LAST_SYSCALL_CS: AtomicU64 = AtomicU64::new(0);
 static USER_RANGE_START: AtomicU64 = AtomicU64::new(0);
 static USER_RANGE_END: AtomicU64 = AtomicU64::new(0);
 
+// Tabla de procesos (etapa 12h, M-425): cada programa de
+// anillo 3 recibe un pid creciente que nunca se reusa en la
+// sesion y queda registrado con estado (1 corriendo,
+// 2 terminado), codigo de salida y llamadas contadas. Ocho
+// huecos en anillo: al noveno proceso se recicla el hueco mas
+// viejo, pero su pid sigue siendo nuevo y mayor. Todavia no
+// hay planificador ni mapa propio por proceso (todos comparten
+// las dos paginas USER, declarado): esto es la identidad y el
+// registro sobre los que el planificador se apoyara.
+const PROC_SLOTS: usize = 8;
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
+static PROC_PID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_STATE: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_EXIT: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_CALLS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+
+fn proc_slot(pid: u64) -> usize {
+    ((pid - 1) % PROC_SLOTS as u64) as usize
+}
+
+// Registra un proceso nuevo y lo deja como el corriente.
+// Devuelve su pid. Solo lo llama el lanzador, de a uno: sin
+// planificador todavia, nunca hay dos corriendo a la vez.
+fn proc_register() -> u64 {
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let slot = proc_slot(pid);
+    PROC_PID[slot].store(pid, Ordering::Relaxed);
+    PROC_STATE[slot].store(1, Ordering::Relaxed);
+    PROC_EXIT[slot].store(0, Ordering::Relaxed);
+    PROC_CALLS[slot].store(0, Ordering::Relaxed);
+    CURRENT_PID.store(pid, Ordering::Relaxed);
+    pid
+}
+
+// Cierra el proceso corriente con su codigo de salida, venga
+// de salir (llamada 4) o de una excepcion recuperada (12e/12g).
+fn proc_finish(exit_code: u64) {
+    let pid = CURRENT_PID.swap(0, Ordering::Relaxed);
+    if pid != 0 {
+        let slot = proc_slot(pid);
+        PROC_EXIT[slot].store(exit_code, Ordering::Relaxed);
+        PROC_STATE[slot].store(2, Ordering::Relaxed);
+    }
+}
+
+// (pid, estado, salida, llamadas) del hueco de ese pid, solo
+// si el hueco sigue siendo de ese pid y no de uno reciclado.
+fn proc_info(pid: u64) -> Option<(u64, u64, u64)> {
+    let slot = proc_slot(pid);
+    if PROC_PID[slot].load(Ordering::Relaxed) != pid {
+        return None;
+    }
+    Some((
+        PROC_STATE[slot].load(Ordering::Relaxed),
+        PROC_EXIT[slot].load(Ordering::Relaxed),
+        PROC_CALLS[slot].load(Ordering::Relaxed),
+    ))
+}
+
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
     LAST_SYSCALL_CS.store(caller_cs, Ordering::Relaxed);
+    // Etapa 12h: la llamada tambien cuenta en la ficha del
+    // proceso corriente si quien llama es anillo 3.
+    if caller_cs & 3 == 3 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid != 0 {
+            PROC_CALLS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     match num {
         1 => {
             if arg1 == 0 || arg2 == 0 || arg2 > 256 {
@@ -1758,6 +1829,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 asm!("cli", options(nomem, nostack));
             }
             APIC_TICKS.load(Ordering::Relaxed) - start
+        }
+        // 6 pid (etapa 12h, M-425): el proceso se conoce a si
+        // mismo; anillo 0 es el nucleo y su pid es 0.
+        6 => {
+            if caller_cs & 3 == 3 {
+                CURRENT_PID.load(Ordering::Relaxed)
+            } else {
+                0
+            }
         }
         _ => (-38i64) as u64,
     }
@@ -1866,6 +1946,12 @@ unsafe fn report_syscall() {
     print("syscall dormir invalido devolvio ");
     print_i64(invalid_sleep as i64);
     print("\n");
+    // Etapa 12h (M-425): desde anillo 0 el pid es 0 (el nucleo);
+    // el pid de verdad lo verifica el programa de usuario.
+    let kernel_pid = syscall(6, 0, 0);
+    print("syscall pid desde anillo 0 devolvio ");
+    print_u64(kernel_pid);
+    print("\n");
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     print("syscall llamadas contadas ");
     print_u64(before);
@@ -1878,7 +1964,8 @@ unsafe fn report_syscall() {
         && invalid as i64 == -22
         && (20..=200).contains(&slept)
         && invalid_sleep as i64 == -22
-        && after == before + 7
+        && kernel_pid == 0
+        && after == before + 8
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -1939,7 +2026,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0007",
+    "cmp rax, 0x000c0008",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2007,6 +2094,22 @@ global_asm!(
     "mov rdi, 10001",
     "int 0x80",
     "cmp rax, -22",
+    "jne 3f",
+    // Etapa 12h (M-425): pedir el pid dos veces; debe ser el
+    // mismo y distinto de cero (0 es el nucleo). Se guarda en
+    // datos+24 (RW+NX) entre las dos llamadas.
+    "mov rax, 6",
+    "int 0x80",
+    "test rax, rax",
+    "je 3f",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov [rcx + 4120], rax",
+    "mov rax, 6",
+    "int 0x80",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "cmp rax, [rcx + 4120]",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -2294,8 +2397,15 @@ unsafe fn report_user() {
     print("usuario NX: EFER.NXE si, W^X verificado releyendo PTE: ");
     print(if wx_ok { "si\n" } else { "no\n" });
     let before = SYSCALL_COUNT.load(Ordering::Relaxed);
+    // Etapa 12h (M-425): el programa entra como proceso con
+    // pid propio registrado antes de pisar anillo 3.
+    let pid_normal = proc_register();
+    print("usuario proceso pid ");
+    print_u64(pid_normal);
+    print(" registrado, entrando a anillo 3\n");
     // La pila de usuario vive al final de la pagina de datos.
     let exit_code = chase_enter_user(page, page + 8192);
+    proc_finish(exit_code);
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     let cs = LAST_SYSCALL_CS.load(Ordering::Relaxed);
     print("usuario salio codigo ");
@@ -2309,7 +2419,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 10 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 12 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -2340,7 +2450,9 @@ unsafe fn report_user() {
         }
     };
     let pf_before = USER_PF_COUNT.load(Ordering::Relaxed);
+    let pid_fault = proc_register();
     let fault_exit = chase_enter_user(fault_page, fault_page + 8192);
+    proc_finish(fault_exit);
     let pf_after = USER_PF_COUNT.load(Ordering::Relaxed);
     let pf_error = LAST_USER_PF_ERROR.load(Ordering::Relaxed);
     let pf_rip = LAST_USER_PF_RIP.load(Ordering::Relaxed);
@@ -2384,7 +2496,9 @@ unsafe fn report_user() {
         }
     };
     let exc_before = USER_EXC_COUNT.load(Ordering::Relaxed);
+    let pid_ud = proc_register();
     let ud_exit = chase_enter_user(ud_page, ud_page + 8192);
+    proc_finish(ud_exit);
     let exc_after = USER_EXC_COUNT.load(Ordering::Relaxed);
     let exc_vector = LAST_USER_EXC_VECTOR.load(Ordering::Relaxed);
     let exc_rip = LAST_USER_EXC_RIP.load(Ordering::Relaxed);
@@ -2411,6 +2525,40 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_UD_OK\n");
     } else {
         print("usuario ud: alguna verificacion no paso, sin OK\n");
+    }
+    // Etapa 12h (M-425): la tabla debe contar los tres
+    // procesos con pids crecientes sin reusar, todos
+    // terminados, salidas 42/139/132 y llamadas 12/0/0 (los
+    // que murieron por excepcion no alcanzaron a llamar).
+    print("usuario tabla de procesos (pid estado salida llamadas):\n");
+    let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
+    for (pid, want_exit, want_calls) in
+        [(pid_normal, 42u64, 12u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+    {
+        match proc_info(pid) {
+            Some((state, exit, calls)) => {
+                print("  pid ");
+                print_u64(pid);
+                print(" estado ");
+                print_u64(state);
+                print(" salida ");
+                print_u64(exit);
+                print(" llamadas ");
+                print_u64(calls);
+                print("\n");
+                if state != 2 || exit != want_exit || calls != want_calls {
+                    pid_ok = false;
+                }
+            }
+            None => {
+                pid_ok = false;
+            }
+        }
+    }
+    if pid_ok {
+        serial_write("CHASEOS_RUST_USER_PID_OK\n");
+    } else {
+        print("usuario pid: la tabla no verifico, sin OK\n");
     }
 }
 

@@ -152,10 +152,17 @@ aplique, prueba en hardware real declarada como tal.
    después, `CHASEOS_RUST_USER_UD_OK` en QEMU, evidencia
    `evidencia/prueba-qemu-etapa12g-2026-12-24.log`); NMI,
    doble fallo, chequeo de máquina y excepciones de anillo 0
-   siguen deteniendo el núcleo con diagnóstico. Falta:
-   procesos separados con
+   siguen deteniendo el núcleo con diagnóstico. ✅ Etapa 12h
+   (2026-12-24, M-425): identidad de proceso — cada programa
+   de anillo 3 entra con pid creciente sin reusar, registrado
+   en tabla del núcleo (estado, salida, llamadas por
+   proceso), llamada 6 devuelve el pid propio (0 desde
+   anillo 0), tres programas con pids consecutivos y salidas
+   42/139/132 verificados, versión `0x000C0008`,
+   `CHASEOS_RUST_USER_PID_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12h-2026-12-24.log`). Falta:
    mapa propio por proceso y planificador preemptivo
-   sobre estos ticks y este dormir.
+   sobre estos ticks, este dormir y esta tabla.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
