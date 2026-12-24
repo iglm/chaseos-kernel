@@ -240,6 +240,12 @@
 #![no_std]
 #![no_main]
 
+// Pila 802.11 comun (M-444 carril 1): modulo propio no_std,
+// cero crates; ver kernel-rust/src/wifi80211.rs y
+// docs/WIFI-PILA-80211-M444.md. Sin driver de chipset todavia:
+// el comando `wifi` corre su autoprueba con AP simulado.
+mod wifi80211;
+
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 use core::panic::PanicInfo;
@@ -14407,6 +14413,31 @@ fn eq(a: &[u8], b: &str) -> bool {
 
 static mut RUNTIME_SERVICES: *mut RuntimeServices = ptr::null_mut();
 
+// Pila 802.11 (M-444 carril 1): autoprueba determinista con AP
+// simulado en memoria. Prueba la pila (gestion, escaneo,
+// asociacion, apreton WPA2 de 4 vias, CCMP y vectores
+// criptograficos), NO un chipset: sin driver ath9k/mt7921
+// debajo todavia no hay WiFi real y asi se declara en pantalla.
+unsafe fn report_wifi() {
+    print("wifi pila 802.11 comun: gestion, escaneo, asociacion, WPA2 4 vias, CCMP\n");
+    print("wifi sin driver de chipset todavia: AP simulado en memoria, no hardware real\n");
+    print("wifi WPA3-SAE detectado y declarado no implementado todavia\n");
+    let r = wifi80211::autoprueba();
+    print("wifi autoprueba verificaciones ");
+    print_u64(r.pasadas as u64);
+    print("/");
+    print_u64(r.total as u64);
+    print("\n");
+    if r.ok() {
+        print("wifi pila 802.11 verificada: beacon/probe/auth/assoc, escaneo activo, WPA2 TK/GTK y CCMP coinciden\n");
+        serial_write("CHASEOS_RUST_WIFI80211_OK\n");
+    } else {
+        print("wifi autoprueba incompleta: sin marcador, mascara fallos ");
+        print_hex(r.mascara_fallos as u64, 8);
+        print("\n");
+    }
+}
+
 unsafe fn print_help() {
     print("comandos:\n");
     print("  ayuda     esta lista\n");
@@ -14424,6 +14455,7 @@ unsafe fn print_help() {
     print("  fatw      FAT escritura acotada: PRUEBA.TXT con diario datos/FAT/directorio\n");
     print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
     print("  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP\n");
+    print("  wifi      pila 802.11: autoprueba escaneo/asociacion/WPA2/CCMP (sin chipset todavia)\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -14508,6 +14540,8 @@ unsafe fn execute(line: &[u8]) {
         report_net();
     } else if eq(cmd, "e1000") || eq(cmd, "e1000e") || eq(cmd, "intel") {
         report_e1000();
+    } else if eq(cmd, "wifi") || eq(cmd, "80211") {
+        report_wifi();
     } else if eq(cmd, "tareas") {
         run_tasks();
     } else if eq(cmd, "gdt") {

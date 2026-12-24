@@ -686,6 +686,21 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   abstracción o replicar DORA sobre este controlador. Prueba:
   `sh scripts/probar-qemu-e1000.sh`, registro en
   `evidencia/prueba-qemu-e1000-2026-12-24.log`.
+- **Pila 802.11 común WiFi** (M-444 carril 1, marcador
+  `CHASEOS_RUST_WIFI80211_OK`, comando `wifi`): la parte del WiFi
+  que no depende del chipset, en `kernel-rust/src/wifi80211.rs`,
+  Rust `no_std` y cero crates: tramas de gestión
+  (beacon/probe/auth/asociación), IE RSN con clasificación
+  abierta/WPA2/WPA3/transición/OWE, escaneo pasivo/activo y
+  estación como máquinas de estados, apretón WPA2-PSK de 4 vías
+  completo y criptografía propia verificada contra vectores
+  públicos (SHA-1/256, HMAC, PBKDF2/PMK, PRF/PTK, AES-128, key
+  wrap, CCMP). Pruebas: `cargo test` en `pruebas/wifi80211-host/`
+  y autoprueba con AP simulado en QEMU. Límite honesto: sin
+  driver de chipset todavía no hay WiFi real en el kernel propio
+  y WPA3-SAE está detectado y declarado no implementado (la
+  estación se niega ante SAE puro); diseño y contrato con los
+  drivers en `docs/WIFI-PILA-80211-M444.md`.
 - **Escritura FAT acotada con diario simple** (M-442, marcador
   `CHASEOS_RUST_FAT_WRITE_OK`, comando `fatw`): primera escritura
   sobre virtio-blk legacy, deliberadamente mínima — un archivo

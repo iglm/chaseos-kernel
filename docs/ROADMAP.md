@@ -247,6 +247,16 @@ aplique, prueba en hardware real declarada como tal.
    USB HID, abstracción de enlace para DHCP/TCP sobre e1000,
    escritura NVMe/AHCI con diario, planificación en AP y
    Wi-Fi chip por chip.
+6c. 🟡 M-444 carril 1 (2026-12-24): pila 802.11 común en
+   `kernel-rust/src/wifi80211.rs` (gestión, RSN, escaneo
+   pasivo/activo, estación, apretón WPA2-PSK de 4 vías, CCMP y
+   criptografía propia verificada contra vectores), probada en
+   host (`pruebas/wifi80211-host/`, 10 pruebas) y en QEMU con AP
+   simulado (`CHASEOS_RUST_WIFI80211_OK`, comando `wifi`). Sin
+   driver de chipset todavía: no hay WiFi real en el kernel
+   propio y WPA3-SAE queda detectado y declarado no
+   implementado. Detalle y contrato con drivers en
+   `docs/WIFI-PILA-80211-M444.md`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

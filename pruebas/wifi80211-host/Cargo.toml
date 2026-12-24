@@ -1,0 +1,8 @@
+[package]
+name = "wifi80211-host"
+version = "0.1.0"
+edition = "2021"
+description = "Pruebas de host de la pila 802.11 de ChaseOS (M-444): incluye el mismo archivo del kernel, cero crates"
+license = "MIT"
+
+[dependencies]
