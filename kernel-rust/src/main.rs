@@ -99,7 +99,12 @@
 //! mas un punto por cada 40 ticks de espera, con tope 4; el
 //! quantum usa la efectiva y la espera se reinicia al entrar,
 //! asi quien lleva mucho esperando no queda relegado siempre
-//! tras una prioridad base mayor.
+//! tras una prioridad base mayor, y ticks de CPU propios
+//! (etapa 12r, M-436): cada tick APIC que interrumpe a anillo 3
+//! suma a la ficha del proceso corriente y la llamada 11 se
+//! los devuelve al propio proceso (desde anillo 0 devuelve 0,
+//! el nucleo no es un proceso); dormir con hlt en anillo 0 no
+//! suma, porque no es CPU del programa.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -1745,7 +1750,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0011;
+const SYSCALL_VERSION: u64 = 0x000C_0012;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1780,6 +1785,11 @@ static PROC_YIELDS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC
 // hasta 4; la llamada 10 la consulta/ajusta y la ronda la
 // copia a SCHED_PRIO para el quantum ponderado (12o).
 static PROC_PRIO: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
+// Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
+// APIC suma solo si interrumpio a anillo 3; la llamada 11 los
+// devuelve al proceso que llama.
+static PROC_CPU_TICKS: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
 // con pagina de datos/pila propia cada uno y pila de nucleo
@@ -1950,6 +1960,7 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_CALLS[slot].store(0, Ordering::Relaxed);
     PROC_YIELDS[slot].store(0, Ordering::Relaxed);
     PROC_PRIO[slot].store(1, Ordering::Relaxed);
+    PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     pid
 }
 
@@ -2234,6 +2245,22 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 arg1
             }
         }
+        // 11 ticks CPU propios (etapa 12r, M-436): devuelve los
+        // ticks APIC que interrumpieron a este proceso en
+        // anillo 3. Desde anillo 0 devuelve 0: el nucleo no es
+        // un proceso y no se inventa una cuenta para el.
+        11 => {
+            if caller_cs & 3 != 3 {
+                0
+            } else {
+                let pid = CURRENT_PID.load(Ordering::Relaxed);
+                if pid == 0 {
+                    (-3i64) as u64
+                } else {
+                    PROC_CPU_TICKS[proc_slot(pid)].load(Ordering::Relaxed)
+                }
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -2398,6 +2425,11 @@ unsafe fn report_syscall() {
     print("syscall prioridad ajustar desde anillo 0 devolvio ");
     print_i64(kernel_prio_set as i64);
     print("\n");
+    // Etapa 12r (M-436): ticks CPU desde anillo 0 devuelve 0.
+    let kernel_cpu = syscall(11, 0, 0);
+    print("syscall ticks cpu desde anillo 0 devolvio ");
+    print_u64(kernel_cpu);
+    print("\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -2422,7 +2454,8 @@ unsafe fn report_syscall() {
         && kernel_yield == 0
         && kernel_prio == 0
         && kernel_prio_set as i64 == -22
-        && after == before + 15
+        && kernel_cpu == 0
+        && after == before + 16
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -2483,7 +2516,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0011",
+    "cmp rax, 0x000c0012",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2646,6 +2679,34 @@ global_asm!(
     "int 0x80",
     "cmp rax, -22",
     "jne 3f",
+    // Etapa 12r (M-436): ticks CPU propios con la llamada 11.
+    // Se guarda la primera lectura en datos+32, se queman 30
+    // ticks sondeando la llamada 2 sin ceder ni dormir, y la
+    // segunda lectura debe haber crecido entre 10 y 40: si la
+    // cuenta no sumara en anillo 3, o sumara el dormir, la
+    // salida 42 no llega.
+    "mov rax, 11",
+    "int 0x80",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov [rcx + 4128], rax",
+    "mov rax, 2",
+    "int 0x80",
+    "lea r8, [rax + 30]",
+    "4:",
+    "mov rax, 2",
+    "int 0x80",
+    "cmp rax, r8",
+    "jb 4b",
+    "mov rax, 11",
+    "int 0x80",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "sub rax, [rcx + 4128]",
+    "cmp rax, 10",
+    "jb 3f",
+    "cmp rax, 40",
+    "ja 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -3580,7 +3641,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 24 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after >= before + 27 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -3689,12 +3750,13 @@ unsafe fn report_user() {
     }
     // Etapa 12h (M-425): la tabla debe contar los tres
     // procesos con pids crecientes sin reusar, todos
-    // terminados, salidas 42/139/132 y llamadas 24/0/0 (los
-    // que murieron por excepcion no alcanzaron a llamar).
+    // terminados y salidas 42/139/132; el normal llama al
+    // menos 27 veces (etapa 12r sondea ticks, numero
+    // variable) y los que murieron por excepcion, 0.
     print("usuario tabla de procesos (pid estado salida llamadas):\n");
     let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
     for (pid, want_exit, want_calls) in
-        [(pid_normal, 42u64, 24u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+        [(pid_normal, 42u64, 27u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
     {
         match proc_info(pid) {
             Some((state, exit, calls)) => {
@@ -3707,7 +3769,8 @@ unsafe fn report_user() {
                 print(" llamadas ");
                 print_u64(calls);
                 print("\n");
-                if state != 2 || exit != want_exit || calls != want_calls {
+                if state != 2 || exit != want_exit || calls < want_calls
+                    || (want_calls == 0 && calls != 0) {
                     pid_ok = false;
                 }
             }
@@ -3808,6 +3871,21 @@ unsafe fn report_user() {
     } else {
         print("usuario prioridad: la llamada 10 no verifico, sin OK\n");
     }
+    // Etapa 12r (M-436): la ficha del programa normal guarda
+    // sus ticks de CPU de anillo 3; el propio programa ya
+    // exigio por la llamada 11 un crecimiento de 10 a 40
+    // quemando 30 ticks, o habria salido 99.
+    let cpu_normal = PROC_CPU_TICKS[proc_slot(pid_normal)].load(Ordering::Relaxed);
+    print("usuario ticks cpu pid ");
+    print_u64(pid_normal);
+    print(" ticks ");
+    print_u64(cpu_normal);
+    print(" (contados en anillo 3, llamada 11)\n");
+    if cpu_normal >= 10 && prio_normal == 3 {
+        serial_write("CHASEOS_RUST_USER_CPU_TICKS_OK\n");
+    } else {
+        print("usuario ticks cpu: la llamada 11 no verifico, sin OK\n");
+    }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
     // Etapa 12m (M-431): preempcion por tick sin ceder.
@@ -3866,6 +3944,15 @@ extern "C" fn chase_apic_timer_handler(caller_cs: u64) {
         // listo (3); si no hay otro listo, solo se renueva el
         // quantum. Interrupciones en anillo 0 nunca preemptan:
         // el nucleo no se cambia a si mismo.
+        // Etapa 12r: tick que interrumpe a anillo 3 suma a la
+        // ficha del proceso corriente, haya ronda o no; es la
+        // cuenta que la llamada 11 devuelve al propio proceso.
+        if caller_cs & 3 == 3 {
+            let pid = CURRENT_PID.load(Ordering::Relaxed);
+            if pid != 0 {
+                PROC_CPU_TICKS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Etapa 12o: contar el tick de CPU del proceso
         // corriente para verificar la ponderacion con datos.
         if caller_cs & 3 == 3

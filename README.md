@@ -455,9 +455,24 @@ con auxiliares según el equipo.
   huecos, sin colas por nivel ni mapa propio por proceso;
   sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
   siendo el usable.
+- **Ticks de CPU propios** (etapa 12r, M-436, marcador
+  `CHASEOS_RUST_USER_CPU_TICKS_OK`): cada tick del temporizador
+  APIC que interrumpe a un proceso en anillo 3 suma a su ficha,
+  y la llamada `11` le devuelve su cuenta al propio proceso;
+  desde anillo 0 devuelve `0`, porque el núcleo no es un
+  proceso. Dormir con `hlt` dentro de una llamada no suma: no
+  es CPU del programa. El programa de usuario lee su cuenta,
+  quema 30 ticks sondeando sin ceder ni dormir y exige que la
+  segunda lectura haya crecido entre 10 y 40 (medido en QEMU:
+  31 y 30 ticks en las dos corridas del comando `usuario`),
+  versión `0x000C0012`. Límite honesto: cuenta ticks de reloj
+  interrumpidos en anillo 3, no ciclos exactos, y solo la
+  cuenta propia, sin consultar la de otro proceso todavía;
+  sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
+  siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12q-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12r-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -503,7 +518,8 @@ la llamada 8, cesión de CPU por la llamada 9 y cola de
 listos en ronda de hasta tres procesos con preempción por
 quantum ponderado por prioridad efectiva con envejecimiento
 por espera, ajustable por el propio proceso con la llamada
-10 (etapas 12l, 12m, 12n, 12o, 12p y 12q), pero sin colas por
+10 y con ticks de CPU propios consultables por la llamada 11
+(etapas 12l, 12m, 12n, 12o, 12p, 12q y 12r), pero sin colas por
 nivel ni mapa propio
 completo por proceso
 todavía: el
