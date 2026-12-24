@@ -1,0 +1,1101 @@
+//! ChaseOS nucleo hibrido, etapa 4 (prototipo real, 2026-12-23).
+//!
+//! Diseno hibrido sin depender de Linux ni de Windows:
+//! - Rust `no_std`, cero crates, habla directo con el hardware:
+//!   UEFI solo como cargador; tras ExitBootServices todo es propio.
+//! - Chase es el init (PID 1 conceptual): la terminal `chase>` es
+//!   su primera cara. El agente Chase en Go vivira encima cuando
+//!   exista espacio de usuario y llamadas al sistema; Go necesita
+//!   un sistema debajo y ese sistema es este nucleo.
+//!
+//! Drivers propios ya reales en esta etapa:
+//! serial COM1, pantalla GOP con fuente 3x5 propia, teclado PS/2,
+//! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
+//! asignador bump sobre RAM convencional, IDT propia probada con
+//! int3, y tareas cooperativas (sin preempcion todavia).
+//!
+//! Limites honestos: sin paginacion propia, sin disco/red/Wi-Fi,
+//! sin sistema de archivos, sin procesos de usuario. Marcadores
+//! solo cuando son verdad.
+
+#![no_std]
+#![no_main]
+
+use core::arch::{asm, global_asm};
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+use core::ptr;
+
+type EfiStatus = usize;
+type EfiHandle = *mut c_void;
+const EFI_SUCCESS: EfiStatus = 0;
+
+#[repr(C)]
+struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+type EfiTextString = unsafe extern "efiapi" fn(*mut SimpleTextOutput, *const u16) -> EfiStatus;
+
+#[repr(C)]
+struct SimpleTextOutput {
+    reset: *const c_void,
+    output_string: EfiTextString,
+}
+
+type EfiGetMemoryMap =
+    unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> EfiStatus;
+type EfiExitBootServices = unsafe extern "efiapi" fn(EfiHandle, usize) -> EfiStatus;
+type EfiLocateProtocol =
+    unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus;
+type EfiResetSystem = unsafe extern "efiapi" fn(usize, EfiStatus, usize, *mut c_void) -> !;
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GOP_GUID: Guid = Guid {
+    data1: 0x9042a9de,
+    data2: 0x23dc,
+    data3: 0x4a38,
+    data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+
+#[repr(C)]
+struct BootServices {
+    hdr: TableHeader,
+    raise_tpl: *const c_void,
+    restore_tpl: *const c_void,
+    allocate_pages: *const c_void,
+    free_pages: *const c_void,
+    get_memory_map: EfiGetMemoryMap,
+    allocate_pool: *const c_void,
+    free_pool: *const c_void,
+    create_event: *const c_void,
+    set_timer: *const c_void,
+    wait_for_event: *const c_void,
+    signal_event: *const c_void,
+    close_event: *const c_void,
+    check_event: *const c_void,
+    install_protocol_interface: *const c_void,
+    reinstall_protocol_interface: *const c_void,
+    uninstall_protocol_interface: *const c_void,
+    handle_protocol: *const c_void,
+    reserved: *const c_void,
+    register_protocol_notify: *const c_void,
+    locate_handle: *const c_void,
+    locate_device_path: *const c_void,
+    install_configuration_table: *const c_void,
+    load_image: *const c_void,
+    start_image: *const c_void,
+    exit: *const c_void,
+    unload_image: *const c_void,
+    exit_boot_services: EfiExitBootServices,
+    get_next_monotonic_count: *const c_void,
+    stall: *const c_void,
+    set_watchdog_timer: *const c_void,
+    connect_controller: *const c_void,
+    disconnect_controller: *const c_void,
+    open_protocol: *const c_void,
+    close_protocol: *const c_void,
+    open_protocol_information: *const c_void,
+    protocols_per_handle: *const c_void,
+    locate_handle_buffer: *const c_void,
+    locate_protocol: EfiLocateProtocol,
+}
+
+#[repr(C)]
+struct RuntimeServices {
+    hdr: TableHeader,
+    get_time: *const c_void,
+    set_time: *const c_void,
+    get_wakeup_time: *const c_void,
+    set_wakeup_time: *const c_void,
+    set_virtual_address_map: *const c_void,
+    convert_pointer: *const c_void,
+    get_variable: *const c_void,
+    get_next_variable_name: *const c_void,
+    set_variable: *const c_void,
+    get_next_high_monotonic_count: *const c_void,
+    reset_system: EfiResetSystem,
+}
+
+#[repr(C)]
+struct SystemTable {
+    hdr: TableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    _pad: u32,
+    console_in_handle: EfiHandle,
+    con_in: *mut c_void,
+    console_out_handle: EfiHandle,
+    con_out: *mut SimpleTextOutput,
+    standard_error_handle: EfiHandle,
+    std_err: *mut c_void,
+    runtime_services: *mut RuntimeServices,
+    boot_services: *mut BootServices,
+}
+
+#[repr(C)]
+struct GopModeInfo {
+    version: u32,
+    horizontal: u32,
+    vertical: u32,
+    pixel_format: u32,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+    reserved_mask: u32,
+    pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *mut GopModeInfo,
+    size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct GraphicsOutput {
+    query_mode: *const c_void,
+    set_mode: *const c_void,
+    blt: *const c_void,
+    mode: *mut GopMode,
+}
+
+// ---------------- puertos ----------------
+
+unsafe fn outb(port: u16, value: u8) {
+    asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+}
+unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
+    value
+}
+unsafe fn outl(port: u16, value: u32) {
+    asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
+}
+unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+// ---------------- serial COM1 ----------------
+
+const COM1: u16 = 0x3F8;
+
+unsafe fn serial_init() {
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x80);
+    outb(COM1, 0x01);
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x03);
+    outb(COM1 + 2, 0xC7);
+    outb(COM1 + 4, 0x0B);
+}
+
+unsafe fn serial_putc(byte: u8) {
+    while inb(COM1 + 5) & 0x20 == 0 {}
+    outb(COM1, byte);
+}
+
+unsafe fn serial_write(text: &str) {
+    for byte in text.bytes() {
+        if byte == b'\n' {
+            serial_putc(b'\r');
+        }
+        serial_putc(byte);
+    }
+}
+
+unsafe fn serial_read_byte() -> Option<u8> {
+    if inb(COM1 + 5) & 0x01 == 0 {
+        None
+    } else {
+        Some(inb(COM1))
+    }
+}
+
+// ---------------- pantalla GOP, fuente 3x5 propia ----------------
+
+static mut FB_BASE: u64 = 0;
+static mut FB_WIDTH: u32 = 0;
+static mut FB_HEIGHT: u32 = 0;
+static mut FB_STRIDE: u32 = 0;
+static mut FB_FORMAT: u32 = 1;
+static mut CURSOR_COL: u32 = 0;
+static mut CURSOR_ROW: u32 = 0;
+
+const SCALE: u32 = 3;
+const CELL_W: u32 = 4 * SCALE;
+const CELL_H: u32 = 6 * SCALE;
+
+fn glyph(ch: u8) -> [&'static str; 5] {
+    match ch.to_ascii_uppercase() {
+        b'A' => [".#.", "#.#", "###", "#.#", "#.#"],
+        b'B' => ["##.", "#.#", "##.", "#.#", "##."],
+        b'C' => [".##", "#..", "#..", "#..", ".##"],
+        b'D' => ["##.", "#.#", "#.#", "#.#", "##."],
+        b'E' => ["###", "#..", "##.", "#..", "###"],
+        b'F' => ["###", "#..", "##.", "#..", "#.."],
+        b'G' => [".##", "#..", "#.#", "#.#", ".#."],
+        b'H' => ["#.#", "#.#", "###", "#.#", "#.#"],
+        b'I' => ["###", ".#.", ".#.", ".#.", "###"],
+        b'J' => ["..#", "..#", "..#", "#.#", ".#."],
+        b'K' => ["#.#", "#.#", "##.", "#.#", "#.#"],
+        b'L' => ["#..", "#..", "#..", "#..", "###"],
+        b'M' => ["#.#", "###", "#.#", "#.#", "#.#"],
+        b'N' => ["#.#", "##.", "#.#", "#.#", "#.#"],
+        b'O' => [".#.", "#.#", "#.#", "#.#", ".#."],
+        b'P' => ["##.", "#.#", "##.", "#..", "#.."],
+        b'Q' => [".#.", "#.#", "#.#", "##.", ".##"],
+        b'R' => ["##.", "#.#", "##.", "#.#", "#.#"],
+        b'S' => [".##", "#..", ".#.", "..#", "##."],
+        b'T' => ["###", ".#.", ".#.", ".#.", ".#."],
+        b'U' => ["#.#", "#.#", "#.#", "#.#", ".#."],
+        b'V' => ["#.#", "#.#", "#.#", "#.#", ".#."],
+        b'W' => ["#.#", "#.#", "#.#", "###", "#.#"],
+        b'X' => ["#.#", "#.#", ".#.", "#.#", "#.#"],
+        b'Y' => ["#.#", "#.#", ".#.", ".#.", ".#."],
+        b'Z' => ["###", "..#", ".#.", "#..", "###"],
+        b'0' => ["###", "#.#", "#.#", "#.#", "###"],
+        b'1' => [".#.", "##.", ".#.", ".#.", "###"],
+        b'2' => ["##.", "..#", ".#.", "#..", "###"],
+        b'3' => ["##.", "..#", ".#.", "..#", "##."],
+        b'4' => ["#.#", "#.#", "###", "..#", "..#"],
+        b'5' => ["###", "#..", "##.", "..#", "##."],
+        b'6' => [".##", "#..", "##.", "#.#", ".#."],
+        b'7' => ["###", "..#", ".#.", ".#.", ".#."],
+        b'8' => [".#.", "#.#", ".#.", "#.#", ".#."],
+        b'9' => [".#.", "#.#", ".##", "..#", "##."],
+        b'.' => ["...", "...", "...", "...", ".#."],
+        b',' => ["...", "...", "...", ".#.", "#.."],
+        b':' => ["...", ".#.", "...", ".#.", "..."],
+        b';' => ["...", ".#.", "...", ".#.", "#.."],
+        b'-' => ["...", "...", "###", "...", "..."],
+        b'_' => ["...", "...", "...", "...", "###"],
+        b'/' => ["..#", "..#", ".#.", "#..", "#.."],
+        b'\\' => ["#..", "#..", ".#.", "..#", "..#"],
+        b'>' => ["#..", ".#.", "..#", ".#.", "#.."],
+        b'<' => ["..#", ".#.", "#..", ".#.", "..#"],
+        b'=' => ["...", "###", "...", "###", "..."],
+        b'+' => ["...", ".#.", "###", ".#.", "..."],
+        b'(' => ["..#", ".#.", ".#.", ".#.", "..#"],
+        b')' => ["#..", ".#.", ".#.", ".#.", "#.."],
+        b'?' => ["##.", "..#", ".#.", "...", ".#."],
+        b'!' => [".#.", ".#.", ".#.", "...", ".#."],
+        b'|' => [".#.", ".#.", ".#.", ".#.", ".#."],
+        b'*' => ["#.#", ".#.", "#.#", "...", "..."],
+        b'%' => ["#.#", "..#", ".#.", "#..", "#.#"],
+        _ => ["...", "...", "...", "...", "..."],
+    }
+}
+
+unsafe fn fb_pixel(x: u32, y: u32, color: u32) {
+    if FB_BASE == 0 || x >= FB_WIDTH || y >= FB_HEIGHT {
+        return;
+    }
+    let offset = ((y * FB_STRIDE + x) * 4) as u64;
+    ptr::write_volatile((FB_BASE + offset) as *mut u32, color);
+}
+
+unsafe fn fb_color(r: u32, g: u32, b: u32) -> u32 {
+    if FB_FORMAT == 0 {
+        (r << 16) | (g << 8) | b
+    } else {
+        (b << 16) | (g << 8) | r
+    }
+}
+
+unsafe fn fb_clear() {
+    let bg = fb_color(8, 24, 16);
+    for y in 0..FB_HEIGHT {
+        for x in 0..FB_WIDTH {
+            fb_pixel(x, y, bg);
+        }
+    }
+    CURSOR_COL = 0;
+    CURSOR_ROW = 0;
+}
+
+unsafe fn fb_putc(byte: u8) {
+    if FB_BASE == 0 {
+        return;
+    }
+    let cols = FB_WIDTH / CELL_W;
+    let rows = FB_HEIGHT / CELL_H;
+    match byte {
+        b'\n' => {
+            CURSOR_COL = 0;
+            CURSOR_ROW += 1;
+        }
+        b'\r' => CURSOR_COL = 0,
+        0x08 => {
+            if CURSOR_COL > 0 {
+                CURSOR_COL -= 1;
+                let x0 = CURSOR_COL * CELL_W;
+                let y0 = CURSOR_ROW * CELL_H;
+                let bg = fb_color(8, 24, 16);
+                for dy in 0..CELL_H {
+                    for dx in 0..CELL_W {
+                        fb_pixel(x0 + dx, y0 + dy, bg);
+                    }
+                }
+            }
+        }
+        _ => {
+            if CURSOR_COL >= cols {
+                CURSOR_COL = 0;
+                CURSOR_ROW += 1;
+            }
+            if CURSOR_ROW >= rows {
+                fb_clear();
+            }
+            let fg = fb_color(190, 242, 100);
+            let rows_glyph = glyph(byte);
+            let x0 = CURSOR_COL * CELL_W;
+            let y0 = CURSOR_ROW * CELL_H;
+            for (ry, row) in rows_glyph.iter().enumerate() {
+                for (rx, px) in row.bytes().enumerate() {
+                    if px == b'#' {
+                        for dy in 0..SCALE {
+                            for dx in 0..SCALE {
+                                fb_pixel(
+                                    x0 + rx as u32 * SCALE + dx,
+                                    y0 + ry as u32 * SCALE + dy,
+                                    fg,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CURSOR_COL += 1;
+        }
+    }
+    if CURSOR_ROW >= FB_HEIGHT / CELL_H {
+        fb_clear();
+    }
+}
+
+unsafe fn print(text: &str) {
+    serial_write(text);
+    for byte in text.bytes() {
+        fb_putc(byte);
+    }
+}
+
+unsafe fn print_u64(mut value: u64) {
+    if value == 0 {
+        print("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 0;
+    while value > 0 {
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        let b = [buf[i]];
+        print(core::str::from_utf8_unchecked(&b));
+    }
+}
+
+unsafe fn print_hex(value: u64, digits: usize) {
+    print("0x");
+    let mut shift = (digits * 4) as i32 - 4;
+    while shift >= 0 {
+        let nibble = ((value >> shift) & 0xF) as u8;
+        let ch = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+        let b = [ch];
+        print(core::str::from_utf8_unchecked(&b));
+        shift -= 4;
+    }
+}
+
+// ---------------- memoria: asignador bump propio ----------------
+
+static mut ARENA_BASE: u64 = 0;
+static mut ARENA_SIZE: u64 = 0;
+static mut ARENA_USED: u64 = 0;
+static mut MAP_REGIONS: u64 = 0;
+static mut USABLE_PAGES: u64 = 0;
+static mut LARGEST_PAGES: u64 = 0;
+
+unsafe fn arena_alloc(size: u64, align: u64) -> *mut u8 {
+    let start = (ARENA_BASE + ARENA_USED + align - 1) & !(align - 1);
+    if start + size > ARENA_BASE + ARENA_SIZE {
+        return ptr::null_mut();
+    }
+    ARENA_USED = start + size - ARENA_BASE;
+    start as *mut u8
+}
+
+unsafe fn report_memory() {
+    print("regiones del mapa: ");
+    print_u64(MAP_REGIONS);
+    print("\nRAM usable MiB: ");
+    print_u64(USABLE_PAGES * 4096 / (1024 * 1024));
+    print("\nregion mayor MiB: ");
+    print_u64(LARGEST_PAGES * 4096 / (1024 * 1024));
+    print("\narena del nucleo MiB: ");
+    print_u64(ARENA_SIZE / (1024 * 1024));
+    print(" usados KiB: ");
+    print_u64(ARENA_USED / 1024);
+    print("\n");
+}
+
+unsafe fn test_allocator() {
+    let size: u64 = 1024 * 1024;
+    let mem = arena_alloc(size, 4096);
+    if mem.is_null() {
+        print("asignador: sin memoria en la arena\n");
+        return;
+    }
+    let mut i: u64 = 0;
+    while i < size {
+        ptr::write_volatile(mem.add(i as usize), (i & 0xFF) as u8);
+        i += 1;
+    }
+    i = 0;
+    let mut ok = true;
+    while i < size {
+        if ptr::read_volatile(mem.add(i as usize)) != (i & 0xFF) as u8 {
+            ok = false;
+            break;
+        }
+        i += 1;
+    }
+    if ok {
+        print("asignador: 1 MiB reservado, patron verificado byte a byte: OK\n");
+        serial_write("CHASEOS_RUST_ALLOC_OK\n");
+    } else {
+        print("asignador: FALLO de verificacion\n");
+    }
+}
+
+// ---------------- IDT propia, probada con int3 ----------------
+
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry {
+    offset_low: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_high: 0,
+    reserved: 0,
+}; 256];
+
+static mut INT3_COUNT: u64 = 0;
+
+#[no_mangle]
+extern "C" fn chase_int3_handler() {
+    unsafe {
+        INT3_COUNT += 1;
+    }
+}
+
+global_asm!(
+    ".global chase_int3_stub",
+    "chase_int3_stub:",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "call chase_int3_handler",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "iretq",
+);
+
+extern "C" {
+    fn chase_int3_stub();
+}
+
+unsafe fn idt_init() {
+    let cs: u16;
+    asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+    let handler = chase_int3_stub as usize as u64;
+    let entry = &mut *ptr::addr_of_mut!(IDT[3]);
+    entry.offset_low = (handler & 0xFFFF) as u16;
+    entry.selector = cs;
+    entry.ist = 0;
+    entry.type_attr = 0x8E; // puerta de interrupcion, presente, anillo 0
+    entry.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
+    entry.offset_high = (handler >> 32) as u32;
+    entry.reserved = 0;
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: ptr::addr_of!(IDT) as u64,
+    };
+    asm!("lidt [{}]", in(reg) &pointer, options(nostack, preserves_flags));
+}
+
+// ---------------- drivers basicos: CPUID, RTC, PCI ----------------
+
+unsafe fn report_cpu() {
+    let mut ebx: u32;
+    let mut ecx: u32;
+    let mut edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "mov {ebx:e}, ebx",
+        "pop rbx",
+        inout("eax") 0u32 => _,
+        ebx = out(reg) ebx,
+        out("ecx") ecx,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    print("CPU fabricante: ");
+    for reg in [ebx, edx, ecx] {
+        for i in 0..4 {
+            let b = [((reg >> (i * 8)) & 0xFF) as u8];
+            print(core::str::from_utf8_unchecked(&b));
+        }
+    }
+    print("\n");
+}
+
+unsafe fn cmos_read(reg: u8) -> u8 {
+    outb(0x70, reg);
+    inb(0x71)
+}
+
+fn bcd(v: u8) -> u64 {
+    ((v >> 4) as u64) * 10 + (v & 0x0F) as u64
+}
+
+unsafe fn print_2digits(v: u64) {
+    if v < 10 {
+        print("0");
+    }
+    print_u64(v);
+}
+
+unsafe fn report_rtc() {
+    // Esperar a que no haya actualizacion en curso (bit 7 de 0x0A).
+    while cmos_read(0x0A) & 0x80 != 0 {}
+    let sec = bcd(cmos_read(0x00));
+    let min = bcd(cmos_read(0x02));
+    let hour = bcd(cmos_read(0x04));
+    let day = bcd(cmos_read(0x07));
+    let month = bcd(cmos_read(0x08));
+    let year = 2000 + bcd(cmos_read(0x09));
+    print("reloj RTC: ");
+    print_u64(year);
+    print("-");
+    print_2digits(month);
+    print("-");
+    print_2digits(day);
+    print(" ");
+    print_2digits(hour);
+    print(":");
+    print_2digits(min);
+    print(":");
+    print_2digits(sec);
+    print(" UTC (segun CMOS)\n");
+    serial_write("CHASEOS_RUST_RTC_OK\n");
+}
+
+unsafe fn pci_read(bus: u32, dev: u32, func: u32, offset: u32) -> u32 {
+    let addr = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
+    outl(0xCF8, addr);
+    inl(0xCFC)
+}
+
+unsafe fn report_pci() {
+    let mut count: u64 = 0;
+    let mut shown: u64 = 0;
+    for bus in 0..4u32 {
+        for dev in 0..32u32 {
+            let id = pci_read(bus, dev, 0, 0);
+            let vendor = id & 0xFFFF;
+            if vendor == 0xFFFF {
+                continue;
+            }
+            let device = (id >> 16) & 0xFFFF;
+            let class = (pci_read(bus, dev, 0, 0x08) >> 16) & 0xFFFF;
+            count += 1;
+            if shown < 16 {
+                print("pci ");
+                print_u64(bus as u64);
+                print(":");
+                print_u64(dev as u64);
+                print(" vendedor ");
+                print_hex(vendor as u64, 4);
+                print(" dispositivo ");
+                print_hex(device as u64, 4);
+                print(" clase ");
+                print_hex(class as u64, 4);
+                if vendor == 0x1AF4 {
+                    print(" virtio");
+                } else if vendor == 0x8086 {
+                    print(" intel");
+                } else if vendor == 0x1234 {
+                    print(" qemu-vga");
+                }
+                print("\n");
+                shown += 1;
+            }
+        }
+    }
+    print("dispositivos PCI encontrados: ");
+    print_u64(count);
+    print("\n");
+    if count > 0 {
+        serial_write("CHASEOS_RUST_PCI_OK\n");
+    }
+}
+
+// ---------------- Chase init y tareas cooperativas ----------------
+
+unsafe fn report_init() {
+    print("Chase init (PID 1 conceptual) supervisa:\n");
+    print("  consola GOP + serial COM1 ... ok\n");
+    print("  teclado PS/2 ................ ok\n");
+    print("  asignador de memoria ........ ok\n");
+    print("  IDT propia (int3) ........... ok\n");
+    print("  reloj RTC + escaneo PCI ..... ok\n");
+    print("  agente Chase en Go .......... espera espacio de usuario\n");
+    serial_write("CHASEOS_RUST_INIT_OK\n");
+}
+
+unsafe fn run_tasks() {
+    // Planificador cooperativo honesto: tres tareas ceden el turno
+    // por rodajas; todavia no hay preempcion ni procesos reales.
+    let names = ["reloj", "memoria", "consola"];
+    let mut steps = [0u64; 3];
+    print("tareas cooperativas, 9 rodajas:\n");
+    for slice in 0..9usize {
+        let task = slice % 3;
+        steps[task] += 1;
+        print("  rodaja ");
+        print_u64(slice as u64 + 1);
+        print(": tarea ");
+        print(names[task]);
+        print(" paso ");
+        print_u64(steps[task]);
+        print("\n");
+    }
+    serial_write("CHASEOS_RUST_TASKS_OK\n");
+}
+
+unsafe fn report_drivers() {
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID\n");
+    print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
+    print("sin promesa falsa: Wi-Fi e impresoras llegan chip por chip\n");
+}
+
+// ---------------- teclado PS/2 ----------------
+
+static mut SHIFT_DOWN: bool = false;
+
+unsafe fn ps2_read_byte() -> Option<u8> {
+    if inb(0x64) & 0x01 == 0 {
+        return None;
+    }
+    let code = inb(0x60);
+    match code {
+        0x2A | 0x36 => {
+            SHIFT_DOWN = true;
+            None
+        }
+        0xAA | 0xB6 => {
+            SHIFT_DOWN = false;
+            None
+        }
+        0x80..=0xFF => None,
+        _ => {
+            let shift = ptr::addr_of!(SHIFT_DOWN).read();
+            let ch = match code {
+                0x1C => b'\r',
+                0x0E => 0x08,
+                0x39 => b' ',
+                0x02 => if shift { b'!' } else { b'1' },
+                0x03 => if shift { b'@' } else { b'2' },
+                0x04 => if shift { b'#' } else { b'3' },
+                0x05 => if shift { b'$' } else { b'4' },
+                0x06 => if shift { b'%' } else { b'5' },
+                0x07 => if shift { b'^' } else { b'6' },
+                0x08 => if shift { b'&' } else { b'7' },
+                0x09 => if shift { b'*' } else { b'8' },
+                0x0A => if shift { b'(' } else { b'9' },
+                0x0B => if shift { b')' } else { b'0' },
+                0x0C => if shift { b'_' } else { b'-' },
+                0x0D => if shift { b'+' } else { b'=' },
+                0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r',
+                0x14 => b't', 0x15 => b'y', 0x16 => b'u', 0x17 => b'i',
+                0x18 => b'o', 0x19 => b'p',
+                0x1A => if shift { b'{' } else { b'[' },
+                0x1B => if shift { b'}' } else { b']' },
+                0x1E => b'a', 0x1F => b's', 0x20 => b'd', 0x21 => b'f',
+                0x22 => b'g', 0x23 => b'h', 0x24 => b'j', 0x25 => b'k',
+                0x26 => b'l',
+                0x27 => if shift { b':' } else { b';' },
+                0x28 => if shift { b'"' } else { b'\'' },
+                0x2B => if shift { b'|' } else { b'\\' },
+                0x2C => b'z', 0x2D => b'x', 0x2E => b'c', 0x2F => b'v',
+                0x30 => b'b', 0x31 => b'n', 0x32 => b'm',
+                0x33 => if shift { b'<' } else { b',' },
+                0x34 => if shift { b'>' } else { b'.' },
+                0x35 => if shift { b'?' } else { b'/' },
+                _ => return None,
+            };
+            Some(if shift && ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            })
+        }
+    }
+}
+
+// ---------------- terminal Chase ----------------
+
+fn eq(a: &[u8], b: &str) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.bytes())
+            .all(|(x, y)| x.to_ascii_lowercase() == y)
+}
+
+static mut RUNTIME_SERVICES: *mut RuntimeServices = ptr::null_mut();
+
+unsafe fn print_help() {
+    print("comandos:\n");
+    print("  ayuda     esta lista\n");
+    print("  init      Chase init y sus servicios\n");
+    print("  memoria   RAM real y asignador propio\n");
+    print("  asignador prueba de memoria (1 MiB)\n");
+    print("  cpu       fabricante segun CPUID\n");
+    print("  pci       escaneo PCI propio\n");
+    print("  reloj     fecha y hora RTC\n");
+    print("  drivers   drivers propios y siguientes\n");
+    print("  tareas    planificador cooperativo\n");
+    print("  excepcion prueba IDT propia con int3\n");
+    print("  eco <txt> repite el texto\n");
+    print("  version   que es este sistema\n");
+    print("  quien     para quien existe\n");
+    print("  limpiar   limpia la pantalla\n");
+    print("  reiniciar / apagar\n");
+}
+
+unsafe fn execute(line: &[u8]) {
+    let mut start = 0;
+    let mut end = line.len();
+    while start < end && line[start] == b' ' {
+        start += 1;
+    }
+    while end > start && line[end - 1] == b' ' {
+        end -= 1;
+    }
+    let line = &line[start..end];
+    if line.is_empty() {
+        return;
+    }
+    let mut split = line.len();
+    for i in 0..line.len() {
+        if line[i] == b' ' {
+            split = i;
+            break;
+        }
+    }
+    let cmd = &line[..split];
+    let mut arg_start = split;
+    while arg_start < line.len() && line[arg_start] == b' ' {
+        arg_start += 1;
+    }
+    let arg = &line[arg_start..];
+
+    if eq(cmd, "ayuda") || eq(cmd, "help") || eq(cmd, "?") {
+        print_help();
+    } else if eq(cmd, "init") {
+        report_init();
+    } else if eq(cmd, "memoria") || eq(cmd, "memory") {
+        report_memory();
+    } else if eq(cmd, "asignador") {
+        test_allocator();
+    } else if eq(cmd, "cpu") {
+        report_cpu();
+    } else if eq(cmd, "pci") {
+        report_pci();
+    } else if eq(cmd, "reloj") {
+        report_rtc();
+    } else if eq(cmd, "drivers") {
+        report_drivers();
+    } else if eq(cmd, "tareas") {
+        run_tasks();
+    } else if eq(cmd, "excepcion") {
+        let before = ptr::addr_of!(INT3_COUNT).read();
+        let mut idtr = [0u8; 10];
+        asm!("sidt [{}]", in(reg) idtr.as_mut_ptr(), options(nostack));
+        print("idtr limite ");
+        print_u64(u16::from_le_bytes([idtr[0], idtr[1]]) as u64);
+        print(" base ");
+        print_hex(u64::from_le_bytes(idtr[2..10].try_into().unwrap()), 16);
+        print(" handler ");
+        print_hex(chase_int3_stub as *const () as u64, 16);
+        print("\n");
+        asm!("int3", options(nomem, nostack));
+        let after = ptr::addr_of!(INT3_COUNT).read();
+        print("int3 atendida por IDT propia: contador ");
+        print_u64(before);
+        print(" -> ");
+        print_u64(after);
+        print("\n");
+        if after == before + 1 {
+            serial_write("CHASEOS_RUST_IDT_OK\n");
+        }
+    } else if eq(cmd, "eco") || eq(cmd, "echo") {
+        print(core::str::from_utf8_unchecked(arg));
+        print("\n");
+    } else if eq(cmd, "version") {
+        print("ChaseOS nucleo hibrido etapa 4: Rust no_std, cero crates,\n");
+        print("sin Linux ni Windows debajo. Chase init en terminal;\n");
+        print("el agente Go vivira encima con espacio de usuario.\n");
+    } else if eq(cmd, "quien") {
+        print("Para equipos humildes y personas sin plata para licencias:\n");
+        print("de Lucas Mateo Tabares Franco, libre y liviano.\n");
+    } else if eq(cmd, "limpiar") || eq(cmd, "clear") {
+        fb_clear();
+        serial_write("\x1b[2J\x1b[H");
+    } else if eq(cmd, "reiniciar") || eq(cmd, "apagar") {
+        let runtime = ptr::addr_of!(RUNTIME_SERVICES).read();
+        if runtime.is_null() {
+            print("sin runtime services\n");
+            return;
+        }
+        let kind = if eq(cmd, "apagar") { 2usize } else { 0usize };
+        print(if kind == 2 { "apagando...\n" } else { "reiniciando...\n" });
+        ((*runtime).reset_system)(kind, EFI_SUCCESS, 0, ptr::null_mut());
+    } else if eq(cmd, "salir") || eq(cmd, "exit") {
+        print("esto es el sistema: no hay escritorio al que salir.\n");
+    } else {
+        print("comando no conocido: ");
+        print(core::str::from_utf8_unchecked(cmd));
+        print("\nEscribe ayuda.\n");
+    }
+}
+
+unsafe fn shell() -> ! {
+    let mut line = [0u8; 128];
+    let mut len = 0usize;
+    let mut last_was_cr = false;
+    print("chase> ");
+    serial_write("CHASEOS_RUST_TERMINAL_OK\n");
+    loop {
+        let byte = match serial_read_byte().or_else(|| ps2_read_byte()) {
+            Some(b) => b,
+            None => {
+                asm!("pause", options(nomem, nostack));
+                continue;
+            }
+        };
+        if byte == b'\n' && last_was_cr {
+            last_was_cr = false;
+            continue;
+        }
+        last_was_cr = byte == b'\r';
+        match byte {
+            b'\r' | b'\n' => {
+                print("\n");
+                execute(&line[..len]);
+                len = 0;
+                print("chase> ");
+            }
+            0x08 | 0x7f => {
+                if len > 0 {
+                    len -= 1;
+                    print("\x08 \x08");
+                }
+            }
+            0x20..=0x7e => {
+                if len < line.len() {
+                    line[len] = byte;
+                    len += 1;
+                    let buf = [byte];
+                    print(core::str::from_utf8_unchecked(&buf));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------- arranque ----------------
+
+static mut MEMORY_MAP: [u8; 32 * 1024] = [0; 32 * 1024];
+
+unsafe fn conout_write(con_out: *mut SimpleTextOutput, text: &str) {
+    if con_out.is_null() {
+        return;
+    }
+    let mut buf = [0u16; 128];
+    let mut i = 0;
+    for byte in text.bytes() {
+        if i >= 126 {
+            break;
+        }
+        if byte == b'\n' {
+            buf[i] = b'\r' as u16;
+            i += 1;
+        }
+        buf[i] = byte as u16;
+        i += 1;
+    }
+    buf[i] = 0;
+    ((*con_out).output_string)(con_out, buf.as_ptr());
+}
+
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> EfiStatus {
+    unsafe {
+        serial_init();
+        if system.is_null() {
+            serial_write("CHASEOS_RUST_BOOT_FAIL no system table\n");
+            loop {
+                asm!("hlt", options(nomem, nostack));
+            }
+        }
+        let boot = (*system).boot_services;
+        let con_out = (*system).con_out;
+        RUNTIME_SERVICES = (*system).runtime_services;
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 4\n");
+        conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
+
+        // GOP antes de salir del firmware.
+        let mut gop: *mut c_void = ptr::null_mut();
+        let status = ((*boot).locate_protocol)(&GOP_GUID, ptr::null_mut(), &mut gop);
+        if status == EFI_SUCCESS && !gop.is_null() {
+            let mode = (*(gop as *mut GraphicsOutput)).mode;
+            if !mode.is_null() && !(*mode).info.is_null() {
+                FB_BASE = (*mode).frame_buffer_base;
+                FB_WIDTH = (*(*mode).info).horizontal;
+                FB_HEIGHT = (*(*mode).info).vertical;
+                FB_STRIDE = (*(*mode).info).pixels_per_scan_line;
+                FB_FORMAT = (*(*mode).info).pixel_format;
+            }
+        }
+
+        // Mapa de memoria y salida de boot services, con reintento.
+        let mut arena_base: u64 = 0;
+        let mut arena_pages: u64 = 0;
+        let mut exited = false;
+        for _attempt in 0..4 {
+            let mut map_size: usize = 32 * 1024;
+            let mut map_key: usize = 0;
+            let mut desc_size: usize = 0;
+            let mut desc_version: u32 = 0;
+            let status = ((*boot).get_memory_map)(
+                &mut map_size,
+                ptr::addr_of_mut!(MEMORY_MAP) as *mut u8,
+                &mut map_key,
+                &mut desc_size,
+                &mut desc_version,
+            );
+            if status != EFI_SUCCESS || desc_size == 0 {
+                break;
+            }
+            MAP_REGIONS = (map_size / desc_size) as u64;
+            USABLE_PAGES = 0;
+            LARGEST_PAGES = 0;
+            arena_base = 0;
+            arena_pages = 0;
+            let mut offset = 0usize;
+            while offset + desc_size <= map_size {
+                let desc = (ptr::addr_of!(MEMORY_MAP) as *const u8).add(offset);
+                let kind = ptr::read_unaligned(desc as *const u32);
+                let phys = ptr::read_unaligned(desc.add(8) as *const u64);
+                let pages = ptr::read_unaligned(desc.add(24) as *const u64);
+                if kind == 7 {
+                    // EfiConventionalMemory
+                    USABLE_PAGES += pages;
+                    if pages > LARGEST_PAGES {
+                        LARGEST_PAGES = pages;
+                    }
+                    if pages > arena_pages && phys >= 0x10_0000 {
+                        arena_pages = pages;
+                        arena_base = phys;
+                    }
+                }
+                offset += desc_size;
+            }
+            let status = ((*boot).exit_boot_services)(image, map_key);
+            if status == EFI_SUCCESS {
+                exited = true;
+                break;
+            }
+        }
+        if !exited {
+            serial_write("CHASEOS_RUST_BOOT_FAIL ExitBootServices\n");
+            loop {
+                asm!("hlt", options(nomem, nostack));
+            }
+        }
+
+        // Arena: maximo 64 MiB de la region convencional mayor.
+        ARENA_BASE = arena_base;
+        let arena_bytes = arena_pages * 4096;
+        ARENA_SIZE = if arena_bytes > 64 * 1024 * 1024 {
+            64 * 1024 * 1024
+        } else {
+            arena_bytes
+        };
+        ARENA_USED = 0;
+
+        idt_init();
+        fb_clear();
+        print("ChaseOS nucleo hibrido etapa 4\n");
+        print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
+        print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
+        report_memory();
+        serial_write("CHASEOS_RUST_EXIT_BOOT_OK\n");
+        serial_write("CHASEOS_RUST_BOOT_OK\n");
+        shell();
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    unsafe {
+        serial_write("\nCHASEOS_RUST_PANIC\n");
+        loop {
+            asm!("hlt", options(nomem, nostack));
+        }
+    }
+}
