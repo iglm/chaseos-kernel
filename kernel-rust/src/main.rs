@@ -14377,11 +14377,43 @@ impl Xhci {
             let kind = (control >> 10) & 0x3F;
             let code = status >> 24;
             if kind == 34 {
-                print("xhci evento cambio de puerto ");
-                print_u64(param >> 24);
-                print(" codigo ");
-                print_u64(code as u64);
-                print("\n");
+                // M-466: con el estado persistente vivo (re-
+                // enumeracion del raton), el cambio se atiende
+                // por puerto igual que en el sondeo: retirar el
+                // raton lo apaga, reconectarlo marca pendiente
+                // y solo el puerto del teclado lo declara ido.
+                if USB_HID_ACTIVE {
+                    if !usb_handle_port_change((param >> 24) as u32) {
+                        USB_HID_PORT_GONE = true;
+                    }
+                } else {
+                    print("xhci evento cambio de puerto ");
+                    print_u64(param >> 24);
+                    print(" codigo ");
+                    print_u64(code as u64);
+                    print("\n");
+                }
+                continue;
+            }
+            if kind == 32
+                && USB_HID_ACTIVE
+                && USB_HID_PENDING
+                && param == USB_HID_PENDING_TRB
+            {
+                // M-466: informe del teclado durante la espera:
+                // diferido, no descartado (ver USB_HID_DEFERRED).
+                USB_HID_PENDING = false;
+                USB_HID_DEFERRED = true;
+                USB_HID_DEFERRED_CODE = code;
+                USB_HID_DEFERRED_RESIDUAL = status & 0x00FF_FFFF;
+                continue;
+            }
+            if kind == 32
+                && USB_MOUSE_ACTIVE
+                && USB_MOUSE_PENDING
+                && param == USB_MOUSE_PENDING_TRB
+            {
+                usb_mouse_handle(code, status & 0x00FF_FFFF);
                 continue;
             }
             if kind == want_type && (want_param == 0 || param == want_param) {
@@ -14623,6 +14655,40 @@ static mut USB_MOUSE_ERRORS: u64 = 0;
 // y el marcador exige teclas nuevas tras la desconexion.
 static mut USB_MOUSE_GONE: bool = false;
 static mut USB_MOUSE_KEYS_AT_GONE: u64 = 0;
+// M-466: reconexion en caliente del raton. Al volver CCS a su
+// puerto se marca pendiente y el sondeo de la terminal lo
+// re-enumera solo a el (ranura vieja liberada con Disable
+// Slot, DMA propios re-inicializados) sin re-enumerar el
+// teclado ni detener el controlador. Para eso queda
+// persistente el contexto xHCI minimo (anillo de comandos con
+// indice/ciclo, DCBAA, tamano de contexto, puertos/ranuras,
+// bufer de descriptores y DMA del raton). Los contadores del
+// raton son acumulativos entre reconexiones; las bases al
+// reconectar permiten exigir informes y teclas nuevos.
+static mut USB_MOUSE_REPLUG_PENDING: bool = false;
+static mut USB_MOUSE_REPLUGGING: bool = false;
+static mut USB_MOUSE_REPLUGS: u64 = 0;
+static mut USB_MOUSE_REPORTS_AT_REPLUG: u64 = 0;
+static mut USB_MOUSE_KEYS_AT_REPLUG: u64 = 0;
+static mut USB_MOUSE_DISABLE_OK: bool = false;
+static mut USB_XHCI_CMD_RING: *mut u8 = ptr::null_mut();
+static mut USB_XHCI_CMD_IDX: usize = 0;
+static mut USB_XHCI_CMD_CYCLE: u32 = 1;
+static mut USB_XHCI_DCBAA: *mut u8 = ptr::null_mut();
+static mut USB_XHCI_CTX_SIZE: u64 = 0;
+static mut USB_XHCI_MAX_PORTS: u32 = 0;
+static mut USB_XHCI_SLOTS_EN: u32 = 0;
+static mut USB_XHCI_BUFFER: *mut u8 = ptr::null_mut();
+static mut USB_MOUSE_EP0_RING: *mut u8 = ptr::null_mut();
+static mut USB_MOUSE_DEV_CTX: *mut u8 = ptr::null_mut();
+static mut USB_MOUSE_INPUT_CTX: *mut u8 = ptr::null_mut();
+// Informe del teclado que completa mientras se espera un
+// comando/transferencia de la re-enumeracion del raton: se
+// difiere (el bufer no se pisa hasta re-encolar) y se procesa
+// al terminar, para no perder la tecla ni dejar el TRB colgado.
+static mut USB_HID_DEFERRED: bool = false;
+static mut USB_HID_DEFERRED_CODE: u32 = 0;
+static mut USB_HID_DEFERRED_RESIDUAL: u32 = 0;
 static mut USB_HID_REPEAT_CODE: u8 = 0;
 static mut USB_HID_REPEAT_MODIFIERS: u8 = 0;
 static mut USB_HID_REPEAT_NEXT_TICK: u64 = 0;
@@ -14945,10 +15011,33 @@ unsafe fn usb_handle_port_change(port: u32) -> bool {
     if port == USB_MOUSE_PORT && USB_MOUSE_PORT != 0 {
         if portsc & 1 == 0 {
             usb_mouse_mark_gone();
+        } else if USB_MOUSE_GONE && !USB_MOUSE_REPLUGGING {
+            // M-466: CCS volvio al puerto del raton retirado:
+            // queda pendiente de re-enumeracion en el sondeo
+            // de la terminal (contexto seguro, no en la espera
+            // del SET_REPORT ni dentro del propio evento).
+            USB_MOUSE_REPLUG_PENDING = true;
+            print("\nusb raton reconectado en caliente: puerto ");
+            print_u64(port as u64);
+            print(" con CCS, re-enumerando solo el raton\n");
         }
         return true;
     }
     if USB_HID_PORT != 0 && port != USB_HID_PORT {
+        // M-466: con el raton retirado, un puerto nuevo con
+        // CCS es candidato a reconexion (en QEMU el raton
+        // nuevo puede caer en otro puerto raiz que el viejo,
+        // medido: salio del 6 y volvio por el 7). La
+        // re-enumeracion busca el segundo dispositivo y
+        // verifica que sea raton boot; si no lo es, lo
+        // declara y el raton sigue apagado.
+        if portsc & 1 != 0 && USB_MOUSE_GONE && !USB_MOUSE_REPLUGGING {
+            USB_MOUSE_REPLUG_PENDING = true;
+            print("\nusb raton reconectado en caliente: puerto ");
+            print_u64(port as u64);
+            print(" con CCS, re-enumerando solo el raton\n");
+            return true;
+        }
         print("\nusb: cambio en puerto ajeno ");
         print_u64(port as u64);
         print(", teclado y raton siguen\n");
@@ -15248,9 +15337,135 @@ unsafe fn usb_hid_repeat_check() {
 // decodifica por diferencia y se encola el siguiente TRB; un
 // error de transferencia o un cambio de puerto apaga el teclado
 // USB declarándolo una sola vez (retirado en caliente incluido).
+// Procesa un informe boot del teclado ya completado (el TRB
+// pendiente ya se marco consumido): decodifica por diferencia,
+// atiende locks con su SET_REPORT y encola el siguiente TRB.
+// Devuelve false si el teclado USB quedo apagado (informe malo
+// o cambio de puerto durante el SET_REPORT). M-466 lo extrae
+// del sondeo para procesar igual un informe diferido durante
+// la re-enumeracion del raton.
+unsafe fn usb_hid_process_report(code: u32, residual: u32) -> bool {
+    let got = 8u32.saturating_sub(residual);
+    if (code != 1 && code != 13) || got < 3 {
+        USB_HID_ERRORS += 1;
+        xhci_irq_disable();
+        USB_HID_ACTIVE = false;
+        print("\nusb hid: informe fallo codigo ");
+        print_u64(code as u64);
+        print(", teclado USB apagado; repite usb para re-enumerar\n");
+        print_prompt();
+        return false;
+    }
+    let modifiers = ptr::read_volatile(USB_HID_BUF);
+    let mut keys = [0u8; 6];
+    for i in 0..6 {
+        keys[i] = ptr::read_volatile(USB_HID_BUF.add(2 + i));
+    }
+    let prev = USB_HID_PREV;
+    let mut led_pending = false;
+    for &key in keys.iter() {
+        // 0 = hueco, 1 = rollover (demasiadas teclas): ninguno
+        // escribe. Solo teclas que no estaban en el informe
+        // anterior: mantener no repite, soltar no escribe.
+        if key <= 1 || prev.contains(&key) {
+            continue;
+        }
+        if key == 0x39 || key == 0x53 || key == 0x47 {
+            // M-453/M-455: caps/num/scroll lock alternan al
+            // pulsar (soltar no alterna, por la diferencia
+            // contra el anterior) y no escriben byte.
+            match key {
+                0x39 => {
+                    USB_HID_CAPS = !USB_HID_CAPS;
+                    USB_HID_CAPS_TOGGLES += 1;
+                }
+                0x53 => {
+                    USB_HID_NUM = !USB_HID_NUM;
+                    USB_HID_NUM_TOGGLES += 1;
+                }
+                _ => {
+                    USB_HID_SCROLL = !USB_HID_SCROLL;
+                    USB_HID_SCROLL_TOGGLES += 1;
+                    // M-456: al encender se anota el contador
+                    // de desplazamientos; al apagar, si hubo
+                    // lineas retenidas y el contador no se
+                    // movio, el congelamiento queda verificado
+                    // por el propio kernel, no solo declarado.
+                    if USB_HID_SCROLL {
+                        SCROLL_LOCK_SCROLL_AT_ON = SCROLL_COUNT;
+                        SCROLL_LOCK_HELD_AT_ON = SCROLL_LOCK_HELD_LINES;
+                    } else {
+                        // Primero el congelamiento (M-456),
+                        // medido antes de que la repeticion
+                        // desplace la pantalla.
+                        if SCROLL_LOCK_HELD_LINES >= SCROLL_LOCK_HELD_AT_ON + 2
+                            && SCROLL_COUNT == SCROLL_LOCK_SCROLL_AT_ON
+                        {
+                            SCROLL_LOCK_VERIFIED = true;
+                        }
+                        // M-459: repetir lo retenido.
+                        scroll_lock_replay();
+                    }
+                }
+            }
+            led_pending = true;
+            continue;
+        }
+        if let Some(byte) = usb_hid_translate(key, modifiers) {
+            usb_hid_queue_byte(byte);
+            // M-454: la ultima tecla nueva es el objetivo
+            // de repeticion; primera repeticion a los
+            // 500 ms si sigue mantenida.
+            USB_HID_REPEAT_CODE = key;
+            USB_HID_REPEAT_MODIFIERS = modifiers;
+            USB_HID_REPEAT_NEXT_TICK = APIC_TICKS
+                .load(Ordering::Relaxed)
+                + (dns_ticks_per_second() / 2).max(1);
+        }
+    }
+    USB_HID_PREV = keys;
+    // M-454: soltar la tecla objetivo apaga la repeticion;
+    // si sigue, los modificadores vigentes mandan (soltar
+    // shift con la letra mantenida baja la repeticion).
+    let repeat_code = USB_HID_REPEAT_CODE;
+    if repeat_code != 0 {
+        if keys.contains(&repeat_code) {
+            USB_HID_REPEAT_MODIFIERS = modifiers;
+        } else {
+            USB_HID_REPEAT_CODE = 0;
+        }
+    }
+    if led_pending {
+        // Antes de re-encolar el informe: ver usb_hid_set_led.
+        usb_hid_set_led();
+        if USB_HID_PORT_GONE {
+            USB_HID_PORT_GONE = false;
+            xhci_irq_disable();
+            USB_HID_ACTIVE = false;
+            print("\nusb hid: cambio de puerto durante SET_REPORT, teclado USB apagado; repite usb para re-enumerar\n");
+            print_prompt();
+            return false;
+        }
+    }
+    usb_hid_enqueue();
+    if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
+        xhci_w32(USB_HID_RUNTIME + 0x20, 0b10); // IE otra vez
+    }
+    true
+}
+
 unsafe fn usb_hid_poll() {
     if !USB_HID_ACTIVE {
         return;
+    }
+    // M-466: reconexion del raton pendiente: re-enumerarlo
+    // aqui, en el bucle de la terminal, antes de seguir
+    // sondeando eventos con los indices ya sincronizados.
+    if USB_MOUSE_REPLUG_PENDING {
+        usb_mouse_replug();
+        if !USB_HID_ACTIVE {
+            return;
+        }
     }
     loop {
         let trb = USB_HID_EVT_RING.add(USB_HID_EVT_IDX * 16);
@@ -15322,112 +15537,8 @@ unsafe fn usb_hid_poll() {
             continue; // evento ajeno: contar y seguir sondeando
         }
         USB_HID_PENDING = false;
-        let residual = status & 0x00FF_FFFF;
-        let got = 8u32.saturating_sub(residual);
-        if (code != 1 && code != 13) || got < 3 {
-            USB_HID_ERRORS += 1;
-            xhci_irq_disable();
-            USB_HID_ACTIVE = false;
-            print("\nusb hid: informe fallo codigo ");
-            print_u64(code as u64);
-            print(", teclado USB apagado; repite usb para re-enumerar\n");
-            print_prompt();
+        if !usb_hid_process_report(code, status & 0x00FF_FFFF) {
             return;
-        }
-        let modifiers = ptr::read_volatile(USB_HID_BUF);
-        let mut keys = [0u8; 6];
-        for i in 0..6 {
-            keys[i] = ptr::read_volatile(USB_HID_BUF.add(2 + i));
-        }
-        let prev = USB_HID_PREV;
-        let mut led_pending = false;
-        for &key in keys.iter() {
-            // 0 = hueco, 1 = rollover (demasiadas teclas): ninguno
-            // escribe. Solo teclas que no estaban en el informe
-            // anterior: mantener no repite, soltar no escribe.
-            if key <= 1 || prev.contains(&key) {
-                continue;
-            }
-            if key == 0x39 || key == 0x53 || key == 0x47 {
-                // M-453/M-455: caps/num/scroll lock alternan al
-                // pulsar (soltar no alterna, por la diferencia
-                // contra el anterior) y no escriben byte.
-                match key {
-                    0x39 => {
-                        USB_HID_CAPS = !USB_HID_CAPS;
-                        USB_HID_CAPS_TOGGLES += 1;
-                    }
-                    0x53 => {
-                        USB_HID_NUM = !USB_HID_NUM;
-                        USB_HID_NUM_TOGGLES += 1;
-                    }
-                    _ => {
-                        USB_HID_SCROLL = !USB_HID_SCROLL;
-                        USB_HID_SCROLL_TOGGLES += 1;
-                        // M-456: al encender se anota el contador
-                        // de desplazamientos; al apagar, si hubo
-                        // lineas retenidas y el contador no se
-                        // movio, el congelamiento queda verificado
-                        // por el propio kernel, no solo declarado.
-                        if USB_HID_SCROLL {
-                            SCROLL_LOCK_SCROLL_AT_ON = SCROLL_COUNT;
-                            SCROLL_LOCK_HELD_AT_ON = SCROLL_LOCK_HELD_LINES;
-                        } else {
-                            // Primero el congelamiento (M-456),
-                            // medido antes de que la repeticion
-                            // desplace la pantalla.
-                            if SCROLL_LOCK_HELD_LINES >= SCROLL_LOCK_HELD_AT_ON + 2
-                                && SCROLL_COUNT == SCROLL_LOCK_SCROLL_AT_ON
-                            {
-                                SCROLL_LOCK_VERIFIED = true;
-                            }
-                            // M-459: repetir lo retenido.
-                            scroll_lock_replay();
-                        }
-                    }
-                }
-                led_pending = true;
-                continue;
-            }
-            if let Some(byte) = usb_hid_translate(key, modifiers) {
-                usb_hid_queue_byte(byte);
-                // M-454: la ultima tecla nueva es el objetivo
-                // de repeticion; primera repeticion a los
-                // 500 ms si sigue mantenida.
-                USB_HID_REPEAT_CODE = key;
-                USB_HID_REPEAT_MODIFIERS = modifiers;
-                USB_HID_REPEAT_NEXT_TICK = APIC_TICKS
-                    .load(Ordering::Relaxed)
-                    + (dns_ticks_per_second() / 2).max(1);
-            }
-        }
-        USB_HID_PREV = keys;
-        // M-454: soltar la tecla objetivo apaga la repeticion;
-        // si sigue, los modificadores vigentes mandan (soltar
-        // shift con la letra mantenida baja la repeticion).
-        let repeat_code = USB_HID_REPEAT_CODE;
-        if repeat_code != 0 {
-            if keys.contains(&repeat_code) {
-                USB_HID_REPEAT_MODIFIERS = modifiers;
-            } else {
-                USB_HID_REPEAT_CODE = 0;
-            }
-        }
-        if led_pending {
-            // Antes de re-encolar el informe: ver usb_hid_set_led.
-            usb_hid_set_led();
-            if USB_HID_PORT_GONE {
-                USB_HID_PORT_GONE = false;
-                xhci_irq_disable();
-                USB_HID_ACTIVE = false;
-                print("\nusb hid: cambio de puerto durante SET_REPORT, teclado USB apagado; repite usb para re-enumerar\n");
-                print_prompt();
-                return;
-            }
-        }
-        usb_hid_enqueue();
-        if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
-            xhci_w32(USB_HID_RUNTIME + 0x20, 0b10); // IE otra vez
         }
     }
 }
@@ -15670,6 +15781,19 @@ unsafe fn usb_mouse_enumerate(
         print("usb raton: reset no habilito el segundo dispositivo, solo teclado\\n");
         return false;
     }
+
+    // M-466: DMA propios desde cero en cada enumeracion (la
+    // primera ya venia asi de la arena; en una reconexion los
+    // anillos traen TRB viejos con su ciclo y hay que
+    // re-inicializarlos con su enlace de cierre en ciclo 1).
+    ptr::write_bytes(ep0_ring, 0, 64 * 16);
+    ptr::write_bytes(hid_ring, 0, 64 * 16);
+    ptr::write_bytes(hid_buf, 0, 64);
+    ptr::write_bytes(dev_ctx, 0, (32 * ctx_size) as usize);
+    ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+    xhci_trb_write(ep0_ring, 63, ep0_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+    xhci_trb_write(hid_ring, 63, hid_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+    core::sync::atomic::fence(Ordering::SeqCst);
 
     let (code, slot) = match xhci.command(0, 9 << 10) {
         Some(v) => v,
@@ -15973,6 +16097,141 @@ unsafe fn usb_mouse_enumerate(
     true
 }
 
+// M-466: re-enumera solo el raton reconectado sobre el estado
+// persistente, sin detener el controlador ni re-enumerar el
+// teclado. Libera la ranura vieja con Disable Slot (tipo 10),
+// reusa los DMA propios del raton (re-inicializados dentro de
+// usb_mouse_enumerate) y conserva los contadores acumulativos.
+// Un informe del teclado que complete durante la espera queda
+// diferido y se procesa al salir; si el puerto del teclado
+// cambio en el camino, el teclado se apaga declarado igual
+// que en el sondeo. Si la re-enumeracion no verifica, el raton
+// queda apagado declarado y no se reintenta solo: hace falta
+// otro cambio de puerto (o repetir usb si el teclado cae).
+unsafe fn usb_mouse_replug() {
+    USB_MOUSE_REPLUG_PENDING = false;
+    if !USB_MOUSE_GONE
+        || USB_MOUSE_ACTIVE
+        || USB_XHCI_CMD_RING.is_null()
+        || USB_XHCI_DCBAA.is_null()
+        || USB_XHCI_BUFFER.is_null()
+        || USB_MOUSE_EP0_RING.is_null()
+        || USB_MOUSE_RING.is_null()
+        || USB_MOUSE_BUF.is_null()
+        || USB_MOUSE_DEV_CTX.is_null()
+        || USB_MOUSE_INPUT_CTX.is_null()
+    {
+        return;
+    }
+    USB_MOUSE_REPLUGGING = true;
+    let saved_reports = USB_MOUSE_REPORTS;
+    let saved_dx = USB_MOUSE_DX_TOTAL;
+    let saved_dy = USB_MOUSE_DY_TOTAL;
+    let saved_seen = USB_MOUSE_BUTTONS_SEEN;
+    let saved_errors = USB_MOUSE_ERRORS;
+    let old_slot = USB_MOUSE_SLOT;
+    let mut xhci = Xhci {
+        op: USB_HID_OP,
+        runtime: USB_HID_RUNTIME,
+        doorbell: USB_HID_DOORBELL,
+        slot: USB_HID_SLOT,
+        cmd_ring: USB_XHCI_CMD_RING,
+        cmd_idx: USB_XHCI_CMD_IDX,
+        cmd_cycle: USB_XHCI_CMD_CYCLE,
+        evt_ring: USB_HID_EVT_RING,
+        evt_idx: USB_HID_EVT_IDX,
+        evt_cycle: USB_HID_EVT_CYCLE,
+        ep0_ring: USB_HID_EP0_RING,
+        ep0_idx: USB_HID_EP0_IDX,
+        ep0_cycle: USB_HID_EP0_CYCLE,
+    };
+    USB_MOUSE_DISABLE_OK = false;
+    if old_slot != 0 {
+        match xhci.command(0, (10 << 10) | (old_slot << 24)) {
+            Some((1, _)) => {
+                USB_MOUSE_DISABLE_OK = true;
+                ptr::write_volatile(
+                    USB_XHCI_DCBAA.add((old_slot as usize) * 8) as *mut u64,
+                    0,
+                );
+                core::sync::atomic::fence(Ordering::SeqCst);
+                print("usb raton reconexion: ranura vieja ");
+                print_u64(old_slot as u64);
+                print(" liberada con disable slot codigo 1\n");
+            }
+            other => {
+                print("usb raton reconexion: disable slot de la ranura vieja ");
+                print_u64(old_slot as u64);
+                print(" no verifico (");
+                match other {
+                    Some((code, _)) => print_u64(code as u64),
+                    None => print("sin evento"),
+                }
+                print("), se intenta enumerar igual\n");
+            }
+        }
+    }
+    let ok = usb_mouse_enumerate(
+        &mut xhci,
+        USB_HID_OP,
+        USB_XHCI_MAX_PORTS,
+        USB_HID_PORT,
+        USB_XHCI_CTX_SIZE,
+        USB_XHCI_DCBAA,
+        USB_XHCI_SLOTS_EN,
+        USB_XHCI_BUFFER,
+        USB_MOUSE_EP0_RING,
+        USB_MOUSE_RING,
+        USB_MOUSE_BUF,
+        USB_MOUSE_DEV_CTX,
+        USB_MOUSE_INPUT_CTX,
+    );
+    // Sincronizar indices/ciclos compartidos con el sondeo.
+    USB_XHCI_CMD_IDX = xhci.cmd_idx;
+    USB_XHCI_CMD_CYCLE = xhci.cmd_cycle;
+    USB_HID_EVT_IDX = xhci.evt_idx;
+    USB_HID_EVT_CYCLE = xhci.evt_cycle;
+    // Contadores acumulativos entre reconexiones.
+    USB_MOUSE_REPORTS += saved_reports;
+    USB_MOUSE_DX_TOTAL += saved_dx;
+    USB_MOUSE_DY_TOTAL += saved_dy;
+    USB_MOUSE_BUTTONS_SEEN |= saved_seen;
+    USB_MOUSE_ERRORS += saved_errors;
+    USB_MOUSE_REPLUGGING = false;
+    if ok {
+        USB_MOUSE_REPLUGS += 1;
+        USB_MOUSE_REPORTS_AT_REPLUG = USB_MOUSE_REPORTS;
+        USB_MOUSE_KEYS_AT_REPLUG = USB_HID_TERMINAL_KEYS;
+        print("usb raton reconectado en caliente: puerto ");
+        print_u64(USB_MOUSE_PORT as u64);
+        print(" ranura ");
+        print_u64(USB_MOUSE_SLOT as u64);
+        print(" re-enumerado sin re-enumerar el teclado (mueve el raton y repite usb)\n");
+    } else {
+        USB_MOUSE_ACTIVE = false;
+        USB_MOUSE_GONE = true;
+        print("usb raton reconexion en caliente no verifico: raton apagado declarado, teclado USB sigue vivo\n");
+    }
+    print_prompt();
+    if USB_HID_PORT_GONE {
+        USB_HID_PORT_GONE = false;
+        USB_HID_DEFERRED = false;
+        xhci_irq_disable();
+        USB_HID_ACTIVE = false;
+        USB_HID_PENDING = false;
+        print("\nusb hid: cambio de puerto durante la reconexion del raton, teclado USB apagado; repite usb para re-enumerar\n");
+        print_prompt();
+        return;
+    }
+    if USB_HID_DEFERRED {
+        USB_HID_DEFERRED = false;
+        let _ = usb_hid_process_report(
+            USB_HID_DEFERRED_CODE,
+            USB_HID_DEFERRED_RESIDUAL,
+        );
+    }
+}
+
 unsafe fn report_usb() {
     // M-451: con el teclado USB ya vivo en la terminal, repetir
     // `usb` informa estado; re-enumerar encima pisaria el estado
@@ -16114,6 +16373,40 @@ unsafe fn report_usb() {
                     && hits == opaque
                 {
                     serial_write("CHASEOS_RUST_USB_MOUSE_HOTUNPLUG_OK\n");
+                }
+            }
+            // M-466: reconexion en caliente verificada solo
+            // con informes nuevos tras re-enumerar, teclas USB
+            // nuevas despues, ranura vieja liberada y el
+            // desplazamiento total aplicado al cursor visible.
+            if USB_MOUSE_REPLUGS > 0 {
+                let reports_after = USB_MOUSE_REPORTS
+                    .saturating_sub(USB_MOUSE_REPORTS_AT_REPLUG);
+                let keys_after = USB_HID_TERMINAL_KEYS
+                    .saturating_sub(USB_MOUSE_KEYS_AT_REPLUG);
+                print("usb raton reconexion en caliente: puerto ");
+                print_u64(USB_MOUSE_PORT as u64);
+                print(" re-enumerado sin re-enumerar el teclado, informes tras reconexion ");
+                print_u64(reports_after);
+                print(", teclas tras reconexion ");
+                print_u64(keys_after);
+                print(", cursor pixeles ");
+                print_u64(hits);
+                print("/");
+                print_u64(opaque);
+                print("\n");
+                if reports_after >= 2
+                    && keys_after > 0
+                    && USB_MOUSE_ACTIVE
+                    && !USB_MOUSE_GONE
+                    && USB_MOUSE_DISABLE_OK
+                    && USB_MOUSE_ERRORS == 0
+                    && POINTER_APPLIED_USB_DX == USB_MOUSE_DX_TOTAL
+                    && POINTER_APPLIED_USB_DY == USB_MOUSE_DY_TOTAL
+                    && opaque > 0
+                    && hits == opaque
+                {
+                    serial_write("CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK\n");
                 }
             }
         } else {
@@ -17083,6 +17376,26 @@ unsafe fn report_usb() {
         USB_HID_LED_OK = 0;
         USB_HID_LED_ERRORS = 0;
         USB_HID_PORT_GONE = false;
+        // M-466: contexto xHCI persistente para re-enumerar
+        // solo el raton si se reconecta en caliente.
+        USB_XHCI_CMD_RING = cmd_ring;
+        USB_XHCI_CMD_IDX = xhci.cmd_idx;
+        USB_XHCI_CMD_CYCLE = xhci.cmd_cycle;
+        USB_XHCI_DCBAA = dcbaa;
+        USB_XHCI_CTX_SIZE = ctx_size;
+        USB_XHCI_MAX_PORTS = max_ports;
+        USB_XHCI_SLOTS_EN = slots_en;
+        USB_XHCI_BUFFER = buffer;
+        USB_MOUSE_EP0_RING = mouse_ep0_ring;
+        USB_MOUSE_DEV_CTX = mouse_dev_ctx;
+        USB_MOUSE_INPUT_CTX = mouse_input_ctx;
+        USB_MOUSE_REPLUG_PENDING = false;
+        USB_MOUSE_REPLUGGING = false;
+        USB_MOUSE_REPLUGS = 0;
+        USB_MOUSE_REPORTS_AT_REPLUG = 0;
+        USB_MOUSE_KEYS_AT_REPLUG = 0;
+        USB_MOUSE_DISABLE_OK = false;
+        USB_HID_DEFERRED = false;
         USB_HID_REPEAT_CODE = 0;
         USB_HID_REPEAT_MODIFIERS = 0;
         USB_HID_REPEAT_NEXT_TICK = 0;

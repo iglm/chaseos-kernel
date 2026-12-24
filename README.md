@@ -1062,6 +1062,37 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   ratón), memoria DMA retenida hasta apagar, sin WiFi real
   todavía. Evidencia
   `evidencia/prueba-qemu-m465-usb-mouse-hotunplug-2026-12-24.log`.
+- **Reconexión en caliente del ratón USB** (M-466, marcador
+  `CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK`): con el ratón retirado,
+  un puerto raíz nuevo con CCS (el mismo u otro: en QEMU salió
+  del puerto 6 y volvió por el 7) marca la reconexión pendiente
+  y el sondeo de la terminal re-enumera solo el ratón sobre el
+  estado persistente, sin detener el controlador ni
+  re-enumerar el teclado. La ranura vieja se libera con
+  Disable Slot, los DMA propios del ratón se re-inicializan,
+  los contadores quedan acumulativos y un informe del teclado
+  que complete durante la espera se difiere y se procesa al
+  salir, sin perder la tecla. La re-enumeración verifica que
+  el dispositivo sea ratón boot (clase 3, proto 2); si no
+  verifica, el ratón queda apagado declarado sin reintento
+  automático. El cuarto `usb` emite el marcador solo con
+  informes y teclas nuevos tras la reconexión, ranura vieja
+  liberada y desplazamiento total aplicado al cursor. En QEMU
+  (`device_add usb-mouse` con el teclado vivo): puerto 7,
+  ranura vieja 2 liberada con código 1 y reusada, 4 informes
+  tras reconectar (8 acumulados, dx/dy 40/40 aplicados de
+  40/40), `eco tras-raton-vuelto` por teclado USB (teclas 111
+  a 133, 22 tras la reconexión, 0 errores), cursor x=680
+  y=440 píxeles 106/106, captura PPM externa con los 65
+  blancos desplazados neto 10,10 (caja 671,432 a 681,442),
+  272 interrupciones xHCI con 0 ajenas. Suite: 81 marcadores
+  derivados, 80 exigibles en QEMU y 1 exento ath9k, sin
+  ensanche de calibración (segunda medición 993 ticks/s).
+  Límites honestos: sin hubs, un solo ratón boot, sin
+  reintento automático si la re-enumeración no verifica,
+  memoria DMA retenida hasta apagar, sin WiFi real todavía.
+  Evidencia
+  `evidencia/prueba-qemu-m466-usb-mouse-hotplug-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

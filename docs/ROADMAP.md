@@ -499,6 +499,25 @@ aplique, prueba en hardware real declarada como tal.
    Límites: sin hubs, sin re-conexión en caliente del ratón.
    Evidencia
    `evidencia/prueba-qemu-m465-usb-mouse-hotunplug-2026-12-24.log`.
+6t. ✅ M-466 reconexión en caliente del ratón USB
+   (2026-12-24): con el ratón retirado, un puerto raíz nuevo
+   con CCS marca pendiente y el sondeo re-enumera solo el
+   ratón sobre el estado persistente (Disable Slot de la
+   ranura vieja, DMA propios re-inicializados, contadores
+   acumulativos, informe del teclado diferido durante la
+   espera), sin detener el controlador ni re-enumerar el
+   teclado. En QEMU `device_add usb-mouse`: volvió por el
+   puerto 7 (salió del 6), ranura 2 liberada y reusada,
+   4 informes tras reconectar (dx/dy 40/40 aplicados),
+   `eco tras-raton-vuelto` por teclado USB (teclas 111 a
+   133, 22 tras la reconexión, 0 errores), cursor 106/106
+   y PPM con 65 blancos desplazados neto 10,10 (671,432 a
+   681,442), 272 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK`. Suite: 81 derivados,
+   80 exigibles, 1 exento ath9k, sin ensanche (993 ticks/s).
+   Límites: sin hubs, sin reintento automático si no
+   verifica. Evidencia
+   `evidencia/prueba-qemu-m466-usb-mouse-hotplug-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
