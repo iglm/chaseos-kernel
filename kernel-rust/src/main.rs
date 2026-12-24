@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12s (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12t (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -108,7 +108,11 @@
 //! proceso (etapa 12s, M-438): cada hueco de la ronda tiene su
 //! PML4/PDPT/PD/PT, solo su pagina de datos queda USER en su
 //! mapa (las ajenas quedan supervisor) y cada cambio de
-//! contexto carga su CR3, verificado releyendo el registro.
+//! contexto carga su CR3, verificado releyendo el registro, y
+//! codigo propio por proceso (etapa 12t, M-439): cada hueco
+//! tiene su pagina fisica de codigo RX, mapeada en la misma
+//! direccion virtual en su mapa; el codigo ajeno queda
+//! supervisor en las direcciones fisicas de los demas.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -119,9 +123,9 @@
 //! todavia), planificador en ronda de hasta tres procesos con
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
-//! mapa por proceso comparte el codigo RX y las tablas del
-//! nucleo en identidad (sin ASLR ni espacios virtuales
-//! distintos todavia); se recuperan los fallos propios del
+//! mapa por proceso ya tiene codigo y datos propios, pero
+//! comparte las tablas del nucleo en identidad (sin ASLR ni
+//! espacios virtuales distintos todavia); se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
 //! excepcion del nucleo o de hardware (NMI, doble fallo, chequeo
 //! de maquina) sigue deteniendo todo con diagnostico.
@@ -1755,7 +1759,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0013;
+const SYSCALL_VERSION: u64 = 0x000C_0014;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1882,6 +1886,12 @@ static SCHED_CR3: [AtomicU64; SCHED_SLOTS] =
     [const { AtomicU64::new(0) }; SCHED_SLOTS];
 static SCHED_CR3_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static SCHED_MAP_OK: AtomicBool = AtomicBool::new(false);
+// Codigo propio por proceso (etapa 12t, M-439): pagina fisica
+// RX distinta por hueco, mapeada en la misma direccion
+// virtual (la base de usuario) solo en el mapa de su dueño.
+static SCHED_CODE_PHYS: [AtomicU64; SCHED_SLOTS] =
+    [const { AtomicU64::new(0) }; SCHED_SLOTS];
+static SCHED_CODE_OK: AtomicBool = AtomicBool::new(false);
 
 unsafe fn load_cr3(value: u64) -> bool {
     asm!("mov cr3, {}", in(reg) value, options(nostack));
@@ -2529,8 +2539,8 @@ unsafe fn report_syscall() {
 // alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
 #[repr(C, align(4096))]
-struct UserPages([u8; 32768]);
-static mut USER_PAGES: UserPages = UserPages([0; 32768]);
+struct UserPages([u8; 65536]);
+static mut USER_PAGES: UserPages = UserPages([0; 65536]);
 static mut USER_PT: PageTable = EMPTY_TABLE;
 
 // Estado del lanzador, leido por el stub de int 0x80 en la
@@ -2556,7 +2566,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0013",
+    "cmp rax, 0x000c0014",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -3168,7 +3178,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     }
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 16384 > raw + 32768 || page >= 512 * GIB || !enable_nxe() {
+    if page + 28672 > raw + 65536 || page >= 512 * GIB || !enable_nxe() {
         return None;
     }
     let pdpt = ptr::addr_of_mut!(PDPT);
@@ -3181,14 +3191,14 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
     let code_index = ((page >> 12) & 0x1FF) as usize;
-    if code_index + 3 >= 512 {
-        return None; // las 4 hojas no caben en esta tabla
+    if code_index + 6 >= 512 {
+        return None; // las 7 hojas no caben en esta tabla
     }
     if pde & !0xFFF != pt as u64 {
         return None; // prepare_user_pages ya partio la pagina
     }
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    for i in 0..4usize {
+    for i in 0..7usize {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
@@ -3197,12 +3207,13 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..16384usize {
+    for i in 0..28672usize {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
     // Etapa 12m/12n: segun el modo se copian A/B (ceden),
-    // C/D (preempcion) o C/D/E (ronda de tres), en huecos de
-    // 512 bytes de la pagina de codigo compartida.
+    // C/D (preempcion) o C/D/E (ronda de tres). Etapa 12t:
+    // cada programa va a la pagina fisica de codigo de su
+    // hueco (base + 16384 + hueco*4096), no a una compartida.
     let c_prog = (
         ptr::addr_of!(chase_sched_c_start) as u64,
         ptr::addr_of!(chase_sched_c_end) as u64,
@@ -3211,7 +3222,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let d_prog = (
         ptr::addr_of!(chase_sched_d_start) as u64,
         ptr::addr_of!(chase_sched_d_end) as u64,
-        512usize,
+        1usize,
     );
     let programs: [(u64, u64, usize); 3] = if mode == 2 {
         [
@@ -3220,7 +3231,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
             (
                 ptr::addr_of!(chase_sched_e_start) as u64,
                 ptr::addr_of!(chase_sched_e_end) as u64,
-                1024usize,
+                2usize,
             ),
         ]
     } else if mode == 1 {
@@ -3235,27 +3246,31 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
             (
                 ptr::addr_of!(chase_sched_b_start) as u64,
                 ptr::addr_of!(chase_sched_b_end) as u64,
-                512usize,
+                1usize,
             ),
             (0, 0, 0),
         ]
     };
-    for (start, end, offset) in programs {
+    for (start, end, slot) in programs {
         if start == 0 {
             continue; // hueco vacio en modos de dos procesos
         }
         let len = (end - start) as usize;
-        if len == 0 || len > 512 {
+        if len == 0 || len > 4096 {
             return None;
         }
+        let dest = page + 16384 + (slot as u64) * 4096;
         for i in 0..len {
             let byte = ptr::read_volatile((start as *const u8).add(i));
-            ptr::write_volatile((page as *mut u8).add(offset + i), byte);
+            ptr::write_volatile((dest as *mut u8).add(i), byte);
         }
     }
+    // En el mapa del nucleo la direccion virtual de codigo y
+    // las paginas fisicas de codigo quedan supervisor: solo
+    // el mapa de cada proceso expone la suya como USER RX.
     ptr::write_volatile(
         pte(pt, code_index),
-        page | PTE_PRESENT | PTE_USER | cache_flags,
+        page | PTE_PRESENT | cache_flags,
     );
     for i in 1..4usize {
         ptr::write_volatile(
@@ -3268,8 +3283,14 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
                 | cache_flags,
         );
     }
+    for i in 4..7usize {
+        ptr::write_volatile(
+            pte(pt, code_index + i),
+            page + (i as u64) * 4096 | PTE_PRESENT | cache_flags,
+        );
+    }
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..4u64 {
+    for i in 0..7u64 {
         asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
     }
     // Etapa 12s (M-438): construir el mapa propio de cada
@@ -3294,6 +3315,15 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
                 ptr::write_volatile(pte(pt_p, code_index + i), leaf & !PTE_USER);
             }
         }
+        // Etapa 12t: la direccion virtual de codigo apunta a
+        // la pagina fisica propia, USER RX; las fisicas ajenas
+        // (hojas +4..+6) ya vienen supervisor del mapa nucleo.
+        let own_code = page + 16384 + (slot as u64) * 4096;
+        SCHED_CODE_PHYS[slot].store(own_code, Ordering::Relaxed);
+        ptr::write_volatile(
+            pte(pt_p, code_index),
+            own_code | PTE_PRESENT | PTE_USER | cache_flags,
+        );
         ptr::write_volatile(
             pte(pd_p, pde_index),
             pt_p as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
@@ -3310,7 +3340,13 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         // Verificacion releyendo: codigo USER, datos propios
         // USER, datos ajenos supervisor, CR3 distinto al del
         // nucleo y al de los otros huecos.
-        maps_ok &= ptr::read_volatile(pte(pt_p, code_index)) & PTE_USER != 0;
+        let code_leaf = ptr::read_volatile(pte(pt_p, code_index));
+        maps_ok &= code_leaf & PTE_USER != 0
+            && code_leaf & (PTE_WRITABLE | PTE_NX) == 0
+            && code_leaf & !0xFFF == page + 16384 + (slot as u64) * 4096;
+        for i in 4..7usize {
+            maps_ok &= ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER == 0;
+        }
         for i in 1..4usize {
             let user = ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER != 0;
             maps_ok &= user == (i - 1 == slot);
@@ -3330,6 +3366,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         SCHED_TICKS[slot].store(0, Ordering::Relaxed);
     }
     SCHED_MAP_OK.store(maps_ok, Ordering::Relaxed);
+    SCHED_CODE_OK.store(maps_ok, Ordering::Relaxed);
     SCHED_CR3_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_CODE.store(page, Ordering::Relaxed);
     SCHED_DATA[0].store(page + 4096, Ordering::Relaxed);
@@ -3371,7 +3408,7 @@ unsafe fn report_sched() {
     // en orden ascendente, tal como lo restaura el stub.
     let frame = [
         0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        page + 512, 0x2B, 0x202, page + 12288, 0x33,
+        page, 0x2B, 0x202, page + 12288, 0x33,
     ];
     let saved_b = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
     for (i, value) in frame.iter().enumerate() {
@@ -3440,6 +3477,19 @@ unsafe fn report_sched() {
             && cr3_now & !0xFFF == kernel_cr3()
         {
             serial_write("CHASEOS_RUST_USER_MAP_OK\n");
+            print("usuario codigo propio fisico ");
+            print_hex(SCHED_CODE_PHYS[0].load(Ordering::Relaxed), 16);
+            print(" / ");
+            print_hex(SCHED_CODE_PHYS[1].load(Ordering::Relaxed), 16);
+            print(" misma direccion virtual rx\n");
+            if SCHED_CODE_OK.load(Ordering::Relaxed)
+                && SCHED_CODE_PHYS[0].load(Ordering::Relaxed)
+                    != SCHED_CODE_PHYS[1].load(Ordering::Relaxed)
+            {
+                serial_write("CHASEOS_RUST_USER_CODE_OK\n");
+            } else {
+                print("usuario codigo propio: alguna verificacion no paso, sin OK\n");
+            }
         } else {
             print("usuario mapa propio: alguna verificacion no paso, sin OK\n");
         }
@@ -3480,7 +3530,7 @@ unsafe fn report_sched_preempt() {
     }
     let frame = [
         0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        page + 512, 0x2B, 0x202, page + 12288, 0x33,
+        page, 0x2B, 0x202, page + 12288, 0x33,
     ];
     let saved_d = SCHED_KSTACK_TOP[1] - (frame.len() as u64) * 8;
     for (i, value) in frame.iter().enumerate() {
@@ -3587,11 +3637,12 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     }
     SCHED_AGED_BOOSTS.store(0, Ordering::Relaxed);
     SCHED_MAX_WAIT.store(0, Ordering::Relaxed);
-    // Marcos iniciales de D y E: entrada a 512/1024 bytes del
-    // codigo compartido, pila al final de su pagina de datos.
+    // Marcos iniciales de D y E: misma direccion virtual de
+    // codigo que C (cada mapa la remapea a su pagina fisica),
+    // pila al final de su pagina de datos.
     for (slot, entry, stack) in [
-        (1usize, page + 512, page + 12288),
-        (2usize, page + 1024, page + 16384),
+        (1usize, page, page + 12288),
+        (2usize, page, page + 16384),
     ] {
         let frame = [
             0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, entry, 0x2B, 0x202, stack, 0x33,
