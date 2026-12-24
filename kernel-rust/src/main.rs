@@ -14370,7 +14370,8 @@ impl Xhci {
 // declarado. Limites honestos: durante un
 // comando largo solo queda buffered un informe en el TRB
 // pendiente (lo demas lo guarda el dispositivo si puede); sin
-// hubs ni raton HID; M-454 suma repeticion automatica de la
+// hubs ni raton HID; M-455 suma num/scroll lock con LED
+// combinados y teclado numerico; M-454 suma repeticion automatica de la
 // ultima tecla mantenida (retardo 500 ms, intervalo 100 ms
 // segun los ticks APIC vigentes, soltar la detiene); M-453 suma
 // caps lock: la tecla 0x39 alterna el estado (letras con
@@ -14414,6 +14415,14 @@ static mut USB_HID_IFACE: u8 = 0;
 static mut USB_HID_LED_BUF: *mut u8 = ptr::null_mut();
 static mut USB_HID_CAPS: bool = false;
 static mut USB_HID_CAPS_TOGGLES: u64 = 0;
+// M-455: num lock (0x53, LED bit 0) y scroll lock (0x47, LED
+// bit 2) alternan igual que caps y comparten el byte de luces
+// del SET_REPORT; el teclado numerico entrega digitos con num
+// activo y navegacion (inicio/fin/flechas/suprimir) sin el.
+static mut USB_HID_NUM: bool = false;
+static mut USB_HID_NUM_TOGGLES: u64 = 0;
+static mut USB_HID_SCROLL: bool = false;
+static mut USB_HID_SCROLL_TOGGLES: u64 = 0;
 static mut USB_HID_LED_OK: u64 = 0;
 static mut USB_HID_LED_ERRORS: u64 = 0;
 static mut USB_HID_PORT_GONE: bool = false;
@@ -14731,6 +14740,44 @@ unsafe fn usb_hid_translate(code: u8, modifiers: u8) -> Option<u8> {
         0x50 => 0x82, // flecha izquierda
         0x51 => 0x81, // flecha abajo
         0x52 => 0x80, // flecha arriba
+        // M-455: teclado numerico. Operadores y enter siempre;
+        // digitos solo con num lock, sin el son navegacion con
+        // los mismos codigos internos del bloque principal
+        // (re-pag/av-pag/insertar/centro sin codigo: None).
+        0x54 => b'/',
+        0x55 => b'*',
+        0x56 => b'-',
+        0x57 => b'+',
+        0x58 => b'\r',
+        0x59..=0x61 => {
+            if USB_HID_NUM {
+                b'1' + (code - 0x59)
+            } else {
+                match code {
+                    0x59 => 0x85, // fin
+                    0x5A => 0x81, // flecha abajo
+                    0x5C => 0x82, // flecha izquierda
+                    0x5E => 0x83, // flecha derecha
+                    0x5F => 0x84, // inicio
+                    0x60 => 0x80, // flecha arriba
+                    _ => return None,
+                }
+            }
+        }
+        0x62 => {
+            if USB_HID_NUM {
+                b'0'
+            } else {
+                return None; // insertar: sin codigo interno
+            }
+        }
+        0x63 => {
+            if USB_HID_NUM {
+                b'.'
+            } else {
+                0x86 // suprimir
+            }
+        }
         _ => return None,
     };
     Some(ch)
@@ -14751,7 +14798,10 @@ unsafe fn usb_hid_set_led() {
         USB_HID_LED_ERRORS += 1;
         return;
     }
-    ptr::write_volatile(USB_HID_LED_BUF, if USB_HID_CAPS { 0x02 } else { 0x00 });
+    let luces = (if USB_HID_NUM { 0x01 } else { 0 })
+        | (if USB_HID_CAPS { 0x02 } else { 0 })
+        | (if USB_HID_SCROLL { 0x04 } else { 0 });
+    ptr::write_volatile(USB_HID_LED_BUF, luces);
     let setup: [u8; 8] = [0x21, 0x09, 0x00, 0x02, USB_HID_IFACE, 0, 1, 0];
     let mut status_addr: u64 = 0;
     // SETUP (TRT = datos OUT), DATA de 1 byte y STATUS IN con IOC.
@@ -14791,7 +14841,7 @@ unsafe fn usb_hid_set_led() {
         if control & 1 != USB_HID_EVT_CYCLE {
             if spins >= 50_000_000 || APIC_TICKS.load(Ordering::Relaxed) >= deadline {
                 USB_HID_LED_ERRORS += 1;
-                print("usb hid caps: SET_REPORT sin evento, luz no verificada\n");
+                print("usb hid luces: SET_REPORT sin evento, luz no verificada\n");
                 return;
             }
             asm!("pause", options(nomem, nostack));
@@ -14823,10 +14873,14 @@ unsafe fn usb_hid_set_led() {
                 USB_HID_LED_OK += 1;
                 print("usb hid caps lock ");
                 print(if USB_HID_CAPS { "si" } else { "no" });
+                print(", num lock ");
+                print(if USB_HID_NUM { "si" } else { "no" });
+                print(", scroll lock ");
+                print(if USB_HID_SCROLL { "si" } else { "no" });
                 print(", LED por SET_REPORT codigo 1\n");
             } else {
                 USB_HID_LED_ERRORS += 1;
-                print("usb hid caps: SET_REPORT codigo ");
+                print("usb hid luces: SET_REPORT codigo ");
                 print_u64(code as u64);
                 print(", luz no verificada\n");
             }
@@ -14958,12 +15012,24 @@ unsafe fn usb_hid_poll() {
             if key <= 1 || prev.contains(&key) {
                 continue;
             }
-            if key == 0x39 {
-                // M-453: caps lock alterna al pulsar (soltar no
-                // alterna, por la diferencia contra el anterior)
-                // y no escribe byte en la terminal.
-                USB_HID_CAPS = !USB_HID_CAPS;
-                USB_HID_CAPS_TOGGLES += 1;
+            if key == 0x39 || key == 0x53 || key == 0x47 {
+                // M-453/M-455: caps/num/scroll lock alternan al
+                // pulsar (soltar no alterna, por la diferencia
+                // contra el anterior) y no escriben byte.
+                match key {
+                    0x39 => {
+                        USB_HID_CAPS = !USB_HID_CAPS;
+                        USB_HID_CAPS_TOGGLES += 1;
+                    }
+                    0x53 => {
+                        USB_HID_NUM = !USB_HID_NUM;
+                        USB_HID_NUM_TOGGLES += 1;
+                    }
+                    _ => {
+                        USB_HID_SCROLL = !USB_HID_SCROLL;
+                        USB_HID_SCROLL_TOGGLES += 1;
+                    }
+                }
                 led_pending = true;
                 continue;
             }
@@ -15183,6 +15249,22 @@ unsafe fn report_usb() {
         print("\n");
         if USB_HID_CAPS_TOGGLES >= 2 && USB_HID_LED_OK >= 2 && !USB_HID_CAPS {
             serial_write("CHASEOS_RUST_USB_HID_CAPS_OK\n");
+        }
+        print("usb hid num lock ");
+        print(if USB_HID_NUM { "si" } else { "no" });
+        print(", alternancias ");
+        print_u64(USB_HID_NUM_TOGGLES);
+        print(", scroll lock ");
+        print(if USB_HID_SCROLL { "si" } else { "no" });
+        print(", alternancias ");
+        print_u64(USB_HID_SCROLL_TOGGLES);
+        print("\n");
+        if USB_HID_NUM_TOGGLES >= 2
+            && USB_HID_SCROLL_TOGGLES >= 2
+            && !USB_HID_NUM
+            && !USB_HID_SCROLL
+        {
+            serial_write("CHASEOS_RUST_USB_HID_LOCKS_OK\n");
         }
         print("usb hid repeticion automatica: ");
         print_u64(USB_HID_REPEATS);

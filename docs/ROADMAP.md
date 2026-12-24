@@ -417,6 +417,19 @@ aplique, prueba en hardware real declarada como tal.
    exigibles, 1 exento ath9k. Límites: solo la última tecla,
    sin hubs ni ratón HID. Evidencia
    `evidencia/prueba-qemu-m454-usb-hid-repeat-2026-12-24.log`.
+6n. ✅ M-455 num lock y scroll lock del teclado USB
+   (2026-12-24): teclas 0x53/0x47 alternan al pulsar y
+   comparten el byte de luces del SET_REPORT con caps
+   (bits 0/1/2); teclado numérico con dígitos y punto si num
+   está activo y navegación (inicio/fin/flechas/suprimir) si
+   no, operadores y enter siempre. En QEMU `eco num-78`
+   tecleado con kp_7/kp_8 se ejecutó; 63 teclas, 0 errores,
+   2 alternancias por luz, 6 LED código 1, 117 IRQ xHCI
+   0 ajenas. Marcador `CHASEOS_RUST_USB_HID_LOCKS_OK`.
+   Suite: 75 derivados, 74 exigibles, 1 exento ath9k.
+   Límites: scroll sin efecto en terminal, sin hubs ni
+   ratón HID. Evidencia
+   `evidencia/prueba-qemu-m455-usb-hid-locks-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

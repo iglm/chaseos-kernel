@@ -57,6 +57,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-452 | IRQ xHCI por MSI-X (vector 81): el manejador cuenta, limpia IMAN/USBSTS y despierta la terminal; INTx de respaldo declarado | M-452 |
 | M-453 | Caps lock en teclado USB HID: alterna estado, letras con shift XOR caps y LED por SET_REPORT de salida por EP0 | M-453 |
 | M-454 | Repetición automática de tecla USB HID mantenida: retardo 500 ms e intervalo 100 ms según ticks APIC, soltar detiene | M-454 |
+| M-455 | Num lock y scroll lock en teclado USB HID: LED combinados con caps en SET_REPORT y teclado numérico (dígitos con num, navegación sin num) | M-455 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
@@ -920,6 +921,26 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   un solo informe buffered durante comandos largos, sin hubs
   ni ratón HID, memoria DMA retenida hasta apagar. Evidencia
   `evidencia/prueba-qemu-m454-usb-hid-repeat-2026-12-24.log`.
+- **Num lock y scroll lock del teclado USB** (M-455, marcador
+  `CHASEOS_RUST_USB_HID_LOCKS_OK`): las teclas 0x53 y 0x47
+  alternan su estado al pulsar igual que caps y comparten el
+  byte de luces del `SET_REPORT` por EP0 (bit 0 num, bit 1
+  caps, bit 2 scroll), así ninguna luz pisa a las otras. El
+  teclado numérico entrega operadores y enter siempre, dígitos
+  y punto con num activo, y navegación (inicio, fin, flechas,
+  suprimir) sin num; re-pag, av-pag, insertar y centro no
+  tienen código interno y no escriben. En QEMU: con num activo
+  se tecleó `eco num-78` con las teclas numéricas y se ejecutó;
+  segundo `usb` informa 63 teclas, 0 errores, caps, num y
+  scroll con 2 alternancias cada uno y apagados al final, 6
+  LED verificados código 1, 0 errores LED, 11 repeticiones y
+  117 interrupciones xHCI con 0 ajenas. Suite: 75 marcadores
+  derivados, 74 exigibles en QEMU y 1 exento ath9k. Límites
+  honestos: scroll lock solo alterna su luz (sin efecto en la
+  terminal todavía), un solo informe buffered durante comandos
+  largos, sin hubs ni ratón HID, memoria DMA retenida hasta
+  apagar. Evidencia
+  `evidencia/prueba-qemu-m455-usb-hid-locks-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
