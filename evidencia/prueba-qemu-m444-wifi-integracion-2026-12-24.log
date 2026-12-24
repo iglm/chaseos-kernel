@@ -26,5 +26,5 @@ wifi integracion verificada en QEMU/simulacion, sin WiFi real todavia
 CHASEOS_RUST_WIFI_M444_OK
 PRUEBA QEMU OK: nucleo hibrido etapa 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola, nvme/ahci/e1000)
 
-marcadores unicos en corrida: 63 de 64 derivados (exento hardware CHASEOS_RUST_ATH9K_DETECT_OK)
+marcadores unicos en corrida tras merge con main 920290c (M-443): 64 de 65 derivados (exento hardware CHASEOS_RUST_ATH9K_DETECT_OK); regresion-qemu.sh en verde
 host: wifi80211 11, ath9k 10, mt7921 10, intel 11, harness 19, go controladores -race ok

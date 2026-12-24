@@ -197,4 +197,4 @@ if [ "$CODIGO_PRUEBA" -ne 0 ] || [ "$CODIGO_MARCADORES" -ne 0 ]; then
   echo "REGRESION QEMU FALLO: ver $LOG" >&2
   exit 1
 fi
-echo "REGRESION QEMU OK: $TOTAL/$TOTAL marcadores, sin negativos, cierre presente (registro: $LOG)"
+echo "REGRESION QEMU OK: marcadores exigibles presentes, exentos QEMU declarados: $EXENTOS_QEMU, sin negativos, cierre presente (registro: $LOG)"
