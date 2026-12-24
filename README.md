@@ -298,6 +298,21 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   En `controladores-go` la impresora salió de lo básico
   (`BasicClass("printer")` falso, con prueba): red/WiFi, discos,
   pantalla, teclado/ratón y audio/micrófono, sin impresora.
+- **Firmware WiFi bajo demanda** (M-444, carril 5,
+  `controladores-go/wifi_firmware.go`, tabla en
+  `docs/WIFI-FIRMWARE.md`): catálogo por familia con licencia de
+  redistribución verificada en la fuente (Intel iwlwifi,
+  Qualcomm ath10k/ath11k/ath12k, MediaTek mt76, Realtek
+  rtw88/rtw89, Broadcom brcmfmac y ath9k_htc abierto:
+  redistribuibles sin modificar y con su licencia; Broadcom b43:
+  propietario sin permiso, rechazado siempre). Puerta que impide
+  redistribuir propietario o desconocido aunque el manifiesto se
+  declare redistribuible, descarga solo para el hardware
+  presente, firma Ed25519 del manifiesto completo antes de
+  descargar y huella SHA-256 exacta antes de cargar, rechazo en
+  español sencillo y pruebas del anfitrión en verde
+  (`go test -race ./...`). Sin firmware binario en el repo y sin
+  anunciar controlador WiFi en el kernel, que todavía no existe.
 - Blindaje de la auditoría Gemini 2026-12-23 (M-394, hallazgos
   C1–C4, A1, A6, M5, M6): stubs de interrupción con alineación
   de 16 bytes y *shadow space* Win64 de 32 bytes, PIC 8259A

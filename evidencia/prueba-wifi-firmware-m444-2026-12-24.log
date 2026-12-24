@@ -1,0 +1,43 @@
+M-444 carril 5 firmware WiFi - evidencia host 2026-12-24
+base: 93745d25eb1a963c284db9589fbc3da491e6e55c rama: m444-wifi-firmware
+go version go1.23.4 linux/amd64
+$ cd controladores-go && go fmt ./... && go vet ./... && go test -race -count=1 -v ./...
+=== RUN   TestPlanSoloHardwarePresente
+--- PASS: TestPlanSoloHardwarePresente (0.00s)
+=== RUN   TestLicencias
+--- PASS: TestLicencias (0.00s)
+=== RUN   TestFirmaYHuella
+--- PASS: TestFirmaYHuella (0.01s)
+=== RUN   TestCodegen
+--- PASS: TestCodegen (0.00s)
+=== RUN   TestSoloBasicoYPrecargaPagada
+--- PASS: TestSoloBasicoYPrecargaPagada (0.00s)
+=== RUN   TestPlanesParalelosSoloPresentes
+--- PASS: TestPlanesParalelosSoloPresentes (0.00s)
+=== RUN   TestFirmaCubreRedistributableYFirmwareBlob
+--- PASS: TestFirmaCubreRedistributableYFirmwareBlob (0.00s)
+=== RUN   TestMatchInsensibleMayusculasYClase
+--- PASS: TestMatchInsensibleMayusculasYClase (0.00s)
+=== RUN   TestBuildPlanVerifiedExigeFirma
+--- PASS: TestBuildPlanVerifiedExigeFirma (0.00s)
+=== RUN   TestSinImpresoraEnLoBasico
+--- PASS: TestSinImpresoraEnLoBasico (0.00s)
+=== RUN   TestCodegenSeguro
+--- PASS: TestCodegenSeguro (0.00s)
+=== RUN   TestCatalogoWifiLicenciasVerificadas
+--- PASS: TestCatalogoWifiLicenciasVerificadas (0.00s)
+=== RUN   TestWifiAceptaRedistribuibleSoloHardwarePresente
+--- PASS: TestWifiAceptaRedistribuibleSoloHardwarePresente (0.00s)
+=== RUN   TestWifiRechazaPropietarioAunqueVengaFirmado
+--- PASS: TestWifiRechazaPropietarioAunqueVengaFirmado (0.00s)
+=== RUN   TestWifiRechazaAlterado
+--- PASS: TestWifiRechazaAlterado (0.01s)
+=== RUN   TestWifiRechazaDesconocidoEnEspanolSencillo
+--- PASS: TestWifiRechazaDesconocidoEnEspanolSencillo (0.00s)
+=== RUN   TestWifiBlobNoEntraPorPuertaGenerica
+--- PASS: TestWifiBlobNoEntraPorPuertaGenerica (0.00s)
+=== RUN   TestPaqueteWifiSoloRedistribuibles
+--- PASS: TestPaqueteWifiSoloRedistribuibles (0.00s)
+PASS
+ok  	chase/driverdemanda	1.058s
+exit=0

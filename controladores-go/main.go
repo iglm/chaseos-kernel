@@ -168,6 +168,15 @@ func BuildPlan(dev Device, catalog []Entry) (Plan, error) {
 	if !BasicClass(dev.Class) {
 		return Plan{}, fmt.Errorf("clase %q fuera de lo basico de ChaseOS (wifi/red, discos, pantalla, teclado/raton, audio/microfono; sin impresora); no se carga por defecto", dev.Class)
 	}
+	if e.FirmwareBlob && strings.EqualFold(dev.Class, "wifi") {
+		// M-444: el firmware WiFi no entra por la puerta genérica,
+		// que solo exige un LicenseRef-* cualquiera. Debe pasar la
+		// puerta por familia de wifi_firmware.go, donde la licencia
+		// declarada coincide exactamente con la verificada en la
+		// fuente (así Broadcom b43 y licencias inventadas quedan
+		// fuera aunque el manifiesto se declare redistribuible).
+		return Plan{}, fmt.Errorf("No puedo usar este WiFi todavía: su archivo de arranque debe pasar la puerta de firmware WiFi por familia (SeleccionarDescargasWifi y VerificarYPlanificarWifi), no la puerta genérica de controladores")
+	}
 	if e.EnterprisePreload && !e.PreloadPaid {
 		return Plan{}, fmt.Errorf("precarga empresarial sin pago verificado: para la persona es bajo demanda; la precarga de fabrica es servicio comercial pagado")
 	}
