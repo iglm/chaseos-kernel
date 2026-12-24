@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **23.552
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **25.600
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -33,6 +33,13 @@ con auxiliares según el equipo.
   con el comando `calibrar` (etapa 7, M-395: en QEMU la segunda
   medición dio 995 ticks/s tras fijar 1000 Hz). La terminal
   duerme con `hlt` entre ticks en vez de girar sondeando puertos.
+- **Disco virtio-blk legacy propio** (etapa 9a, M-402, comando
+  `disco`, marcador `CHASEOS_RUST_VIRTIO_BLK_OK`): descubrimiento
+  PCI `1AF4:1001`, BAR0 de E/S, negociación legacy y virtqueue
+  propia con DMA; en QEMU leyó el sector 0 de un disco raw de
+  16 MiB (PCI 0:3.0, cola 256) y la marca
+  `CHASEOS-DISCO-ETAPA9` volvió en memoria con estado 0. Sin
+  FAT, sin escritura y sin NVMe/AHCI todavía.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -95,7 +102,8 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 ## Límites honestos
 
 Paginación identidad de anillo 0 todavía sin protección entre
-procesos ni NX, sin disco/red/Wi-Fi, sin sistema de
+procesos ni NX, disco solo virtio-blk legacy en QEMU (sin
+FAT ni NVMe/AHCI), sin red/Wi-Fi, sin sistema de
 archivos, sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

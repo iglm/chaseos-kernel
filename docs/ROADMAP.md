@@ -26,7 +26,16 @@ aplique, prueba en hardware real declarada como tal.
    0 descartadas, 0 espurias).
    Falta: planificador preemptivo sobre esos ticks y modo
    x2APIC declarado sin encender (IOAPIC llega con disco/red).
-4. Disco virtio-blk en QEMU + FAT de solo lectura; luego NVMe/AHCI.
+4. 🟡 Disco virtio-blk en QEMU: ✅ etapa 9a (2026-12-23, M-402)
+   transporte legacy PCI propio (BAR0 de E/S, negociación,
+   virtqueue con descriptores cabecera/datos/estado, DMA y
+   sondeo del anillo usado sin IRQ de disco todavía); el
+   comando `disco` lee el sector 0 de un raw de 16 MiB y solo
+   declara `CHASEOS_RUST_VIRTIO_BLK_OK` si la marca
+   `CHASEOS-DISCO-ETAPA9` vuelve por DMA (QEMU: PCI 0:3.0,
+   cola 256, 513 bytes usados, estado 0). Falta: FAT de solo
+   lectura sobre esa lectura, escritura, IRQ de disco y luego
+   NVMe/AHCI para hardware real.
 5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.

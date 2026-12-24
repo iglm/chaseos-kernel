@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 8 (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 9a (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -22,10 +22,13 @@
 //! cache para el framebuffer GOP si el firmware lo coloca en
 //! 4 GiB o mas; comando `paginacion`, M-398) y tareas
 //! cooperativas (la preempcion llega cuando el planificador
-//! use esos ticks).
+//! use esos ticks) y disco virtio-blk legacy por PCI con
+//! virtqueue propia: el comando `disco` lee el sector 0 por
+//! DMA y verifica su marca (etapa 9a, M-402).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
-//! proteccion entre procesos todavia), sin disco/red/Wi-Fi,
+//! proteccion entre procesos todavia), disco solo virtio-blk
+//! legacy en QEMU (sin NVMe/AHCI ni FAT todavia), sin red/Wi-Fi,
 //! sin sistema de archivos, sin procesos de usuario. Marcadores
 //! solo cuando son verdad.
 
@@ -202,6 +205,14 @@ unsafe fn inb(port: u16) -> u8 {
 }
 unsafe fn outl(port: u16, value: u32) {
     asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
+}
+unsafe fn outw(port: u16, value: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
+}
+unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
+    value
 }
 unsafe fn inl(port: u16) -> u32 {
     let value: u32;
@@ -2129,6 +2140,174 @@ unsafe fn report_pci() {
     }
 }
 
+
+unsafe fn pci_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
+    let addr = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
+    outl(0xCF8, addr);
+    outl(0xCFC, value);
+}
+
+// ---------------- disco virtio-blk legacy (etapa 9a, M-402) ----------------
+// Transporte legacy PCI (virtio 0.9.5): BAR0 es puertos de E/S.
+// Registros: +0x00 host features, +0x04 guest features,
+// +0x08 queue address (PFN), +0x0C queue size, +0x0E queue
+// select, +0x10 queue notify, +0x12 device status, +0x13 ISR,
+// +0x14 config del bloque (capacidad u64 en sectores de 512).
+// La lectura es DMA real: tres descriptores (cabecera, datos,
+// estado) en una virtqueue propia y sondeo del anillo usado,
+// sin IRQ de disco todavia. Solo se declara OK si el sector 0
+// trae la marca que la prueba escribio en la imagen.
+
+unsafe fn report_disk() {
+    // Buscar virtio-blk legacy: vendedor 0x1AF4, dispositivo
+    // 0x1001 (el moderno 0x1042 llega con transporte MMIO/PCIe).
+    let mut found: Option<(u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                if id & 0xFFFF == 0x1AF4 && (id >> 16) & 0xFFFF == 0x1001 {
+                    found = Some((bus, dev, func));
+                }
+            }
+        }
+    }
+    let (bus, dev, func) = match found {
+        Some(v) => v,
+        None => {
+            print("disco virtio-blk legacy: no encontrado en PCI\n");
+            print("sin promesa falsa: NVMe/AHCI y FAT llegan despues; Debian cubre hardware real\n");
+            return;
+        }
+    };
+    // Encender E/S y bus mastering (DMA) en el comando PCI.
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0005);
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    if bar0 & 0x1 == 0 {
+        print("disco virtio-blk: BAR0 no es de E/S, transporte no soportado todavia\n");
+        return;
+    }
+    let io = (bar0 & !0x3) as u16;
+    // Reinicio y reconocimiento segun el protocolo legacy.
+    outb(io + 0x12, 0x00);
+    outb(io + 0x12, 0x01); // ACKNOWLEDGE
+    outb(io + 0x12, 0x03); // + DRIVER
+    let host_features = inl(io);
+    outl(io + 0x04, 0); // guest features: ninguna opcional
+    let capacity = (inl(io + 0x14) as u64) | ((inl(io + 0x18) as u64) << 32);
+    // Cola 0: tamano que ofrece el dispositivo.
+    outw(io + 0x0E, 0);
+    let qsize = inw(io + 0x0C) as u64;
+    if qsize == 0 || qsize > 1024 {
+        print("disco virtio-blk: tamano de cola invalido\n");
+        return;
+    }
+    // Memoria de la virtqueue: descriptores, anillo disponible
+    // y anillo usado alineado a pagina (exigencia legacy).
+    let desc_bytes = 16 * qsize;
+    let avail_bytes = 6 + 2 * qsize;
+    let used_off = (desc_bytes + avail_bytes + 4095) & !4095;
+    let used_bytes = 6 + 8 * qsize;
+    let mark = arena_mark();
+    let queue = arena_alloc(used_off + used_bytes, 4096);
+    let buffers = arena_alloc(4096, 4096);
+    if queue.is_null() || buffers.is_null() {
+        print("disco virtio-blk: sin memoria para la virtqueue\n");
+        arena_rewind(mark);
+        return;
+    }
+    ptr::write_bytes(queue, 0, (used_off + used_bytes) as usize);
+    ptr::write_bytes(buffers, 0, 4096);
+    // Cabecera de peticion en buffers+0: tipo 0 (leer), sector 0.
+    // Datos en buffers+512, byte de estado en buffers+1024.
+    let header = buffers;
+    let data = buffers.add(512);
+    let status = buffers.add(1024);
+    ptr::write_volatile(status, 0xFF);
+    let desc = |i: u64, addr: *mut u8, len: u32, flags: u16, next: u16| {
+        let d = queue.add((16 * i) as usize);
+        ptr::write_volatile(d as *mut u64, addr as u64);
+        ptr::write_volatile(d.add(8) as *mut u32, len);
+        ptr::write_volatile(d.add(12) as *mut u16, flags);
+        ptr::write_volatile(d.add(14) as *mut u16, next);
+    };
+    desc(0, header, 16, 1, 1); // NEXT
+    desc(1, data, 512, 1 | 2, 2); // NEXT | WRITE (el disco escribe)
+    desc(2, status, 1, 2, 0); // WRITE
+    // Anillo disponible: sin IRQ (bit 0), una entrada: descriptor 0.
+    let avail = queue.add(desc_bytes as usize);
+    ptr::write_volatile(avail as *mut u16, 1);
+    ptr::write_volatile(avail.add(4) as *mut u16, 0);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    ptr::write_volatile(avail.add(2) as *mut u16, 1);
+    // Entregar la cola al dispositivo y declarar DRIVER_OK.
+    outl(io + 0x08, (queue as u64 >> 12) as u32);
+    outb(io + 0x12, 0x07); // ACK | DRIVER | DRIVER_OK
+    core::sync::atomic::fence(Ordering::SeqCst);
+    outw(io + 0x10, 0); // notify cola 0
+    // Sondear el anillo usado con espera acotada.
+    let used = queue.add(used_off as usize);
+    let mut spins: u64 = 0;
+    while ptr::read_volatile(used.add(2) as *const u16) == 0 && spins < 50_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    let used_idx = ptr::read_volatile(used.add(2) as *const u16);
+    let used_len = ptr::read_volatile(used.add(8) as *const u32);
+    let st = ptr::read_volatile(status);
+    print("disco virtio-blk legacy pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" io ");
+    print_hex(io as u64, 4);
+    print(" capacidad MiB ");
+    print_u64(capacity * 512 / (1024 * 1024));
+    print(" cola ");
+    print_u64(qsize);
+    print(" host-features ");
+    print_hex(host_features as u64, 8);
+    print("\n");
+    let expected = b"CHASEOS-DISCO-ETAPA9";
+    let mut marca_ok = used_idx >= 1 && st == 0;
+    for i in 0..expected.len() {
+        if ptr::read_volatile(data.add(i)) != expected[i] {
+            marca_ok = false;
+        }
+    }
+    print("sector 0 leido por DMA, usado idx ");
+    print_u64(used_idx as u64);
+    print(" bytes ");
+    print_u64(used_len as u64);
+    print(" estado ");
+    print_u64(st as u64);
+    print(" inicio \"");
+    for i in 0..expected.len() {
+        let b = [ptr::read_volatile(data.add(i))];
+        if b[0] >= 0x20 && b[0] < 0x7F {
+            print(core::str::from_utf8_unchecked(&b));
+        } else {
+            print(".");
+        }
+    }
+    print("\"\n");
+    arena_rewind(mark);
+    if marca_ok {
+        serial_write("CHASEOS_RUST_VIRTIO_BLK_OK\n");
+    } else {
+        print("disco virtio-blk: la marca del sector 0 no coincide, sin OK\n");
+    }
+}
+
 // ---------------- Chase init y tareas cooperativas ----------------
 
 unsafe fn report_init() {
@@ -2142,6 +2321,7 @@ unsafe fn report_init() {
     print("  temporizador APIC (IRQ) ..... ok\n");
     print("  calibracion APIC vs RTC ..... comando calibrar\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
+    print("  disco virtio-blk legacy ..... comando disco\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -2167,8 +2347,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC\n");
-    print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (comando disco)\n");
+    print("siguientes: FAT de solo lectura sobre virtio-blk, virtio-net, USB HID, NVMe/AHCI\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -2266,6 +2446,7 @@ unsafe fn print_help() {
     print("  pci       escaneo PCI propio\n");
     print("  reloj     fecha y hora RTC\n");
     print("  drivers   drivers propios y siguientes\n");
+    print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -2324,6 +2505,8 @@ unsafe fn execute(line: &[u8]) {
         report_rtc();
     } else if eq(cmd, "drivers") {
         report_drivers();
+    } else if eq(cmd, "disco") || eq(cmd, "disk") {
+        report_disk();
     } else if eq(cmd, "tareas") {
         run_tasks();
     } else if eq(cmd, "gdt") {
@@ -2367,8 +2550,8 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 8: Rust no_std, cero crates,\n");
-        print("paginacion propia 4 GiB, teclado por IRQ1, sin Linux ni\n");
+        print("ChaseOS nucleo hibrido etapa 9a: Rust no_std, cero crates,\n");
+        print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
