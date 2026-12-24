@@ -3372,6 +3372,305 @@ unsafe fn tcp_parse(
     })
 }
 
+// Etapa 10e (M-417): cliente DNS propio minimo, cero crates.
+// Consulta A por UDP al servidor DNS que entrego el arriendo
+// DHCP (en QEMU, 10.0.2.3: el proxy DNS de la red de usuario,
+// que resuelve con el resolvedor del anfitrion; no hace falta
+// UDP saliente directo a internet). La respuesta solo vale si
+// vuelve del servidor y puerto esperados, con nuestro id, QR=1,
+// rcode=0, la misma pregunta y al menos un registro A parseado
+// siguiendo punteros de compresion con topes acotados. Sin eso
+// no hay marcador: nunca se inventa una IP resuelta.
+const DNS_ID: u16 = 0x4344; // "CD"
+const DNS_SRC_PORT: u16 = 0x4344;
+
+unsafe fn dns_send(
+    tx: &NetQueue,
+    io: u16,
+    tx_idx: u16,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dns_ip: &[u8; 4],
+) -> bool {
+    // Pregunta: example.com, tipo A (1), clase IN (1).
+    let qname: &[u8] = b"\x07example\x03com\x00";
+    let dns_len = 12 + qname.len() + 4;
+    let udp_len = 8 + dns_len;
+    let frame_len = 14 + 20 + udp_len;
+    let f = tx.buffer.add(10);
+    for i in 0..frame_len {
+        ptr::write_volatile(f.add(i), 0);
+    }
+    for i in 0..6 {
+        ptr::write_volatile(f.add(i), gateway_mac[i]);
+        ptr::write_volatile(f.add(6 + i), mac[i]);
+    }
+    ptr::write_volatile(f.add(12), 0x08);
+    ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+    let ip = f.add(14);
+    ptr::write_volatile(ip, 0x45);
+    ptr::write_volatile(ip.add(2), ((20 + udp_len) >> 8) as u8);
+    ptr::write_volatile(ip.add(3), (20 + udp_len) as u8);
+    ptr::write_volatile(ip.add(4), 0x43); // id "CD"
+    ptr::write_volatile(ip.add(5), 0x44);
+    ptr::write_volatile(ip.add(6), 0x40); // DF
+    ptr::write_volatile(ip.add(8), 64); // TTL
+    ptr::write_volatile(ip.add(9), 17); // UDP
+    for i in 0..4 {
+        ptr::write_volatile(ip.add(12 + i), src_ip[i]);
+        ptr::write_volatile(ip.add(16 + i), dns_ip[i]);
+    }
+    let ip_csum = ip_checksum(ip, 20);
+    ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+    ptr::write_volatile(ip.add(11), ip_csum as u8);
+    let udp = ip.add(20);
+    ptr::write_volatile(udp, (DNS_SRC_PORT >> 8) as u8);
+    ptr::write_volatile(udp.add(1), DNS_SRC_PORT as u8);
+    ptr::write_volatile(udp.add(3), 53); // puerto DNS
+    ptr::write_volatile(udp.add(4), (udp_len >> 8) as u8);
+    ptr::write_volatile(udp.add(5), udp_len as u8);
+    let dns = udp.add(8);
+    ptr::write_volatile(dns, (DNS_ID >> 8) as u8);
+    ptr::write_volatile(dns.add(1), DNS_ID as u8);
+    ptr::write_volatile(dns.add(2), 0x01); // RD: recursion deseada
+    ptr::write_volatile(dns.add(5), 1); // QDCOUNT = 1
+    for i in 0..qname.len() {
+        ptr::write_volatile(dns.add(12 + i), qname[i]);
+    }
+    ptr::write_volatile(dns.add(12 + qname.len() + 1), 1); // QTYPE A
+    ptr::write_volatile(dns.add(12 + qname.len() + 3), 1); // QCLASS IN
+    // Checksum UDP con pseudo-encabezado, como en DHCP/TCP.
+    let mut sum: u32 = 17 + udp_len as u32;
+    for i in (0..4).step_by(2) {
+        sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
+        sum += ((dns_ip[i] as u32) << 8) | dns_ip[i + 1] as u32;
+    }
+    let mut i = 0usize;
+    while i + 1 < udp_len {
+        sum += ((ptr::read_volatile(udp.add(i)) as u32) << 8)
+            | ptr::read_volatile(udp.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < udp_len {
+        sum += (ptr::read_volatile(udp.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let mut udp_csum = !(sum as u16);
+    if udp_csum == 0 {
+        udp_csum = 0xFFFF; // cero significa "sin checksum" en UDP
+    }
+    ptr::write_volatile(udp.add(6), (udp_csum >> 8) as u8);
+    ptr::write_volatile(udp.add(7), udp_csum as u8);
+    ptr::write_volatile(tx.queue.add(8) as *mut u32, (10 + frame_len) as u32);
+    net_repost(tx, io, 1, tx_idx);
+    net_wait_used(tx, tx_idx).is_some()
+}
+
+// Salta un nombre DNS (etiquetas o puntero de compresion) y
+// devuelve el desplazamiento tras el nombre en el flujo, o
+// None si se sale del mensaje o el puntero es invalido.
+unsafe fn dns_skip_name(msg: *mut u8, msg_len: usize, mut off: usize) -> Option<usize> {
+    loop {
+        if off >= msg_len {
+            return None;
+        }
+        let len = ptr::read_volatile(msg.add(off)) as usize;
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            if off + 1 >= msg_len {
+                return None;
+            }
+            let target =
+                (((len & 0x3F) << 8) | ptr::read_volatile(msg.add(off + 1)) as usize) as usize;
+            if target >= msg_len {
+                return None;
+            }
+            // El nombre comprimido ocupa 2 bytes en el flujo;
+            // validamos el destino sin seguirlo en el flujo.
+            let mut probe = target;
+            let mut probe_jumps = 0usize;
+            loop {
+                if probe >= msg_len {
+                    return None;
+                }
+                let plen = ptr::read_volatile(msg.add(probe)) as usize;
+                if plen == 0 {
+                    break;
+                }
+                if plen & 0xC0 == 0xC0 {
+                    if probe + 1 >= msg_len || probe_jumps >= 8 {
+                        return None;
+                    }
+                    probe = ((plen & 0x3F) << 8)
+                        | ptr::read_volatile(msg.add(probe + 1)) as usize;
+                    probe_jumps += 1;
+                    continue;
+                }
+                if plen & 0xC0 != 0 || probe + 1 + plen > msg_len {
+                    return None;
+                }
+                probe += 1 + plen;
+            }
+            return Some(off + 2);
+        }
+        if len & 0xC0 != 0 || off + 1 + len > msg_len {
+            return None;
+        }
+        off += 1 + len;
+    }
+}
+
+unsafe fn dns_parse(
+    r: *mut u8,
+    len: u32,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dns_ip: &[u8; 4],
+) -> Option<([u8; 4], u32, u16)> {
+    if len < 10 + 14 + 20 + 8 + 12 {
+        return None;
+    }
+    if ptr::read_volatile(r.add(12)) != 0x08 || ptr::read_volatile(r.add(13)) != 0x00 {
+        return None;
+    }
+    // Destino Ethernet nuestro; el origen puede ser el gateway
+    // o el propio servidor DNS si esta en la subred (en QEMU
+    // 10.0.2.3 responde con su MAC 52:55:0a:00:02:03, medido).
+    // La identidad se verifica abajo por IP, puertos, id DNS y
+    // checksums, no solo por la MAC de origen.
+    let _ = gateway_mac;
+    for i in 0..6 {
+        if ptr::read_volatile(r.add(i)) != mac[i] {
+            return None;
+        }
+    }
+    let ip = r.add(14);
+    let ihl = (ptr::read_volatile(ip) & 0x0F) as usize * 4;
+    if ptr::read_volatile(ip) >> 4 != 4 || ihl < 20 || ptr::read_volatile(ip.add(9)) != 17 {
+        return None;
+    }
+    let ip_total = ((ptr::read_volatile(ip.add(2)) as usize) << 8)
+        | ptr::read_volatile(ip.add(3)) as usize;
+    if ip_total < ihl + 8 || 14 + ip_total > (len - 10) as usize {
+        return None;
+    }
+    if ip_checksum(ip, ihl) != 0 {
+        return None;
+    }
+    for i in 0..4 {
+        if ptr::read_volatile(ip.add(12 + i)) != dns_ip[i]
+            || ptr::read_volatile(ip.add(16 + i)) != src_ip[i]
+        {
+            return None;
+        }
+    }
+    let udp = ip.add(ihl);
+    let src_port = ((ptr::read_volatile(udp) as u16) << 8) | ptr::read_volatile(udp.add(1)) as u16;
+    let dst_port =
+        ((ptr::read_volatile(udp.add(2)) as u16) << 8) | ptr::read_volatile(udp.add(3)) as u16;
+    if src_port != 53 || dst_port != DNS_SRC_PORT {
+        return None;
+    }
+    let udp_len = ((ptr::read_volatile(udp.add(4)) as usize) << 8)
+        | ptr::read_volatile(udp.add(5)) as usize;
+    if udp_len < 8 + 12 || udp_len > ip_total - ihl {
+        return None;
+    }
+    // Checksum UDP recibido si viene presente (no cero).
+    let recv_csum =
+        ((ptr::read_volatile(udp.add(6)) as u16) << 8) | ptr::read_volatile(udp.add(7)) as u16;
+    if recv_csum != 0 {
+        let mut sum: u32 = 17 + udp_len as u32;
+        for i in (0..4).step_by(2) {
+            sum += ((dns_ip[i] as u32) << 8) | dns_ip[i + 1] as u32;
+            sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
+        }
+        let mut i = 0usize;
+        while i + 1 < udp_len {
+            sum += ((ptr::read_volatile(udp.add(i)) as u32) << 8)
+                | ptr::read_volatile(udp.add(i + 1)) as u32;
+            i += 2;
+        }
+        if i < udp_len {
+            sum += (ptr::read_volatile(udp.add(i)) as u32) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        if sum as u16 != 0xFFFF {
+            return None;
+        }
+    }
+    let msg = udp.add(8);
+    let msg_len = udp_len - 8;
+    let be16 = |off: usize| -> u16 {
+        ((ptr::read_volatile(msg.add(off)) as u16) << 8)
+            | ptr::read_volatile(msg.add(off + 1)) as u16
+    };
+    if be16(0) != DNS_ID {
+        return None;
+    }
+    let flags = be16(2);
+    if flags & 0x8000 == 0 || flags & 0x000F != 0 {
+        return None; // no es respuesta, o rcode de error
+    }
+    let qd = be16(4);
+    let an = be16(6);
+    if qd != 1 || an == 0 {
+        return None;
+    }
+    // La pregunta debe ser la nuestra: example.com A IN.
+    let qname: &[u8] = b"\x07example\x03com\x00";
+    if msg_len < 12 + qname.len() + 4 {
+        return None;
+    }
+    for i in 0..qname.len() {
+        if ptr::read_volatile(msg.add(12 + i)) != qname[i] {
+            return None;
+        }
+    }
+    let mut off = 12 + qname.len();
+    if be16(off) != 1 || be16(off + 2) != 1 {
+        return None;
+    }
+    off += 4;
+    // Recorrer respuestas hasta el primer registro A.
+    for _ in 0..an {
+        off = dns_skip_name(msg, msg_len, off)?;
+        if off + 10 > msg_len {
+            return None;
+        }
+        let rtype = be16(off);
+        let rclass = be16(off + 2);
+        let ttl = ((be16(off + 4) as u32) << 16) | be16(off + 6) as u32;
+        let rdlen = be16(off + 8) as usize;
+        off += 10;
+        if off + rdlen > msg_len {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let addr = [
+                ptr::read_volatile(msg.add(off)),
+                ptr::read_volatile(msg.add(off + 1)),
+                ptr::read_volatile(msg.add(off + 2)),
+                ptr::read_volatile(msg.add(off + 3)),
+            ];
+            if addr == [0, 0, 0, 0] {
+                return None;
+            }
+            return Some((addr, ttl, an));
+        }
+        off += rdlen;
+    }
+    None
+}
+
 unsafe fn report_net() {
     let mut found: Option<(u32, u32, u32)> = None;
     for bus in 0..=255u32 {
@@ -3654,6 +3953,7 @@ unsafe fn report_net() {
     // tramas ajenas toleradas por fase republicando el RX.
     let mut dhcp_ok = false;
     let mut tcp_ok = false;
+    let mut dns_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -3948,6 +4248,49 @@ unsafe fn report_net() {
                                         if !tcp_ok {
                                             print("red virtio-net: la conexion TCP no verifico, sin OK de etapa 10d\n");
                                         }
+                                        // Etapa 10e (M-417): DNS
+                                        // propio al servidor del
+                                        // arriendo, tras el TCP.
+                                        net_repost(&rx, io, 0, rx_idx);
+                                        let dns_tx = dns_send(
+                                            &tx, io, tx_idx, &mac, &gateway_mac,
+                                            &src_ip, &ack.dns,
+                                        );
+                                        tx_idx += 1;
+                                        print("dns consulta A example.com a ");
+                                        print_ip(&ack.dns);
+                                        print(" udp 0x4344->53, tx usado ");
+                                        print(if dns_tx { "si" } else { "no" });
+                                        print("\n");
+                                        if dns_tx {
+                                            for _ in 0..8 {
+                                                match net_wait_used(&rx, rx_idx) {
+                                                    Some(len) => {
+                                                        let parsed = dns_parse(
+                                                            rx.buffer.add(10), len, &mac,
+                                                            &gateway_mac, &src_ip, &ack.dns,
+                                                        );
+                                                        rx_idx += 1;
+                                                        if let Some((addr, ttl, answers)) = parsed {
+                                                            print("dns respuesta: example.com -> ");
+                                                            print_ip(&addr);
+                                                            print(" ttl s ");
+                                                            print_u64(ttl as u64);
+                                                            print(" respuestas ");
+                                                            print_u64(answers as u64);
+                                                            print("\n");
+                                                            dns_ok = true;
+                                                            break;
+                                                        }
+                                                        net_repost(&rx, io, 0, rx_idx);
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                        }
+                                        if !dns_ok {
+                                            print("red virtio-net: la respuesta DNS no verifico, sin OK de etapa 10e\n");
+                                        }
                                     }
                                     break;
                                 }
@@ -3980,6 +4323,9 @@ unsafe fn report_net() {
     }
     if tcp_ok {
         serial_write("CHASEOS_RUST_TCP_OK\n");
+    }
+    if dns_ok {
+        serial_write("CHASEOS_RUST_DNS_OK\n");
     }
 }
 
@@ -4293,7 +4639,7 @@ unsafe fn report_init() {
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
-    print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP)\n");
+    print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)\n");
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
@@ -4320,8 +4666,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red), audio AC97 salida+microfono DMA (audio)\n");
-    print("siguientes: DNS, TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio)\n");
+    print("siguientes: TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -4421,7 +4767,7 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
-    print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP DORA y TCP HTTP\n");
+    print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -4535,9 +4881,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 11b: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 11b+10e: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP, ping ICMP, DHCP y TCP, audio AC97\n");
+        print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");

@@ -14,11 +14,12 @@ cp "$ROOT/kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi" \
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 [ -f "$CODE" ] || { echo "OVMF no encontrado (paquete ovmf)" >&2; exit 1; }
 TMP=$(mktemp -d)
-QPID=""; CPID=""; SPID=""
+QPID=""; CPID=""; SPID=""; DPID=""
 cleanup() {
   [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true
   [ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true
   [ -n "$SPID" ] && kill "$SPID" 2>/dev/null || true
+  [ -n "$DPID" ] && kill "$DPID" 2>/dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -118,15 +119,97 @@ conn.close()
 srv.close()
 PYTCP
 SPID=$!
+# Etapa 10e (M-417): respondedor DNS determinista en el hub
+# de QEMU. El UDP saliente de esta VM esta bloqueado (medido:
+# Operation not permitted al nameserver del anfitrion), asi
+# que el proxy DNS de la red de usuario no puede resolver
+# nombres reales aqui. Igual que el TCP con guestfwd, la
+# prueba pone un servidor DNS local: un proceso Python unido
+# al hub de QEMU por socket que ve la trama Ethernet
+# real de la consulta (10.0.2.3:53) y responde con una trama
+# Ethernet/IP/UDP/DNS real y checksums correctos. El kernel
+# consulta y parsea de verdad; en hardware real el DNS
+# vendra del DHCP de la red y respondera un servidor real.
+python3 - "$TMP" <<'PYDNS' &
+import socket, struct, sys
+tmp = sys.argv[1]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 19001))
+srv.listen(1)
+srv.settimeout(180)
+open(tmp + "/dns.ready", "w").write("listo\n")
+def csum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum(struct.unpack(">%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+conn, _ = srv.accept()
+conn.settimeout(180)
+def recv_exact(n):
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            raise EOFError
+        data += chunk
+    return data
+while True:
+    # Socket de QEMU: cada trama va precedida por su longitud
+    # en 4 bytes big-endian.
+    flen = struct.unpack(">I", recv_exact(4))[0]
+    frame = recv_exact(flen)
+    if len(frame) < 14 + 20 + 8 + 12 or frame[12:14] != b"\x08\x00":
+        continue
+    ip = frame[14:]
+    ihl = (ip[0] & 0x0F) * 4
+    if ip[9] != 17 or ip[16:20] != bytes([10, 0, 2, 3]):
+        continue
+    udp = ip[ihl:]
+    sport, dport, ulen = struct.unpack(">HHH", udp[:6])
+    if dport != 53:
+        continue
+    dns = udp[8:ulen]
+    open(tmp + "/dns-request.log", "wb").write(dns)
+    guest_mac, guest_ip = frame[6:12], ip[12:16]
+    # Respuesta DNS: QR+RD+RA, qd=1 an=1, nombre comprimido,
+    # A 93.184.215.14 (dato determinista de la prueba), TTL 300.
+    resp_dns = dns[0:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+    resp_dns += dns[12:]
+    resp_dns += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 300, 4)
+    resp_dns += bytes([93, 184, 215, 14])
+    resp_udp_len = 8 + len(resp_dns)
+    resp_ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + resp_udp_len,
+                          0x4344, 0x4000, 64, 17, 0)
+    resp_ip += bytes([10, 0, 2, 3]) + guest_ip
+    resp_ip = resp_ip[:10] + struct.pack(">H", csum(resp_ip)) + resp_ip[12:]
+    pseudo = bytes([10, 0, 2, 3]) + guest_ip + struct.pack(">BBH", 0, 17, resp_udp_len)
+    resp_udp = struct.pack(">HHHH", 53, sport, resp_udp_len, 0) + resp_dns
+    ucs = csum(pseudo + resp_udp) or 0xFFFF
+    resp_udp = resp_udp[:6] + struct.pack(">H", ucs) + resp_udp[8:]
+    resp_frame = guest_mac + bytes([0x52, 0x55, 0x0A, 0, 2, 3]) + b"\x08\x00"
+    resp_frame += resp_ip + resp_udp
+    conn.sendall(struct.pack(">I", len(resp_frame)) + resp_frame)
+    break
+srv.close()
+PYDNS
+DPID=$!
 i=0
-while [ ! -f "$TMP/tcp.ready" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
-[ -f "$TMP/tcp.ready" ] || { echo "FALLO: servidor TCP local no arranco" >&2; exit 1; }
+while [ ! -f "$TMP/dns.ready" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+[ -f "$TMP/dns.ready" ] || { echo "FALLO: respondedor DNS local no arranco" >&2; exit 1; }
 mkfifo "$TMP/ser.in" "$TMP/ser.out" "$TMP/mon.in" "$TMP/mon.out"
 qemu-system-x86_64 -machine q35 -m 256M \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$TMP/VARS.fd" \
   -drive file=fat:rw:"$ESP",format=raw,if=ide \
-  -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:18080 -device virtio-net-pci,netdev=n0,disable-modern=on \
+  -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:18080 \
+  -netdev hubport,id=hub0,hubid=0,netdev=n0 \
+  -netdev socket,id=sock0,connect=127.0.0.1:19001 \
+  -netdev hubport,id=hub1,hubid=0,netdev=sock0 \
+  -netdev hubport,id=hubg,hubid=0 \
+  -device virtio-net-pci,netdev=hubg,disable-modern=on \
   -drive file="$TMP/disco.img",format=raw,if=none,id=disco0 \
   -device virtio-blk-pci,drive=disco0,disable-modern=on \
   -audiodev none,id=snd0 -device AC97,audiodev=snd0 \
@@ -179,7 +262,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "dns consulta A example.com a 10.0.2.3" "dns respuesta: example.com -> 93.184.215.14" "ttl s" CHASEOS_RUST_DNS_OK "teclado PS/2 por IRQ1 vector 41" "raton PS/2 por IRQ12 vector 52" "paquetes completos:" CHASEOS_RUST_PS2_MOUSE_OK "audio AC97 pci" "codec listo si" "volumen maestro 0x0a0a" "fuente microfono" "tasas dac 48000 adc 48000 Hz" "pcm salida dma: 4800 cuadros" "tono 440 Hz" "fin de buffer si" "microfono captura dma: 4800 cuadros" "rms" CHASEOS_RUST_AC97_OK "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -191,6 +274,8 @@ awk '/ticks APIC por segundo RTC:/{n++; v=$6} END{
   }
   print "segunda medicion tras calibrar: " v " ticks/s (meta 1000)"
 }' "$TMP/serial.log"
+python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert b'example' in d and d[2] & 1, d" "$TMP/dns-request.log" || { echo "FALLO: el servidor DNS local no recibio la consulta del kernel" >&2; exit 1; }
+echo "servidor DNS local recibio la consulta A del kernel"
 grep -q "GET / HTTP/1.0" "$TMP/tcp-request.log" || {
   echo "FALLO: el servidor local no recibio el GET del kernel" >&2; exit 1; }
 echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
@@ -200,4 +285,4 @@ echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
 # tope); none entrega silencio de entrada y descarta la
 # salida, asi el DMA completa en ambos sentidos y la evidencia
 # es el fin de buffer verificado por el kernel en los dos.
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 11b"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 11b+10e"

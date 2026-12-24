@@ -1,0 +1,208 @@
+    Finished `release` profile [optimized] target(s) in 0.22s
+imagen FAT16 de prueba: datos en sector 161 HOLA.TXT 1500 bytes clusters 2->5
+qemu-system-x86_64: terminating on signal 15 from pid 59229 (sh)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x3,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+ChaseOS nucleo hibrido etapa 11b
+Rust no_std, cero crates, Chase init.
+paginacion propia instalada cr3=0x000000000d8d9000 ventanas altas=0
+ChaseOS nucleo hibrido etapa 11b
+Sin Linux ni Windows debajo: Rust habla con el hardware,
+Chase es el init. Escribe ayuda y pulsa Enter.
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+chase> CHASEOS_RUST_TERMINAL_OK
+a ayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  disco     disco virtio-blk: lee sector 0 por DMA
+  fat       FAT12/16 solo lectura: raiz y HOLA.TXT
+  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
+  excepcion prueba IDT propia con int3
+  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
+  temporizador ticks APIC por interrupcion
+  teclado   teclado PS/2 por IRQ1 y su contador
+  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones
+  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS
+  calibrar  mide APIC contra RTC y fija 1000 Hz
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  limpiar   limpia la pantalla
+  reiniciar / apagar
+chase> init
+Chase init (PID 1 conceptual) supervisa:
+  consola GOP + serial COM1 ... ok
+  teclado PS/2 por IRQ1 ....... ok (comando teclado)
+  raton PS/2 por IRQ12 ........ ok (comando raton)
+  asignador de memoria ........ ok
+  GDT propia (0x08/0x10) ...... ok
+  paginacion propia 4 GiB ..... comando paginacion
+  IDT propia (int3) ........... ok
+  temporizador APIC (IRQ) ..... ok
+  calibracion APIC vs RTC ..... comando calibrar
+  reloj RTC + escaneo PCI ..... ok
+  disco virtio-blk legacy ..... comando disco
+  FAT12/16 solo lectura ....... comando fat
+  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)
+  audio AC97 .................. comando audio (salida + microfono)
+  agente Chase en Go .......... espera espacio de usuario
+CHASEOS_RUST_INIT_OK
+chase> memoria
+regiones del mapa: 131
+RAM usable MiB: 201
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+chase> asignador
+asignador: 1 MiB reservado, patron verificado byte a byte: OK
+CHASEOS_RUST_ALLOC_OK
+chase> cpu
+CPU fabricante: AuthenticAMD
+chase> pci
+pci 0:0.0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1.0 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2.0 vendedor 0x1af4 dispositivo 0x1000 clase 0x0200 virtio
+pci 0:3.0 vendedor 0x1af4 dispositivo 0x1001 clase 0x0100 virtio
+pci 0:4.0 vendedor 0x8086 dispositivo 0x2415 clase 0x0401 intel
+pci 0:31.0 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+pci 0:31.2 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
+dispositivos PCI encontrados: 8
+CHASEOS_RUST_PCI_OK
+chase> reloj
+reloj RTC: 2026-12-24 07:22:38 UTC (segun CMOS)
+CHASEOS_RUST_RTC_OK
+chase> drivers
+drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), audio AC97 salida+microfono DMA (audio)
+siguientes: TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip
+sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico
+chase> disco
+disco virtio-blk legacy pci 0:3.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71006ed4
+sector 0 leido por DMA, usado idx 1 bytes 513 marca "CHASEOS-DISCO-ETAPA9" en desplazamiento 62
+CHASEOS_RUST_VIRTIO_BLK_OK
+chase> fat
+disco virtio-blk legacy pci 0:3.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71006ed4
+fat16 solo lectura: sectores/cluster 2 FAT en sector 1 raiz en sector 129 datos en sector 161 clusters 16303
+  CHASEOS (etiqueta de volumen)
+  HOLA.TXT cluster 2 bytes 1500
+  LEEME.TXT cluster 3 bytes 62
+contenido HOLA.TXT: "CHASEOS-FAT-ETAPA9B hola desde el kernel propio de ChaseOS. primer cluster del archivo, leido po"
+fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters, entradas raiz 2
+CHASEOS_RUST_FAT_OK
+chase> red
+red virtio-net legacy pci 0:2.0 io 0x65e0 mac 52:54:00:12:34:56 colas rx 256 tx 256 host-features 0x79bf8064
+arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx usado bytes 0
+arp respuesta: 10.0.2.2 esta en 52:55:0a:00:02:02, rx usado bytes 74
+icmp echo enviado a 10.0.2.2 desde 10.0.2.15 id 0x4348 secuencia 1, tx usado bytes 0
+icmp echo respuesta de 10.0.2.2, rx usado bytes 84
+dhcp discover broadcast udp 68->67 xid 0x43484350, tx usado si
+dhcp oferta: ip 10.0.2.15 mascara 255.255.255.0 puerta 10.0.2.2 dns 10.0.2.3 servidor 10.0.2.2 arriendo s 86400
+dhcp request broadcast pidiendo la ip ofertada, tx usado si
+dhcp ack: ip 10.0.2.15 confirmada por servidor 10.0.2.2 arriendo s 86400
+tcp syn a 10.0.2.100:80 desde 10.0.2.15 puerto 0x4348 seq 0x43485450, tx usado si
+tcp syn-ack verificado: ack es nuestro seq+1, seq servidor 0x00000001
+tcp ack+get http enviado, bytes 33, tx usado si
+tcp segmento flags 0x18 seq 0x00000002 ack 0x43485472 datos 102
+tcp fin+ack de cierre enviado tras la marca
+tcp segmento flags 0x10 seq 0x00000068 ack 0x43485473 datos 0
+tcp respuesta http: bytes datos 102 marca si cierre verificado si
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53, tx usado si
+dns respuesta: example.com -> 93.184.215.14 ttl s 300 respuestas 1
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+CHASEOS_RUST_TCP_OK
+CHASEOS_RUST_DNS_OK
+chase> tareas
+tareas cooperativas, 9 rodajas:
+  rodaja 1: tarea reloj paso 1
+  rodaja 2: tarea memoria paso 1
+  rodaja 3: tarea consola paso 1
+  rodaja 4: tarea reloj paso 2
+  rodaja 5: tarea memoria paso 2
+  rodaja 6: tarea consola paso 2
+  rodaja 7: tarea reloj paso 3
+  rodaja 8: tarea memoria paso 3
+  rodaja 9: tarea consola paso 3
+CHASEOS_RUST_TASKS_OK
+chase> gdt
+gdtr limite 39 base 0x000000000d8d6000
+selectores cs=0x0008 ds=0x0010 ss=0x0010 tr=0x0018
+descriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 con IST1 para #DF
+CHASEOS_RUST_GDT_OK
+chase> paginacion
+paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad
+cr3 0x000000000d8d9000 cr0 0x0000000080010033 cr4 0x0000000000000668
+0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)
+framebuffer GOP 0x0000000080000000 bajo 4 GiB, cubierto por identidad, ventanas altas 0
+CHASEOS_RUST_PAGING_OK
+chase> teclado
+teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara 0xf9 esclavo 0x30 mascara 0xef
+interrupciones de teclado contadas: 7, ultimo scancode 0xaa, descartadas por anillo lleno: 0, espurias PIC: 0
+CHASEOS_RUST_PS2_IRQ_OK
+chase> raton
+raton PS/2 por IRQ12 vector 52, PIC esclavo 0x30 mascara 0xef
+interrupciones de raton contadas: 10, paquetes completos: 3, desplazamiento acumulado dx=0 dy=0, botones (izq/der/centro bits): 0
+CHASEOS_RUST_PS2_MOUSE_OK
+chase> audio
+audio AC97 pci 0:4.0 vendedor 8086 dispositivo 0x2415 nam 0x6000 nabm 0x6400
+codec listo si glob_sta 0x00000100 id_extendido 0x0809 vendedor_codec 0x8384 0x7600
+volumen maestro 0x0a0a pcm 0x0808 microfono 0x0000 ganancia_grabacion 0x0a0a fuente microfono
+tasas dac 48000 adc 48000 Hz
+pcm salida dma: 4800 cuadros estereo 16 bits tono 440 Hz estado 0x000f fin de buffer si
+microfono captura dma: 4800 cuadros estado 0x000f rms 0 maximo 0 muestras_no_cero 0 (nivel medido; silencio sin fuente es valido)
+CHASEOS_RUST_AC97_OK
+chase> temporizador
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10078581 Hz estimados 1007858100, cuenta actual 9051350
+ticks APIC: 2299 -> 2302 (delta 3)
+CHASEOS_RUST_APIC_TIMER_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 100 (cuenta actual 10078581, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 1007858 aplicada al APIC
+bus APIC estimado: 1007 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> calibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 990 (cuenta actual 1007858, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 997779 aplicada al APIC
+bus APIC estimado: 997 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+chase> excepcion
+idtr limite 4095 base 0x000000000d8d61b0 handler 0x000000000d8ca092
+int3 atendida por IDT propia: contador 0 -> 1
+CHASEOS_RUST_IDT_OK
+chase> eco hola-chaseos-hibrido
+hola-chaseos-hibrido
+chase> version
+ChaseOS nucleo hibrido etapa 11b+10e: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97
+con microfono por DMA, sin Linux ni
+Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+chase> fallo
+disparando #UD a proposito...
+
+EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000d8ceb6d
+CHASEOS_RUST_EXCEPTION_OK
+nucleo detenido con diagnostico; reinicia el equipo.
+segunda medicion tras calibrar: 990 ticks/s (meta 1000)
+servidor DNS local recibio la consulta A del kernel
+servidor TCP local recibio: GET / HTTP/1.0
+PRUEBA QEMU OK: nucleo hibrido etapa 11b+10e

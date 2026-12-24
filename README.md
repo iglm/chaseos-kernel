@@ -98,8 +98,27 @@ con auxiliares según el equipo.
   el servidor recibió `GET / HTTP/1.0` del kernel y la
   respuesta de 102 bytes trajo la marca
   `CHASEOS-TCP-ETAPA10D`. Sin retransmisión, sin TLS y sin
-  Wi-Fi todavía; DNS quedó aplazado porque el UDP saliente
-  está bloqueado en la VM de prueba y no se pudo verificar.
+  Wi-Fi todavía.
+- **Cliente DNS propio mínimo** (etapa 10e, M-417, mismo
+  comando `red`, marcador `CHASEOS_RUST_DNS_OK`): tras el TCP
+  consulta un registro A (`example.com`) por UDP al servidor
+  DNS que entregó el arriendo DHCP, con checksums IPv4/UDP
+  propios, y solo declara OK si la respuesta vuelve del
+  servidor y puerto esperados con el mismo id, QR=1, rcode=0,
+  la misma pregunta y un registro A parseado siguiendo
+  punteros de compresión con topes acotados. El UDP saliente
+  de la VM de prueba está bloqueado (medido: *Operation not
+  permitted* al nameserver del anfitrión), así que el proxy
+  DNS de QEMU no puede resolver nombres reales allí; igual
+  que el TCP con `guestfwd`, la prueba pone un respondedor
+  DNS local determinista unido al hub de QEMU por socket, que
+  ve la trama Ethernet real de la consulta a `10.0.2.3:53` y
+  responde con una trama Ethernet/IP/UDP/DNS real
+  (`example.com -> 93.184.215.14`, TTL 300, dato determinista
+  de la prueba). En hardware real el DNS vendrá del DHCP de
+  la red y responderá un servidor real. Sin caché, sin
+  registros AAAA/CNAME todavía y sin reintentos: una consulta
+  verificada por corrida de `red`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
@@ -159,7 +178,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa11b-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa10e-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -192,8 +211,9 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
-virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP y cliente TCP
-mínimo de una conexión (sin DNS, sin TLS ni Wi-Fi todavía),
+virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
+mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
+Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
 audio todavía), sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto

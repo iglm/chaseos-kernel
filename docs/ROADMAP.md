@@ -77,10 +77,18 @@ aplique, prueba en hardware real declarada como tal.
    verificado, ACK+GET HTTP, datos con marca y cierre activo
    confirmado, `CHASEOS_RUST_TCP_OK`) contra 10.0.2.100:80
    reenviado por guestfwd a un servidor local determinista de
-   la prueba (102 bytes de respuesta). Falta: DNS (UDP
-   saliente bloqueado en la VM de prueba, no verificado),
-   retransmisión/ventana, TLS, IRQ de red, e1000e/r8169 para
-   hardware real y luego Wi-Fi chip por chip.
+   la prueba (102 bytes de respuesta). ✅ Etapa 10e
+   (2026-12-24, M-417): cliente DNS propio cero crates,
+   consulta A por UDP al DNS del arriendo DHCP con parseo de
+   respuestas y punteros de compresión verificados
+   (`CHASEOS_RUST_DNS_OK`, example.com -> 93.184.215.14
+   TTL 300). El UDP saliente de la VM de prueba está
+   bloqueado (medido), así que responde un servidor DNS
+   local determinista unido al hub de QEMU por socket, como
+   el guestfwd del TCP; en hardware real responderá el DNS
+   del DHCP de la red. Falta: caché DNS y AAAA/CNAME,
+   retransmisión/ventana TCP, TLS, IRQ de red, e1000e/r8169
+   para hardware real y luego Wi-Fi chip por chip.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.
 7. Chase Go encima: primero init reducido compilado para nuestro
