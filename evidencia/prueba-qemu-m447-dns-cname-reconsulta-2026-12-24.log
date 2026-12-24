@@ -1,0 +1,45 @@
+M-447 re-consulta recursiva CNAME acotada kernel Rust 2026-12-24
+base 5486ecd (M-446 alias CNAME cacheado); suite completa sh scripts/regresion-qemu.sh (corre scripts/probar-qemu.sh), salida 0
+respondedor DNS determinista local: solo.example.com CNAME pelado -> destino.example.com (TTL 90, sin A final); el kernel re-consulta destino.example.com al mismo servidor y recibe A 93.184.215.15 (TTL 60); TTL efectivo = minimo de todo el camino = 60; resultado cacheado bajo solo.example.com y segunda consulta sin trama UDP; sin WiFi real todavia, sin DNAME, sin glue a otros servidores
+
+dns cache: sin entrada vigente A example.com, consulta por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53
+dns consulta A tx usado si
+dns respuesta: example.com -> 93.184.215.14 ttl s 2 respuestas 1
+dns cache: guardado A example.com ttl s 2 vence tick 2930 ocupacion 1/8
+dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14 ttl restante s 2 aciertos 1 sin trama UDP (tx sin cambio)
+dns cache: esperando vencimiento por ticks APIC hasta tick 2930
+dns cache: entrada A vencida por ticks en tick 2931 desalojos 1, tercera consulta sale por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53 tras vencimiento
+dns respuesta tras vencimiento: example.com -> 93.184.215.14 ttl s 2
+dns consulta AAAA example.com a 10.0.2.3 udp 0x4344->53
+dns consulta AAAA tx usado si
+dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl s 120 respuestas 1 nombre comprimido verificado
+dns cache: guardado AAAA example.com ocupacion 2/8
+dns cache: segunda consulta AAAA example.com resuelta desde cache -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl restante s 120 aciertos 1 sin trama UDP
+dns consulta A alias.example.com a 10.0.2.3 udp 0x4344->53 cname
+dns consulta A alias.example.com tx usado si
+dns cname: alias.example.com -> example.com (1 salto) resuelto A -> 93.184.215.14 ttl s 120 respuestas 2 alias cacheado
+dns cache: guardado A alias.example.com ttl efectivo s 120 vence tick 14940 ocupacion 3/8
+dns cache: segunda consulta A alias.example.com resuelta desde cache -> 93.184.215.14 ttl restante s 120 aciertos 1 sin trama UDP (tx sin cambio)
+dns consulta A solo.example.com a 10.0.2.3 udp 0x4344->53 cname-solo
+dns cname re-consulta: respuesta solo CNAME sin registro final -> destino.example.com (1 salto acumulado), nueva consulta A al mismo servidor
+dns consulta A solo.example.com tx usado si
+dns cname re-consulta: solo.example.com -> destino.example.com (1 salto, 1 re-consulta) resuelto A -> 93.184.215.15 ttl efectivo s 60 respuestas 1 solo cacheado
+dns cache: guardado A solo.example.com ttl efectivo s 60 vence tick 8946 ocupacion 4/8
+dns cache: segunda consulta A solo.example.com resuelta desde cache -> 93.184.215.15 ttl restante s 60 aciertos 1 sin trama UDP (tx sin cambio)
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+CHASEOS_RUST_TCP_OK
+CHASEOS_RUST_DNS_OK
+CHASEOS_RUST_DNS_CACHE_OK
+CHASEOS_RUST_DNS_CNAME_OK
+CHASEOS_RUST_DNS_CNAME_CACHE_OK
+CHASEOS_RUST_DNS_CNAME_REQUERY_OK
+servidor DNS local recibio las consultas del kernel (ultima: A destino.example.com, la re-consulta M-447)
+conteo DNS por la red: A, A tras vencimiento, AAAA, A-CNAME alias, A-SOLO cname pelado, A-DESTINO re-consulta (aciertos de cache sin trama)
+PRUEBA QEMU OK: nucleo hibrido M-447 (re-consulta recursiva CNAME acotada) sobre M-446 (alias CNAME cacheado con TTL efectivo) sobre M-445 (DNS CNAME acotado) sobre etapa 12v M-443 (argumentos CHX1 llamada 13) y 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola, nvme/ahci/e1000) y WiFi M-444 integrado sin WiFi real todavia
+
+marcadores unicos en la corrida: 67 de 68 derivados del fuente (exento hardware CHASEOS_RUST_ATH9K_DETECT_OK); sin negativos; REGRESION QEMU OK
+EFI 564736 bytes sha256 5f1d6490d88a8c1ec754dd554fcd8c2dfe2fa3978112c2769b6f1cdd6f0ea7eb

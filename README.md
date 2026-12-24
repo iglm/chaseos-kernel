@@ -50,6 +50,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-444 | WiFi integrado: pila 802.11 común, escaneo por familia (ath9k/mt7921/iwlwifi) y red 802.11-Ethernet/DHCP simulada, sin WiFi real todavía | M-444 |
 | M-445 | DNS CNAME acotado: cadena de hasta 4 saltos seguida en la respuesta, sin DNAME | M-445 |
 | M-446 | Alias CNAME cacheado con TTL efectivo (mínimo de cadena y registro final) y segunda consulta del alias sin trama UDP | M-446 |
+| M-447 | Re-consulta recursiva CNAME acotada: si la respuesta trae solo el CNAME sin registro final, nueva consulta por el destino al mismo servidor (tope 4 saltos entre respuestas, sin ciclos, TTL mínimo del camino) | M-447 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, informes USB HID y bulk, gráfico
@@ -216,9 +217,9 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   pregunta y cadena verifican enteros. El conteo por la red
   pasa a A, A tras vencimiento, AAAA y A-CNAME. Límites
   honestos de esa etapa (el alias sin cachear) quedaron
-  superados en M-446 (ver abajo); siguen sin DNAME, sin
-  re-consulta recursiva si la respuesta trae solo el CNAME
-  sin el registro final y sin WiFi real todavía (esto corre
+  superados en M-446 (ver abajo) y la re-consulta recursiva
+  llegó en M-447 (ver abajo); siguen sin DNAME y sin WiFi
+  real todavía (esto corre
   sobre virtio-net en QEMU; ChaseOS Debian sigue cubriendo el
   hardware real). Con este marcador la suite deriva 66
   marcadores `CHASEOS_RUST_*_OK` del fuente: 65 exigibles en
@@ -246,12 +247,51 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   vencimiento, AAAA y A-CNAME: la segunda consulta del alias
   no generó trama. Límites honestos: se cachea el resultado
   bajo el alias, no la cadena (no se guarda el nombre final
-  ni se revalida el destino por separado), sin DNAME, sin
-  re-consulta recursiva si falta el registro final y sin
-  WiFi real todavía. La suite deriva 67 marcadores del
+  ni se revalida el destino por separado), sin DNAME y sin
+  WiFi real todavía; la re-consulta recursiva que faltaba
+  llegó en M-447. La suite deriva 67 marcadores del
   fuente: 66 exigibles en QEMU y 1 exento ath9k de hardware
   real. Evidencia en
   `evidencia/prueba-qemu-m446-dns-cname-cache-2026-12-24.log`.
+- **Re-consulta recursiva CNAME acotada** (M-447, mismo
+  comando `red`, marcador
+  `CHASEOS_RUST_DNS_CNAME_REQUERY_OK`): cuando la respuesta
+  trae la cadena CNAME pero no el registro final,
+  `dns_parse` lo declara pendiente con el destino, los
+  saltos ya seguidos y el TTL de la cadena, y
+  `dns_query_network` hace una nueva consulta por ese
+  destino al mismo servidor DNS (el del DHCP), con id
+  nuevo, repitiendo si esa respuesta trae otro CNAME
+  pelado. Topes duros entre todas las respuestas: máximo
+  4 saltos en total, ningún destino puede repetir un
+  nombre ya consultado en el camino (sin ciclos entre
+  respuestas, por ejemplo a→b en la primera y b→a en la
+  re-consulta) y el TTL efectivo devuelto es el mínimo de
+  las cadenas y del registro final, así que el resultado
+  se cachea bajo el nombre original sin servirlo vencido
+  el alias. En QEMU el respondedor contesta
+  `solo.example.com` con un CNAME pelado a
+  `destino.example.com` (TTL 90, sin A final) y el A de
+  `destino.example.com` (93.184.215.15, TTL 60) solo llega
+  si el kernel pregunta de nuevo; el kernel imprime `dns
+  cname re-consulta: respuesta solo CNAME sin registro
+  final -> destino.example.com (1 salto acumulado), nueva
+  consulta A al mismo servidor` y `dns cname re-consulta:
+  solo.example.com -> destino.example.com (1 salto, 1
+  re-consulta) resuelto A -> 93.184.215.15 ttl efectivo s
+  60`, guarda el resultado bajo `solo.example.com` y su
+  segunda consulta sale de caché sin trama UDP. El conteo
+  por la red pasa a A, A tras vencimiento, AAAA, A-CNAME,
+  A-SOLO y A-DESTINO, que demuestra la re-consulta y que
+  ningún acierto de caché generó trama. Límites honestos:
+  sin DNAME, sin seguir referencias a otros servidores
+  (sin glue; el destino se pregunta al mismo servidor,
+  como un stub resolver contra su recursivo), sin
+  reintentos si una respuesta se pierde y sin WiFi real
+  todavía. La suite deriva 68 marcadores del fuente: 67
+  exigibles en QEMU y 1 exento ath9k de hardware real.
+  Evidencia en
+  `evidencia/prueba-qemu-m447-dns-cname-reconsulta-2026-12-24.log`.
 - **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
   `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
   `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y

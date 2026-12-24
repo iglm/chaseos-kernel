@@ -160,7 +160,9 @@
 //! y cadena CNAME acotada (M-445, maximo 4 saltos, sin DNAME)
 //! seguida en el parseo de la respuesta, con el alias cacheado
 //! por su TTL efectivo (M-446: minimo de cadena y registro
-//! final) y segunda consulta del alias sin trama UDP,
+//! final), segunda consulta del alias sin trama UDP y
+//! re-consulta recursiva acotada (M-447) cuando la respuesta
+//! trae solo el CNAME sin el registro final,
 //! segunda consulta A resuelta sin trama UDP, vencimiento real
 //! y reconsulta por red, y registro AAAA parseado siguiendo el
 //! puntero de compresion, todo en el comando `red`.
@@ -10763,10 +10765,12 @@ unsafe fn dns_skip_name(msg: *mut u8, msg_len: usize, mut off: usize) -> Option<
 // de todos los nombres ya vistos en la cadena (sin ciclos) y
 // el registro A/AAAA final solo vale si su dueno es el nombre
 // final de la cadena. El TTL devuelto es el minimo de la
-// cadena y del registro final. Sin DNAME, sin re-consulta
-// recursiva a otro servidor si la respuesta trae solo el
-// CNAME sin el registro final, y el alias no se cachea: la
-// cache M-442 sigue guardando example.com como hasta hoy.
+// cadena y del registro final. Sin DNAME. Desde M-447, si
+// la respuesta trae solo el CNAME sin el registro final,
+// dns_parse lo declara pendiente y dns_query_network hace
+// la re-consulta acotada por el destino al mismo servidor
+// (tope total de 4 saltos entre respuestas, sin ciclos entre
+// respuestas, TTL efectivo el minimo de todo el camino).
 const DNS_CNAME_MAX_HOPS: u8 = 4;
 const DNS_NAME_MAX: usize = 64;
 
@@ -10870,11 +10874,27 @@ unsafe fn print_dns_wire_name(name: &[u8]) {
     }
 }
 
-// Devuelve (direccion, longitud, TTL efectivo, respuestas,
-// saltos CNAME seguidos, nombre final en formato de cable y
-// su longitud). Con 0 saltos es la respuesta directa de
-// siempre; con saltos, la direccion es la del registro cuyo
-// dueno es el destino final de la cadena CNAME verificada.
+// Resultado de parsear una respuesta DNS verificada entera
+// (M-447): o resuelta, con (direccion, longitud, TTL
+// efectivo, respuestas, saltos CNAME seguidos, nombre final
+// en formato de cable y su longitud), o pendiente, cuando la
+// respuesta trae la cadena CNAME pero no el registro final:
+// se devuelve el destino a re-consultar, los saltos ya
+// seguidos y el TTL de la cadena hasta ahi. Con 0 saltos es
+// la respuesta directa de siempre; con saltos, la direccion
+// es la del registro cuyo dueno es el destino final de la
+// cadena CNAME verificada.
+enum DnsParse {
+    Resolved(([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8)),
+    PendingCname {
+        target: [u8; DNS_NAME_MAX],
+        target_len: u8,
+        chain_ttl: u32,
+        answers: u16,
+        hops: u8,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn dns_parse(
     r: *mut u8,
@@ -10886,7 +10906,7 @@ unsafe fn dns_parse(
     qname: &[u8],
     qtype: u16,
     id: u16,
-) -> Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8)> {
+) -> Option<DnsParse> {
     // Solo A (4 bytes) y AAAA (16 bytes, M-442): otro tipo no
     // se parsea ni se guarda en cache.
     let want_rdlen: usize = match qtype {
@@ -11058,7 +11078,7 @@ unsafe fn dns_parse(
                                 return None;
                             }
                             let ttl_eff = chain_ttl.min(ttl);
-                            return Some((
+                            return Some(DnsParse::Resolved((
                                 addr,
                                 rdlen as u8,
                                 ttl_eff,
@@ -11066,7 +11086,7 @@ unsafe fn dns_parse(
                                 hops,
                                 current,
                                 current_len as u8,
-                            ));
+                            )));
                         }
                         if rtype == 5 {
                             // El destino debe ocupar exactamente
@@ -11122,7 +11142,23 @@ unsafe fn dns_parse(
                 visited_len[visited_count] = target_len;
                 visited_count += 1;
             }
-            None => return None,
+            None => {
+                // M-447: cadena seguida pero sin registro
+                // final en esta respuesta: pendiente de
+                // re-consulta por el destino actual. Sin
+                // ningun salto no hay CNAME que seguir y la
+                // respuesta simplemente no resuelve.
+                if hops == 0 {
+                    return None;
+                }
+                return Some(DnsParse::PendingCname {
+                    target: current,
+                    target_len: current_len as u8,
+                    chain_ttl,
+                    answers: an,
+                    hops,
+                });
+            }
         }
     }
 }
@@ -11323,7 +11359,21 @@ unsafe fn print_ipv6(addr: &[u8; 16]) {
 
 // Una consulta DNS completa por la red (sin cache): republica
 // RX, envia la trama UDP y espera hasta 8 tramas una respuesta
-// que dns_parse verifique entera. Devuelve (tx usado, parseo).
+// que dns_parse verifique entera. Devuelve (tx usado, parseo)
+// con el parseo extendido con las re-consultas hechas (M-447).
+//
+// Re-consulta recursiva acotada (M-447): si la respuesta trae
+// solo la cadena CNAME sin el registro final, se hace una
+// nueva consulta por el destino al mismo servidor DNS (el
+// del DHCP), con id nuevo, y se repite si esa respuesta trae
+// otro CNAME pelado. Topes duros entre todas las respuestas:
+// maximo DNS_CNAME_MAX_HOPS saltos en total, ningun destino
+// puede repetir un nombre ya consultado en el camino (sin
+// ciclos entre respuestas) y el TTL efectivo devuelto es el
+// minimo de las cadenas y del registro final. Sin DNAME y
+// sin seguir referencias a otros servidores (sin glue): el
+// destino se pregunta al mismo servidor, como hace un stub
+// resolver contra su recursivo.
 #[allow(clippy::too_many_arguments)]
 unsafe fn dns_query_network(
     tx: &NetQueue,
@@ -11340,40 +11390,147 @@ unsafe fn dns_query_network(
     id: u16,
 ) -> (
     bool,
-    Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8)>,
+    Option<([u8; 16], u8, u32, u16, u8, [u8; DNS_NAME_MAX], u8, u8)>,
 ) {
-    net_repost(rx, io, 0, *rx_idx);
-    let tx_ok = dns_send(
-        tx, io, *tx_idx, mac, gateway_mac, src_ip, dns_ip, qname, qtype, id,
-    );
-    *tx_idx += 1;
-    if !tx_ok {
+    if qname.is_empty() || qname.len() > DNS_NAME_MAX {
         return (false, None);
     }
-    for _ in 0..8 {
-        match net_wait_used(rx, *rx_idx) {
-            Some(len) => {
-                let parsed = dns_parse(
-                    rx.buffer.add(10),
-                    len,
-                    mac,
-                    gateway_mac,
-                    src_ip,
-                    dns_ip,
-                    qname,
-                    qtype,
-                    id,
-                );
-                *rx_idx += 1;
-                if parsed.is_some() {
-                    return (true, parsed);
+    let mut current = [0u8; DNS_NAME_MAX];
+    current[..qname.len()].copy_from_slice(qname);
+    let mut current_len = qname.len();
+    // Nombres ya consultados en el camino, para rechazar un
+    // ciclo que salte entre respuestas (a -> b en la primera,
+    // b -> a en la re-consulta).
+    let mut visited = [[0u8; DNS_NAME_MAX]; (DNS_CNAME_MAX_HOPS as usize) + 1];
+    let mut visited_len = [0usize; (DNS_CNAME_MAX_HOPS as usize) + 1];
+    visited[0] = current;
+    visited_len[0] = current_len;
+    let mut visited_count = 1usize;
+    let mut hops_total: u8 = 0;
+    let mut chain_ttl: u32 = u32::MAX;
+    let mut requeries: u8 = 0;
+    loop {
+        net_repost(rx, io, 0, *rx_idx);
+        let query_id = id.wrapping_add(requeries as u16);
+        let tx_ok = dns_send(
+            tx,
+            io,
+            *tx_idx,
+            mac,
+            gateway_mac,
+            src_ip,
+            dns_ip,
+            &current[..current_len],
+            qtype,
+            query_id,
+        );
+        *tx_idx += 1;
+        if !tx_ok {
+            return (false, None);
+        }
+        let mut outcome: Option<DnsParse> = None;
+        for _ in 0..8 {
+            match net_wait_used(rx, *rx_idx) {
+                Some(len) => {
+                    let parsed = dns_parse(
+                        rx.buffer.add(10),
+                        len,
+                        mac,
+                        gateway_mac,
+                        src_ip,
+                        dns_ip,
+                        &current[..current_len],
+                        qtype,
+                        query_id,
+                    );
+                    *rx_idx += 1;
+                    if parsed.is_some() {
+                        outcome = parsed;
+                        break;
+                    }
+                    net_repost(rx, io, 0, *rx_idx);
                 }
-                net_repost(rx, io, 0, *rx_idx);
+                None => break,
             }
-            None => break,
+        }
+        match outcome {
+            Some(DnsParse::Resolved((
+                addr,
+                alen,
+                ttl,
+                answers,
+                hops,
+                final_name,
+                final_len,
+            ))) => {
+                if hops_total + hops > DNS_CNAME_MAX_HOPS {
+                    print("dns cname re-consulta: cadena total pasa de 4 saltos, rechazada\n");
+                    return (true, None);
+                }
+                return (
+                    true,
+                    Some((
+                        addr,
+                        alen,
+                        chain_ttl.min(ttl),
+                        answers,
+                        hops_total + hops,
+                        final_name,
+                        final_len,
+                        requeries,
+                    )),
+                );
+            }
+            Some(DnsParse::PendingCname {
+                target,
+                target_len,
+                chain_ttl: pending_ttl,
+                answers,
+                hops,
+            }) => {
+                let _ = answers;
+                if hops_total + hops > DNS_CNAME_MAX_HOPS
+                    || visited_count > DNS_CNAME_MAX_HOPS as usize
+                {
+                    print("dns cname re-consulta: cadena total pasa de 4 saltos, rechazada\n");
+                    return (true, None);
+                }
+                for i in 0..visited_count {
+                    if dns_name_eq_wire(
+                        &visited[i][..visited_len[i]],
+                        &target[..target_len as usize],
+                    ) {
+                        print("dns cname re-consulta: ciclo entre respuestas, rechazado\n");
+                        return (true, None);
+                    }
+                }
+                hops_total += hops;
+                chain_ttl = chain_ttl.min(pending_ttl);
+                requeries += 1;
+                print("dns cname re-consulta: respuesta solo CNAME sin registro final -> ");
+                print_dns_wire_name(&target[..target_len as usize]);
+                print(" (");
+                print_u64(hops_total as u64);
+                print(if hops_total == 1 {
+                    " salto acumulado), nueva consulta "
+                } else {
+                    " saltos acumulados), nueva consulta "
+                });
+                print(match qtype {
+                    1 => "A",
+                    28 => "AAAA",
+                    _ => "?",
+                });
+                print(" al mismo servidor\n");
+                current = target;
+                current_len = target_len as usize;
+                visited[visited_count] = current;
+                visited_len[visited_count] = current_len;
+                visited_count += 1;
+            }
+            None => return (true, None),
         }
     }
-    (true, None)
 }
 
 unsafe fn report_net() {
@@ -11662,6 +11819,7 @@ unsafe fn report_net() {
     let mut dns_cache_ok = false;
     let mut dns_cname_ok = false;
     let mut dns_cname_cache_ok = false;
+    let mut dns_cname_requery_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -12000,7 +12158,7 @@ unsafe fn report_net() {
                                             print("dns consulta A tx usado ");
                                             print(if dns_tx { "si" } else { "no" });
                                             print("\n");
-                                            if let Some((addr, alen, ttl, answers, _hops, _final, _flen)) =
+                                            if let Some((addr, alen, ttl, answers, _hops, _final, _flen, _req)) =
                                                 parsed
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12100,7 +12258,7 @@ unsafe fn report_net() {
                                                         &src_ip, &ack.dns, qname, 1,
                                                         DNS_ID + 1,
                                                     );
-                                                    if let Some((addr, alen, ttl, _an, _h, _f, _fl)) =
+                                                    if let Some((addr, alen, ttl, _an, _h, _f, _fl, _req)) =
                                                         parsed2
                                                     {
                                                         let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12159,6 +12317,7 @@ unsafe fn report_net() {
                                                     _hops,
                                                     _final,
                                                     _flen,
+                                                    _req,
                                                 )) = parsed_aaaa
                                                 {
                                                     print("dns respuesta AAAA: example.com -> ");
@@ -12272,6 +12431,7 @@ unsafe fn report_net() {
                                                     hops,
                                                     final_name,
                                                     final_len,
+                                                    requeries_cname,
                                                 )) = parsed_cname
                                                 {
                                                     let a = [addr[0], addr[1], addr[2], addr[3]];
@@ -12293,6 +12453,7 @@ unsafe fn report_net() {
                                                     print_u64(answers as u64);
                                                     print(" alias cacheado\n");
                                                     dns_cname_ok = hops == 1
+                                                        && requeries_cname == 0
                                                         && alen == 4
                                                         && ttl > 0
                                                         && answers >= 2
@@ -12342,6 +12503,144 @@ unsafe fn report_net() {
                                             if !dns_cname_cache_ok {
                                                 print("red virtio-net: el alias CNAME no salio de cache, sin OK M-446\n");
                                             }
+                                            // Re-consulta recursiva
+                                            // acotada (M-447): el
+                                            // respondedor contesta
+                                            // solo.example.com con
+                                            // un CNAME pelado a
+                                            // destino.example.com
+                                            // (sin A final), asi que
+                                            // dns_query_network debe
+                                            // hacer una segunda
+                                            // consulta por el
+                                            // destino al mismo
+                                            // servidor y resolver
+                                            // con TTL efectivo el
+                                            // minimo (CNAME 90,
+                                            // A final 60). El
+                                            // resultado se cachea
+                                            // bajo solo.example.com
+                                            // y su segunda consulta
+                                            // sale de cache sin
+                                            // trama UDP. Marcador
+                                            // solo si hubo
+                                            // exactamente 1
+                                            // re-consulta, 1 salto,
+                                            // destino e IP
+                                            // esperados y acierto
+                                            // de cache posterior.
+                                            let solo_qname: &[u8] =
+                                                b"\x04solo\x07example\x03com\x00";
+                                            let destino_qname: &[u8] =
+                                                b"\x07destino\x07example\x03com\x00";
+                                            let tx_before_solo = tx_idx;
+                                            if let Some((addr, _alen, rest, _exp, hits)) =
+                                                dns_cache_lookup(
+                                                    solo_qname, 1,
+                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                )
+                                            {
+                                                let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                print("dns cache: acierto vigente A solo.example.com -> ");
+                                                print_ip(&a);
+                                                print(" ttl restante s ");
+                                                print_u64(rest as u64);
+                                                print(" aciertos ");
+                                                print_u64(hits as u64);
+                                                print(" sin trama UDP\n");
+                                                dns_cname_requery_ok =
+                                                    tx_idx == tx_before_solo && rest > 0;
+                                            } else {
+                                                print("dns consulta A solo.example.com a ");
+                                                print_ip(&ack.dns);
+                                                print(" udp 0x4344->53 cname-solo\n");
+                                                let (solo_tx, parsed_solo) = dns_query_network(
+                                                    &tx, &rx, io, &mut rx_idx, &mut tx_idx,
+                                                    &mac, &gateway_mac, &src_ip, &ack.dns,
+                                                    solo_qname, 1, DNS_ID + 4,
+                                                );
+                                                print("dns consulta A solo.example.com tx usado ");
+                                                print(if solo_tx { "si" } else { "no" });
+                                                print("\n");
+                                                if let Some((
+                                                    addr,
+                                                    alen,
+                                                    ttl,
+                                                    answers,
+                                                    hops,
+                                                    final_name,
+                                                    final_len,
+                                                    requeries,
+                                                )) = parsed_solo
+                                                {
+                                                    let a = [addr[0], addr[1], addr[2], addr[3]];
+                                                    print("dns cname re-consulta: solo.example.com -> ");
+                                                    print_dns_wire_name(
+                                                        &final_name[..final_len as usize],
+                                                    );
+                                                    print(" (");
+                                                    print_u64(hops as u64);
+                                                    print(" salto, ");
+                                                    print_u64(requeries as u64);
+                                                    print(" re-consulta) resuelto A -> ");
+                                                    print_ip(&a);
+                                                    print(" ttl efectivo s ");
+                                                    print_u64(ttl as u64);
+                                                    print(" respuestas ");
+                                                    print_u64(answers as u64);
+                                                    print(" solo cacheado\n");
+                                                    let mut solo_ok = hops == 1
+                                                        && requeries == 1
+                                                        && alen == 4
+                                                        && ttl == 60
+                                                        && a == [93, 184, 215, 15]
+                                                        && dns_name_eq_wire(
+                                                            &final_name[..final_len as usize],
+                                                            destino_qname,
+                                                        );
+                                                    if solo_ok {
+                                                        if let Some(expiry) = dns_cache_store(
+                                                            solo_qname, 1, &addr, alen, ttl,
+                                                            APIC_TICKS.load(Ordering::Relaxed),
+                                                        ) {
+                                                            print("dns cache: guardado A solo.example.com ttl efectivo s ");
+                                                            print_u64(ttl as u64);
+                                                            print(" vence tick ");
+                                                            print_u64(expiry);
+                                                            print(" ocupacion ");
+                                                            print_u64(dns_cache_occupancy());
+                                                            print("/8\n");
+                                                            let tx_before_hit = tx_idx;
+                                                            if let Some((caddr, _l, rest, _e, hits)) =
+                                                                dns_cache_lookup(
+                                                                    solo_qname, 1,
+                                                                    APIC_TICKS.load(Ordering::Relaxed),
+                                                                )
+                                                            {
+                                                                solo_ok = caddr == addr
+                                                                    && tx_idx == tx_before_hit
+                                                                    && rest > 0
+                                                                    && rest <= ttl;
+                                                                print("dns cache: segunda consulta A solo.example.com resuelta desde cache -> ");
+                                                                print_ip(&a);
+                                                                print(" ttl restante s ");
+                                                                print_u64(rest as u64);
+                                                                print(" aciertos ");
+                                                                print_u64(hits as u64);
+                                                                print(" sin trama UDP (tx sin cambio)\n");
+                                                            } else {
+                                                                solo_ok = false;
+                                                            }
+                                                        } else {
+                                                            solo_ok = false;
+                                                        }
+                                                    }
+                                                    dns_cname_requery_ok = solo_ok;
+                                                }
+                                            }
+                                            if !dns_cname_requery_ok {
+                                                print("red virtio-net: la re-consulta CNAME no verifico, sin OK M-447\n");
+                                            }
                                         }
                                         if !dns_ok {
                                             print("red virtio-net: la respuesta DNS no verifico, sin OK de etapa 10e\n");
@@ -12390,6 +12689,9 @@ unsafe fn report_net() {
     }
     if dns_cname_cache_ok {
         serial_write("CHASEOS_RUST_DNS_CNAME_CACHE_OK\n");
+    }
+    if dns_cname_requery_ok {
+        serial_write("CHASEOS_RUST_DNS_CNAME_REQUERY_OK\n");
     }
 }
 

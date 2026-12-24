@@ -100,8 +100,9 @@ aplique, prueba en hardware real declarada como tal.
    el guestfwd del TCP; en hardware real responderá el DNS
    del DHCP de la red. Caché DNS TTL/AAAA y e1000/e1000e
    ARP/ICMP llegaron en M-442 (ver punto 6b) y la cadena
-   CNAME acotada en M-445 (ver punto 6e) y su alias cacheado
-   con TTL efectivo en M-446 (ver punto 6f). Falta:
+   CNAME acotada en M-445 (ver punto 6e), su alias cacheado
+   con TTL efectivo en M-446 (ver punto 6f) y la re-consulta
+   recursiva acotada en M-447 (ver punto 6g). Falta:
    retransmisión/ventana TCP, TLS, IRQ de red, DHCP/TCP sobre
    e1000, r8169 y luego Wi-Fi chip por chip.
 6. 🟡 Procesos y llamadas al sistema mínimas; primer programa
@@ -292,9 +293,9 @@ aplique, prueba en hardware real declarada como tal.
    red A, A tras vencimiento, AAAA y A-CNAME. La suite pasa
    a derivar 66 marcadores del fuente (65 exigibles en QEMU
    y 1 exento ath9k de hardware real). Límites honestos: el
-   alias no se cacheaba (superado en 6f), sin DNAME, sin
-   re-consulta recursiva si falta el registro final en la
-   respuesta y sin WiFi real todavía (virtio-net en QEMU).
+   alias no se cacheaba (superado en 6f), sin DNAME y sin
+   WiFi real todavía (virtio-net en QEMU); la re-consulta
+   recursiva llegó en 6g.
    Evidencia
    `evidencia/prueba-qemu-m445-dns-cname-2026-12-24.log`.
 6f. ✅ M-446 alias CNAME cacheado (2026-12-24): el resultado
@@ -309,9 +310,28 @@ aplique, prueba en hardware real declarada como tal.
    67 marcadores derivados, 66 exigibles en QEMU y 1 exento
    ath9k de hardware real. Límites honestos: se cachea el
    resultado bajo el alias, no la cadena ni el nombre
-   final; sin DNAME, sin re-consulta recursiva y sin WiFi
-   real todavía. Evidencia
+   final; sin DNAME y sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m446-dns-cname-cache-2026-12-24.log`.
+6g. ✅ M-447 re-consulta recursiva CNAME acotada
+   (2026-12-24): si la respuesta trae solo la cadena CNAME
+   sin el registro final, `dns_parse` declara el destino
+   pendiente y `dns_query_network` lo re-consulta al mismo
+   servidor DNS con id nuevo, repitiendo si llega otro
+   CNAME pelado. Topes entre respuestas: máximo 4 saltos
+   en total, sin ciclos entre respuestas y TTL efectivo el
+   mínimo de todo el camino; el resultado se cachea bajo
+   el nombre original. En QEMU, `solo.example.com` recibe
+   CNAME pelado a `destino.example.com` (TTL 90) y el A
+   93.184.215.15 (TTL 60) solo tras la re-consulta, con
+   TTL efectivo 60 impreso y segunda consulta desde caché
+   sin trama UDP; marcador
+   `CHASEOS_RUST_DNS_CNAME_REQUERY_OK`, conteo por la red
+   A, A tras vencimiento, AAAA, A-CNAME, A-SOLO, A-DESTINO.
+   Suite: 68 marcadores derivados, 67 exigibles en QEMU y
+   1 exento ath9k de hardware real. Límites honestos: sin
+   DNAME, sin glue a otros servidores, sin reintentos y
+   sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m447-dns-cname-reconsulta-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
