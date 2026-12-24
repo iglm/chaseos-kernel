@@ -405,6 +405,18 @@ aplique, prueba en hardware real declarada como tal.
    exigibles, 1 exento ath9k. Límites: solo luz de caps, sin
    hubs, sin ratón HID ni repetición automática. Evidencia
    `evidencia/prueba-qemu-m453-usb-hid-caps-2026-12-24.log`.
+6m. ✅ M-454 repetición automática del teclado USB
+   (2026-12-24): última tecla nueva como objetivo con sus
+   modificadores, retardo 500 ms e intervalo 100 ms escalados
+   con los ticks APIC vigentes (100/1000 Hz), emitida por el
+   sondeo aunque no llegue informe; soltar detiene, sin
+   ráfaga tras comando largo. En QEMU mantener `x` 1600 ms
+   produjo ristra de 13 x (12 repeticiones contadas), 53
+   teclas, 0 errores, 87 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_HID_REPEAT_OK`. Suite: 74 derivados, 73
+   exigibles, 1 exento ath9k. Límites: solo la última tecla,
+   sin hubs ni ratón HID. Evidencia
+   `evidencia/prueba-qemu-m454-usb-hid-repeat-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

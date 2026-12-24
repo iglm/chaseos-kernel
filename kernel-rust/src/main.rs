@@ -14370,7 +14370,9 @@ impl Xhci {
 // declarado. Limites honestos: durante un
 // comando largo solo queda buffered un informe en el TRB
 // pendiente (lo demas lo guarda el dispositivo si puede); sin
-// hubs, sin raton HID ni repeticion automatica; M-453 suma
+// hubs ni raton HID; M-454 suma repeticion automatica de la
+// ultima tecla mantenida (retardo 500 ms, intervalo 100 ms
+// segun los ticks APIC vigentes, soltar la detiene); M-453 suma
 // caps lock: la tecla 0x39 alterna el estado (letras con
 // shift XOR caps, digitos intactos) y la luz se manda por
 // SET_REPORT de salida por EP0 antes de re-encolar el TRB de
@@ -14415,6 +14417,15 @@ static mut USB_HID_CAPS_TOGGLES: u64 = 0;
 static mut USB_HID_LED_OK: u64 = 0;
 static mut USB_HID_LED_ERRORS: u64 = 0;
 static mut USB_HID_PORT_GONE: bool = false;
+// M-454: repeticion automatica. La ultima tecla nueva que
+// traduce a byte queda como objetivo con sus modificadores y
+// el tick de la primera repeticion; un informe donde ya no
+// esta la apaga. El sondeo la emite al vencer el plazo aunque
+// no llegue informe nuevo (la terminal despierta cada tick).
+static mut USB_HID_REPEAT_CODE: u8 = 0;
+static mut USB_HID_REPEAT_MODIFIERS: u8 = 0;
+static mut USB_HID_REPEAT_NEXT_TICK: u64 = 0;
+static mut USB_HID_REPEATS: u64 = 0;
 // M-452: IRQ xHCI por INTx. El manejador no toca el anillo de
 // eventos (eso lo hace la terminal al despertar): solo cuenta,
 // limpia la fuente de nivel y manda EOI, como el del AC'97.
@@ -14825,6 +14836,45 @@ unsafe fn usb_hid_set_led() {
     }
 }
 
+unsafe fn usb_hid_queue_byte(byte: u8) {
+    if USB_HID_Q_HEAD.wrapping_sub(USB_HID_Q_TAIL) < 16 {
+        let slot = USB_HID_Q_HEAD & 15;
+        USB_HID_QUEUE[slot] = byte;
+        USB_HID_Q_HEAD = USB_HID_Q_HEAD.wrapping_add(1);
+        USB_HID_TERMINAL_KEYS += 1;
+    } else {
+        USB_HID_ERRORS += 1; // cola llena: contado, no pisado
+    }
+}
+
+// M-454: si la tecla objetivo sigue mantenida y vencio el
+// plazo, encola una repeticion y agenda la siguiente desde
+// ahora (sin rafaga de recuperacion si un comando largo
+// retraso el sondeo: una repeticion, no todas las vencidas).
+// Retardo e intervalo se escalan con los ticks por segundo
+// vigentes (100 Hz al arrancar, 1000 Hz tras `calibrar`), la
+// misma cuenta declarada que usa la cache DNS.
+unsafe fn usb_hid_repeat_check() {
+    if USB_HID_REPEAT_CODE == 0 {
+        return;
+    }
+    let now = APIC_TICKS.load(Ordering::Relaxed);
+    if now < USB_HID_REPEAT_NEXT_TICK {
+        return;
+    }
+    let interval = (dns_ticks_per_second() / 10).max(1); // 100 ms
+    USB_HID_REPEAT_NEXT_TICK = now + interval;
+    if let Some(byte) =
+        usb_hid_translate(USB_HID_REPEAT_CODE, USB_HID_REPEAT_MODIFIERS)
+    {
+        let before = USB_HID_TERMINAL_KEYS;
+        usb_hid_queue_byte(byte);
+        if USB_HID_TERMINAL_KEYS > before {
+            USB_HID_REPEATS += 1;
+        }
+    }
+}
+
 // Sondeo no bloqueante: consume los eventos que ya esten en el
 // anillo y vuelve de una si no hay ninguno. Un informe bueno se
 // decodifica por diferencia y se encola el siguiente TRB; un
@@ -14844,6 +14894,9 @@ unsafe fn usb_hid_poll() {
             if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
                 xhci_w32(USB_HID_RUNTIME + 0x20, 0b10);
             }
+            // M-454: sin informe nuevo puede vencer la
+            // repeticion de la tecla mantenida.
+            usb_hid_repeat_check();
             return; // sin evento: la terminal sigue su bucle
         }
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -14915,17 +14968,29 @@ unsafe fn usb_hid_poll() {
                 continue;
             }
             if let Some(byte) = usb_hid_translate(key, modifiers) {
-                if USB_HID_Q_HEAD.wrapping_sub(USB_HID_Q_TAIL) < 16 {
-                    let slot = USB_HID_Q_HEAD & 15;
-                    USB_HID_QUEUE[slot] = byte;
-                    USB_HID_Q_HEAD = USB_HID_Q_HEAD.wrapping_add(1);
-                    USB_HID_TERMINAL_KEYS += 1;
-                } else {
-                    USB_HID_ERRORS += 1; // cola llena: contado, no pisado
-                }
+                usb_hid_queue_byte(byte);
+                // M-454: la ultima tecla nueva es el objetivo
+                // de repeticion; primera repeticion a los
+                // 500 ms si sigue mantenida.
+                USB_HID_REPEAT_CODE = key;
+                USB_HID_REPEAT_MODIFIERS = modifiers;
+                USB_HID_REPEAT_NEXT_TICK = APIC_TICKS
+                    .load(Ordering::Relaxed)
+                    + (dns_ticks_per_second() / 2).max(1);
             }
         }
         USB_HID_PREV = keys;
+        // M-454: soltar la tecla objetivo apaga la repeticion;
+        // si sigue, los modificadores vigentes mandan (soltar
+        // shift con la letra mantenida baja la repeticion).
+        let repeat_code = USB_HID_REPEAT_CODE;
+        if repeat_code != 0 {
+            if keys.contains(&repeat_code) {
+                USB_HID_REPEAT_MODIFIERS = modifiers;
+            } else {
+                USB_HID_REPEAT_CODE = 0;
+            }
+        }
         if led_pending {
             // Antes de re-encolar el informe: ver usb_hid_set_led.
             usb_hid_set_led();
@@ -15118,6 +15183,12 @@ unsafe fn report_usb() {
         print("\n");
         if USB_HID_CAPS_TOGGLES >= 2 && USB_HID_LED_OK >= 2 && !USB_HID_CAPS {
             serial_write("CHASEOS_RUST_USB_HID_CAPS_OK\n");
+        }
+        print("usb hid repeticion automatica: ");
+        print_u64(USB_HID_REPEATS);
+        print(" repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)\n");
+        if USB_HID_REPEATS >= 3 {
+            serial_write("CHASEOS_RUST_USB_HID_REPEAT_OK\n");
         }
         if XHCI_IRQ_ARMED.load(Ordering::Relaxed) {
             print("usb hid irq xhci linea ");
@@ -16039,6 +16110,10 @@ unsafe fn report_usb() {
         USB_HID_LED_OK = 0;
         USB_HID_LED_ERRORS = 0;
         USB_HID_PORT_GONE = false;
+        USB_HID_REPEAT_CODE = 0;
+        USB_HID_REPEAT_MODIFIERS = 0;
+        USB_HID_REPEAT_NEXT_TICK = 0;
+        USB_HID_REPEATS = 0;
             let irq_armed = xhci_irq_arm(bus, dev, func, op, xhci.runtime);
         print("usb hid irq xhci linea ");
         print_u64(XHCI_IRQ_LINE.load(Ordering::Relaxed));

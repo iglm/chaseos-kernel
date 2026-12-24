@@ -56,6 +56,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-451 | Teclado USB HID persistente: tras `usb` el controlador queda vivo y las teclas entran a la terminal `chase>` por sondeo del anillo de eventos | M-451 |
 | M-452 | IRQ xHCI por MSI-X (vector 81): el manejador cuenta, limpia IMAN/USBSTS y despierta la terminal; INTx de respaldo declarado | M-452 |
 | M-453 | Caps lock en teclado USB HID: alterna estado, letras con shift XOR caps y LED por SET_REPORT de salida por EP0 | M-453 |
+| M-454 | Repetición automática de tecla USB HID mantenida: retardo 500 ms e intervalo 100 ms según ticks APIC, soltar detiene | M-454 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
 escritura NVMe/AHCI, TLS, USB bulk y ratón HID, gráfico
@@ -900,6 +901,25 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   ratón HID ni repetición automática, memoria DMA retenida
   hasta apagar. Evidencia
   `evidencia/prueba-qemu-m453-usb-hid-caps-2026-12-24.log`.
+- **Repetición automática del teclado USB** (M-454, marcador
+  `CHASEOS_RUST_USB_HID_REPEAT_OK`): la última tecla nueva que
+  traduce a byte queda como objetivo con sus modificadores; si
+  sigue mantenida, el sondeo de la terminal la repite tras un
+  retardo de 500 ms y luego cada 100 ms, escalados con los
+  ticks APIC por segundo vigentes (100 Hz al arrancar, 1000 Hz
+  tras `calibrar`), aunque no llegue informe nuevo. Soltarla
+  la detiene, soltar shift con la letra mantenida baja la
+  repetición, y un comando largo no produce ráfaga de
+  recuperación (una repetición vencida, no todas). En QEMU:
+  mantener `x` 1600 ms por el monitor produjo una ristra de
+  13 x (1 inicial + 12 repeticiones contadas); segundo `usb`
+  informa 53 teclas, 0 errores y 87 interrupciones xHCI con
+  0 ajenas. Suite: 74 marcadores derivados, 73 exigibles en
+  QEMU y 1 exento ath9k. Límites honestos: solo se repite la
+  última tecla (sin repetición de combinaciones ni de caps),
+  un solo informe buffered durante comandos largos, sin hubs
+  ni ratón HID, memoria DMA retenida hasta apagar. Evidencia
+  `evidencia/prueba-qemu-m454-usb-hid-repeat-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
