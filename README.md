@@ -393,9 +393,23 @@ con auxiliares según el equipo.
   entre dos procesos, sin prioridades ni colas por nivel y
   sin mapa propio por proceso; sigue sin Wi-Fi en el kernel
   propio y ChaseOS Debian sigue siendo el usable.
+- **Ronda de tres procesos** (etapa 12n, M-432, marcador
+  `CHASEOS_RUST_USER_PREEMPT3_OK`): la cola de listos deja de
+  ser un caso especial de pareja. Tres programas de anillo 3
+  (C, D y E) que **nunca ceden**, cada uno con su página de
+  datos/pila RW+NX y su pila de núcleo, alternan en ronda por
+  el quantum de 10 ticks del temporizador APIC: el núcleo
+  elige siempre al siguiente listo tras el corriente,
+  saltando huecos vacíos y terminados. El orden registrado
+  es `CDECDECDE`, con 6 preempciones, 8 cambios, salidas
+  45/47/49 y cesiones 0/0/0, versión `0x000C000E`. Límite
+  honesto: máximo tres huecos en la ronda, sin prioridades
+  ni mapa propio por proceso (comparten código y tablas);
+  sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
+  siendo el usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12m-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12n-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -438,8 +452,9 @@ programa en anillo 3 con punteros validados contra su rango,
 páginas W^X, identidad de proceso con pid y tabla,
 consulta de estado por la llamada 7, espera con plazo por
 la llamada 8, cesión de CPU por la llamada 9 y cola de
-listos de dos procesos con preempción por quantum de ticks
-(etapas 12l y 12m), pero sin prioridades ni mapa propio
+listos en ronda de hasta tres procesos con preempción por
+quantum de ticks (etapas 12l, 12m y 12n), pero sin
+prioridades ni mapa propio
 completo por proceso
 todavía: el
 binario Go de Chase aún no corre
