@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12j (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12k (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -69,6 +69,8 @@
 //! (etapa 12i, M-426): la llamada 7 consulta un pid y devuelve
 //! estado y salida empaquetados, y esperar proceso con plazo
 //! (etapa 12j, M-428): la llamada 8 espera a que un pid termine
+//! con plazo, y ceder CPU (etapa 12k, M-429): la llamada 9
+//! cuenta la cesion del proceso y espera al siguiente tick.
 //! hasta un plazo en ticks y devuelve su codigo de salida.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
@@ -1665,7 +1667,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C000A (etapa 12, revision 10).
+//   3 version: devuelve 0x000C000B (etapa 12, revision 11).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1692,6 +1694,15 @@ unsafe fn idt_init() {
 //     que el unico corriendo que se puede esperar es uno
 //     mismo y vence el plazo; cuando haya planificador, esta
 //     misma llamada vera terminar a otro mientras espera.
+//   9 ceder: cede la CPU hasta el siguiente tick APIC
+//     (etapa 12k, M-429); devuelve cuantas veces ha cedido
+//     el proceso que llama (1 la primera). Desde anillo 0
+//     devuelve 0, porque el nucleo no es un proceso. Sin
+//     temporizador APIC devuelve -38 sin fingir la cesion.
+//     Precursor del planificador: hoy no hay otro proceso
+//     listo, asi que ceder espera un tick con hlt y vuelve
+//     al mismo; cuando haya cola de listos, este es el punto
+//     donde el planificador cambiara de proceso.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -1700,7 +1711,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_000A;
+const SYSCALL_VERSION: u64 = 0x000C_000B;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1729,6 +1740,8 @@ static PROC_PID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SL
 static PROC_STATE: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
 static PROC_EXIT: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
 static PROC_CALLS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Cesiones de CPU por proceso (etapa 12k, M-429).
+static PROC_YIELDS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 fn proc_slot(pid: u64) -> usize {
     ((pid - 1) % PROC_SLOTS as u64) as usize
@@ -1744,6 +1757,7 @@ fn proc_register() -> u64 {
     PROC_STATE[slot].store(1, Ordering::Relaxed);
     PROC_EXIT[slot].store(0, Ordering::Relaxed);
     PROC_CALLS[slot].store(0, Ordering::Relaxed);
+    PROC_YIELDS[slot].store(0, Ordering::Relaxed);
     CURRENT_PID.store(pid, Ordering::Relaxed);
     pid
 }
@@ -1920,6 +1934,30 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             result
         }
+        // 9 ceder (etapa 12k, M-429): contar la cesion en la
+        // ficha del proceso y dormir con hlt hasta el
+        // siguiente tick. Sin APIC no se finge: -38 y no se
+        // cuenta. Anillo 0 cede igual pero devuelve 0.
+        9 => {
+            if !APIC_OK.load(Ordering::Relaxed) {
+                return (-38i64) as u64;
+            }
+            let yields = if caller_cs & 3 == 3 {
+                let pid = CURRENT_PID.load(Ordering::Relaxed);
+                if pid != 0 {
+                    PROC_YIELDS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed) + 1
+                } else { 0 }
+            } else { 0 };
+            let target = APIC_TICKS.load(Ordering::Relaxed) + 1;
+            unsafe {
+                asm!("sti", options(nomem, nostack));
+                while APIC_TICKS.load(Ordering::Relaxed) < target {
+                    asm!("hlt", options(nomem, nostack));
+                }
+                asm!("cli", options(nomem, nostack));
+            }
+            yields
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -2053,6 +2091,11 @@ unsafe fn report_syscall() {
     print("syscall esperar pid inventado devolvio ");
     print_i64(wait_missing as i64);
     print("\n");
+    // Etapa 12k (M-429): ceder desde anillo 0 devuelve 0.
+    let kernel_yield = syscall(9, 0, 0);
+    print("syscall ceder desde anillo 0 devolvio ");
+    print_u64(kernel_yield);
+    print("\n");
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
     print("syscall llamadas contadas ");
     print_u64(before);
@@ -2070,7 +2113,8 @@ unsafe fn report_syscall() {
         && state_missing as i64 == -3
         && wait_zero as i64 == -22
         && wait_missing as i64 == -3
-        && after == before + 12
+        && kernel_yield == 0
+        && after == before + 13
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -2131,7 +2175,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c000a",
+    "cmp rax, 0x000c000b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2260,6 +2304,16 @@ global_asm!(
     "mov rsi, 10",
     "int 0x80",
     "cmp rax, -22",
+    "jne 3f",
+    // Etapa 12k (M-429): ceder dos veces; el contador del
+    // proceso debe volver 1 y luego 2, sin colgar.
+    "mov rax, 9",
+    "int 0x80",
+    "cmp rax, 1",
+    "jne 3f",
+    "mov rax, 9",
+    "int 0x80",
+    "cmp rax, 2",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -2569,7 +2623,7 @@ unsafe fn report_user() {
     print("usuario datos RW+NX escritos y releidos desde anillo 3\n");
     print("usuario dormir 50 ticks verificado desde anillo 3\n");
     let normal_ok =
-        exit_code == 42 && after == before + 18 && cs == 0x2B && leaves_user && neighbor_supervisor;
+        exit_code == 42 && after == before + 20 && cs == 0x2B && leaves_user && neighbor_supervisor;
     if normal_ok {
         serial_write("CHASEOS_RUST_USER_RING3_OK\n");
         // El programa solo sale 42 si los dos punteros malos
@@ -2678,12 +2732,12 @@ unsafe fn report_user() {
     }
     // Etapa 12h (M-425): la tabla debe contar los tres
     // procesos con pids crecientes sin reusar, todos
-    // terminados, salidas 42/139/132 y llamadas 18/0/0 (los
+    // terminados, salidas 42/139/132 y llamadas 20/0/0 (los
     // que murieron por excepcion no alcanzaron a llamar).
     print("usuario tabla de procesos (pid estado salida llamadas):\n");
     let mut pid_ok = pid_fault == pid_normal + 1 && pid_ud == pid_fault + 1;
     for (pid, want_exit, want_calls) in
-        [(pid_normal, 42u64, 18u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
+        [(pid_normal, 42u64, 20u64), (pid_fault, 139, 0), (pid_ud, 132, 0)]
     {
         match proc_info(pid) {
             Some((state, exit, calls)) => {
@@ -2761,6 +2815,26 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_WAIT_OK\n");
     } else {
         print("usuario esperar: la llamada 8 no verifico, sin OK\n");
+    }
+    // Etapa 12k (M-429): el programa normal cedio dos veces
+    // desde anillo 3 (devolvio 1 y 2 o habria salido 99);
+    // su ficha debe guardar 2 cesiones y los otros 0.
+    let yields_normal = PROC_YIELDS[proc_slot(pid_normal)].load(Ordering::Relaxed);
+    let yields_fault = PROC_YIELDS[proc_slot(pid_fault)].load(Ordering::Relaxed);
+    let yields_ud = PROC_YIELDS[proc_slot(pid_ud)].load(Ordering::Relaxed);
+    print("usuario ceder pid ");
+    print_u64(pid_normal);
+    print(" cesiones ");
+    print_u64(yields_normal);
+    print(" (otros ");
+    print_u64(yields_fault);
+    print("/");
+    print_u64(yields_ud);
+    print(")\n");
+    if yields_normal == 2 && yields_fault == 0 && yields_ud == 0 && wait_ok {
+        serial_write("CHASEOS_RUST_USER_YIELD_OK\n");
+    } else {
+        print("usuario ceder: la llamada 9 no verifico, sin OK\n");
     }
 }
 
@@ -6148,7 +6222,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12j: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12k: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");
