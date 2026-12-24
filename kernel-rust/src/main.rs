@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 11b (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12a (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -40,7 +40,10 @@
 //! verifica la respuesta y el cierre (etapa 10d, M-410) y audio
 //! AC'97 basico propio: codec, volumenes verificados, DMA PCM
 //! de salida con tono de 440 Hz y captura de microfono con
-//! nivel RMS medido (etapa 11b, M-416, comando `audio`).
+//! nivel RMS medido (etapa 11b, M-416, comando `audio`) y
+//! puerta de llamadas al sistema int 0x80 (etapa 12a, M-418,
+//! comando `syscall`): escribir acotado, ticks APIC y version,
+//! con error claro para numero desconocido o argumento invalido.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -48,7 +51,9 @@
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
 //! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
 //! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
-//! todavia), sin procesos de usuario. Marcadores
+//! todavia), sin procesos de usuario todavia: la puerta
+//! syscall ya existe y se prueba desde anillo 0, pero aun no
+//! hay anillo 3 ni un programa separado que la use. Marcadores
 //! solo cuando son verdad.
 
 #![no_std]
@@ -1477,13 +1482,17 @@ unsafe fn exception_stub(vector: usize) -> u64 {
 }
 
 unsafe fn set_idt_entry(vector: usize, handler: u64) {
+    set_idt_entry_attr(vector, handler, 0x8E);
+}
+
+unsafe fn set_idt_entry_attr(vector: usize, handler: u64, type_attr: u8) {
     let cs: u16;
     asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
     let entry = &mut *ptr::addr_of_mut!(IDT[vector]);
     entry.offset_low = (handler & 0xFFFF) as u16;
     entry.selector = cs;
     entry.ist = if vector == 8 { 1 } else { 0 }; // #DF en pila IST1 del TSS
-    entry.type_attr = 0x8E; // puerta de interrupcion, presente, anillo 0
+    entry.type_attr = type_attr; // puerta de interrupcion presente
     entry.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
     entry.offset_high = (handler >> 32) as u32;
     entry.reserved = 0;
@@ -1497,11 +1506,160 @@ unsafe fn idt_init() {
         }
     }
     set_idt_entry(3, chase_int3_stub as *const () as u64);
+    // Etapa 12a (M-418): puerta de llamadas al sistema en el
+    // vector 0x80 con DPL 3 (0xEE), para que el dia que exista
+    // anillo 3 un programa de usuario pueda invocarla con
+    // int 0x80 sin poder tocar ninguna otra puerta. Hoy se
+    // prueba desde anillo 0 y asi se declara.
+    set_idt_entry_attr(0x80, chase_syscall_stub as *const () as u64, 0xEE);
     let pointer = IdtPointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: ptr::addr_of!(IDT) as u64,
     };
     asm!("lidt [{}]", in(reg) &pointer, options(nostack, preserves_flags));
+}
+
+
+// ---------------- llamadas al sistema int 0x80 (etapa 12a, M-418) ----------------
+// Primera pieza del punto 6 de la hoja de ruta (procesos y
+// llamadas al sistema minimas). ABI propia y declarada:
+//   rax = numero de llamada, rdi = argumento 1, rsi = argumento 2
+//   rax = retorno (negativo = error, estilo -errno)
+// Servicios de esta etapa, cero crates:
+//   1 escribir: rdi = puntero, rsi = longitud (1..=256); escribe
+//     en consola (serial + GOP) y devuelve los bytes escritos.
+//     Puntero nulo o longitud fuera de rango devuelve -22 sin
+//     tocar memoria: la validacion va antes que la lectura.
+//   2 ticks: devuelve los ticks del temporizador APIC.
+//   3 version: devuelve 0x000C0001 (etapa 12, revision 1).
+//   otro numero: devuelve -38 (no existe), nunca finge exito.
+// Limite honesto: todavia no hay anillo 3 ni procesos; el
+// comando `syscall` invoca la puerta desde anillo 0 igual que
+// lo haria un programa, y la puerta ya nace con DPL 3 para
+// cuando el espacio de usuario exista. El puntero de escribir
+// aun no se valida contra un mapa de proceso porque no hay
+// procesos: solo nulo y longitud acotada, declarado.
+
+const SYSCALL_VECTOR: usize = 0x80;
+const SYSCALL_VERSION: u64 = 0x000C_0001;
+static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64) -> u64 {
+    SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    match num {
+        1 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > 256 {
+                return (-22i64) as u64;
+            }
+            unsafe {
+                for i in 0..arg2 {
+                    let byte = ptr::read_volatile((arg1 + i) as *const u8);
+                    if byte == b'\n' || (0x20..0x7F).contains(&byte) {
+                        let b = [byte];
+                        print(core::str::from_utf8_unchecked(&b));
+                    }
+                }
+            }
+            arg2
+        }
+        2 => APIC_TICKS.load(Ordering::Relaxed),
+        3 => SYSCALL_VERSION,
+        _ => (-38i64) as u64,
+    }
+}
+
+global_asm!(
+    ".global chase_syscall_stub",
+    "chase_syscall_stub:",
+    // Mismo blindaje C1: alineacion 16 y shadow space Win64.
+    // El retorno del manejador vuelve en rax: se guarda sobre
+    // el rax salvado ([rbp-8]) para que el pop final lo entregue.
+    "push rbp",
+    "mov rbp, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "mov rcx, [rbp - 8]",  // numero: rax original
+    "mov rdx, [rbp - 40]", // argumento 1: rdi original
+    "mov r8, [rbp - 32]",  // argumento 2: rsi original
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call chase_syscall_handler",
+    "mov [rbp - 8], rax",
+    "lea rsp, [rbp - 72]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+);
+
+extern "C" {
+    fn chase_syscall_stub();
+}
+
+// Invocacion tal como la haria un programa: int 0x80 con la ABI
+// declarada arriba. Nada de llamar al manejador directo.
+unsafe fn syscall(num: u64, arg1: u64, arg2: u64) -> u64 {
+    let ret: u64;
+    asm!(
+        "int 0x80",
+        inlateout("rax") num => ret,
+        in("rdi") arg1,
+        in("rsi") arg2,
+        lateout("rcx") _,
+        lateout("rdx") _,
+        lateout("r8") _,
+        lateout("r9") _,
+        lateout("r10") _,
+        lateout("r11") _,
+    );
+    ret
+}
+
+unsafe fn report_syscall() {
+    let before = SYSCALL_COUNT.load(Ordering::Relaxed);
+    print("syscall int 0x80 vector ");
+    print_u64(SYSCALL_VECTOR as u64);
+    print(" puerta DPL3, ABI rax=numero rdi/rsi=args\n");
+    let msg = b"syscall escribir: hola desde la puerta int 0x80\n";
+    let written = syscall(1, msg.as_ptr() as u64, msg.len() as u64);
+    print("syscall escribir devolvio bytes ");
+    print_u64(written);
+    print(" de ");
+    print_u64(msg.len() as u64);
+    print("\n");
+    let ticks = syscall(2, 0, 0);
+    print("syscall ticks APIC ");
+    print_u64(ticks);
+    print("\n");
+    let version = syscall(3, 0, 0);
+    print("syscall version ");
+    print_hex(version, 8);
+    print("\n");
+    let unknown = syscall(999, 0, 0);
+    print("syscall desconocida 999 devolvio ");
+    print_i64(unknown as i64);
+    print("\n");
+    let invalid = syscall(1, msg.as_ptr() as u64, 9999);
+    print("syscall escribir longitud invalida devolvio ");
+    print_i64(invalid as i64);
+    print("\n");
+    let after = SYSCALL_COUNT.load(Ordering::Relaxed);
+    print("syscall llamadas contadas ");
+    print_u64(before);
+    print(" -> ");
+    print_u64(after);
+    print(" (aun sin anillo 3 ni procesos, declarado)\n");
+    if written == msg.len() as u64
+        && version == SYSCALL_VERSION
+        && unknown as i64 == -38
+        && invalid as i64 == -22
+        && after == before + 5
+    {
+        serial_write("CHASEOS_RUST_SYSCALL_OK\n");
+    } else {
+        print("syscall: alguna verificacion no paso, sin OK\n");
+    }
 }
 
 // ---------------- temporizador APIC (etapa 6, M-390) ----------------
@@ -4641,6 +4799,7 @@ unsafe fn report_init() {
     print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)\n");
     print("  audio AC97 .................. comando audio (salida + microfono)\n");
+    print("  syscall int 0x80 ............ comando syscall (escribir/ticks/version)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -4777,6 +4936,7 @@ unsafe fn print_help() {
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
+    print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -4873,6 +5033,8 @@ unsafe fn execute(line: &[u8]) {
         report_mouse();
     } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
         report_audio();
+    } else if eq(cmd, "syscall") || eq(cmd, "llamadas") {
+        report_syscall();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -4881,10 +5043,10 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 11b+10e: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12a: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
-        print("con microfono por DMA, sin Linux ni\n");
+        print("con microfono por DMA, puerta syscall int 0x80, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {

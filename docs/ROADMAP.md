@@ -89,8 +89,17 @@ aplique, prueba en hardware real declarada como tal.
    del DHCP de la red. Falta: caché DNS y AAAA/CNAME,
    retransmisión/ventana TCP, TLS, IRQ de red, e1000e/r8169
    para hardware real y luego Wi-Fi chip por chip.
-6. Procesos y llamadas al sistema mínimas; primer programa de
-   usuario en Rust.
+6. 🟡 Procesos y llamadas al sistema mínimas; primer programa
+   de usuario en Rust. ✅ Etapa 12a (2026-12-24, M-418):
+   puerta `int 0x80` con DPL 3 en la IDT propia, ABI
+   `rax`=número/`rdi`/`rsi`=argumentos/`rax`=retorno, servicios
+   escribir acotado, ticks APIC y versión, errores `-22`/`-38`
+   verificados y contador de llamadas, comando `syscall`,
+   `CHASEOS_RUST_SYSCALL_OK` en QEMU (evidencia
+   `evidencia/prueba-qemu-etapa12a-2026-12-24.log`). Falta:
+   anillo 3 con GDT/TSS de usuario, primer programa separado,
+   validación de punteros contra el mapa del proceso,
+   planificador preemptivo y salir/dormir como llamadas.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

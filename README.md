@@ -176,9 +176,26 @@ con auxiliares según el equipo.
   incluidos `redistributable` y `firmware_blob`): las firmas
   viejas quedan inválidas a propósito y el catálogo debe
   re-firmarse con la clave confiable.
+- **Puerta de llamadas al sistema `int 0x80`** (etapa 12a,
+  M-418, comando `syscall`, marcador
+  `CHASEOS_RUST_SYSCALL_OK`): primera pieza del punto 6 de la
+  hoja de ruta. Puerta en la IDT propia con DPL 3 (`0xEE`),
+  ABI declarada `rax`=número, `rdi`/`rsi`=argumentos,
+  `rax`=retorno (negativo = error). Servicios: `1` escribir
+  acotado (1..=256 bytes, puntero nulo o longitud inválida
+  devuelve `-22` sin tocar memoria), `2` ticks del
+  temporizador APIC, `3` versión `0x000C0001`; un número
+  desconocido devuelve `-38`, nunca finge éxito. En QEMU las
+  cinco llamadas de la prueba verificaron: 48 de 48 bytes
+  escritos, ticks reales, versión exacta, `-38` y `-22`, con
+  el contador de llamadas pasando de 0 a 5. Límite honesto:
+  todavía no hay anillo 3 ni procesos; el comando invoca la
+  puerta desde anillo 0 igual que lo haría un programa, y el
+  puntero de escribir aún no se valida contra un mapa de
+  proceso porque no hay procesos todavía.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa10e-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12a-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -215,7 +232,9 @@ virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
 Wi-Fi todavía),
 audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
-audio todavía), sin procesos de usuario todavía: el binario Go de Chase
+audio todavía), puerta syscall `int 0x80` probada desde
+anillo 0 pero sin anillo 3 ni procesos de usuario todavía:
+el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.
