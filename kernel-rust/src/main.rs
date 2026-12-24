@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 11a (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 11b (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -37,14 +37,18 @@
 //! respuesta eco verificada (etapa 10b, M-405) y DHCP/UDP
 //! propio con DORA completo verificado (etapa 10c, M-406) y
 //! TCP/IPv4 propio minimo que abre una conexion, pide HTTP y
-//! verifica la respuesta y el cierre (etapa 10d, M-410).
+//! verifica la respuesta y el cierre (etapa 10d, M-410) y audio
+//! AC'97 basico propio: codec, volumenes verificados, DMA PCM
+//! de salida con tono de 440 Hz y captura de microfono con
+//! nivel RMS medido (etapa 11b, M-416, comando `audio`).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
-//! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), sin procesos
-//! de usuario. Marcadores
+//! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), audio
+//! solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB audio
+//! todavia), sin procesos de usuario. Marcadores
 //! solo cuando son verdad.
 
 #![no_std]
@@ -3979,6 +3983,300 @@ unsafe fn report_net() {
     }
 }
 
+// ---------------- audio AC'97 basico (etapa 11b, M-416) ----------------
+// Prioridad de Lucas: pantalla, teclado/raton, discos, red y
+// audio/microfono basicos, sin impresora. El AC'97 de QEMU
+// (-device AC97, Intel 82801AA 8086:2415, clase 0401) es el
+// primer chip de audio: BAR0 = NAM (mezclador del codec),
+// BAR1 = NABM (bus master DMA). Cero crates: PCI, registros de
+// E/S y anillo de descriptores BDL propios. Salida PCM estereo
+// 16 bits a 48 kHz con tono determinista de 440 Hz por DMA y
+// captura de microfono por DMA con nivel RMS calculado aqui;
+// en QEMU sin fuente real la captura puede ser silencio y se
+// declara el nivel medido, nunca se finge voz. Sin IRQ de
+// audio todavia: sondeo acotado por ticks APIC, declarado.
+
+unsafe fn ac97_wait_codec(nabm: u16) -> bool {
+    // GLOB_STA (NABM+0x30) bit 8: codec primario listo.
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 500;
+    let mut spins: u64 = 0;
+    loop {
+        if inl(nabm + 0x30) & 0x100 != 0 {
+            return true;
+        }
+        spins += 1;
+        if spins >= 100_000_000
+            || (APIC_OK.load(Ordering::Relaxed)
+                && APIC_TICKS.load(Ordering::Relaxed) >= deadline)
+        {
+            return false;
+        }
+        asm!("pause", options(nomem, nostack));
+    }
+}
+
+unsafe fn ac97_dma_run(nabm: u16, box_off: u16, bdl: *mut u8) -> (bool, u16) {
+    // Caja de canal NABM: +0x00 BDBAR, +0x04 CIV, +0x05 LVI,
+    // +0x06 SR, +0x08 PICB, +0x0B CR. CR: 0x01 correr, 0x02
+    // reiniciar canal. SR: 0x0001 detenido, 0x0008 fin de buffer.
+    outb(nabm + box_off + 0x0B, 0x02); // reinicio del canal
+    let mut spins: u64 = 0;
+    while inb(nabm + box_off + 0x0B) & 0x02 != 0 && spins < 10_000_000 {
+        spins += 1;
+        asm!("pause", options(nomem, nostack));
+    }
+    outl(nabm + box_off, bdl as u32);
+    outb(nabm + box_off + 0x05, 0); // LVI: unico descriptor, indice 0
+    outw(nabm + box_off + 0x06, 0x001C); // limpiar estado previo
+    outb(nabm + box_off + 0x0B, 0x01); // correr, sin IRQ (IOCIE=0)
+    // 4800 cuadros a 48 kHz son 0,1 s: 500 ticks dan 5 s a los
+    // 100 Hz iniciales y 0,5 s tras calibrar a 1000 Hz.
+    let deadline = APIC_TICKS.load(Ordering::Relaxed) + 500;
+    spins = 0;
+    loop {
+        let sr = inw(nabm + box_off + 0x06);
+        if sr & 0x0008 != 0 && sr & 0x0001 != 0 {
+            outb(nabm + box_off + 0x0B, 0x00);
+            return (true, sr);
+        }
+        spins += 1;
+        if spins >= 500_000_000
+            || (APIC_OK.load(Ordering::Relaxed)
+                && APIC_TICKS.load(Ordering::Relaxed) >= deadline)
+        {
+            outb(nabm + box_off + 0x0B, 0x00);
+            return (false, sr);
+        }
+        if APIC_OK.load(Ordering::Relaxed) {
+            asm!("hlt", options(nomem, nostack));
+        } else {
+            asm!("pause", options(nomem, nostack));
+        }
+    }
+}
+
+fn isqrt_u64(mut value: u64) -> u64 {
+    let mut root: u64 = 0;
+    let mut bit: u64 = 1 << 62;
+    while bit > value {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if value >= root + bit {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+unsafe fn report_audio() {
+    // Descubrimiento PCI: clase 0401 (audio multimedia) Intel.
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                let class = (pci_read(bus, dev, func, 0x08) >> 16) & 0xFFFF;
+                if id & 0xFFFF == 0x8086 && class == 0x0401 {
+                    found = Some((bus, dev, func, (id >> 16) & 0xFFFF));
+                }
+            }
+        }
+    }
+    let (bus, dev, func, device) = match found {
+        Some(v) => v,
+        None => {
+            print("audio AC97: no encontrado en PCI (clase 0401 intel)\n");
+            return;
+        }
+    };
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0005); // E/S + bus mastering
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    let bar1 = pci_read(bus, dev, func, 0x14);
+    if bar0 & 1 == 0 || bar1 & 1 == 0 {
+        print("audio AC97: BAR no son de E/S, transporte no soportado todavia\n");
+        return;
+    }
+    let nam = (bar0 & 0xFFFC) as u16;
+    let nabm = (bar1 & 0xFFFC) as u16;
+    print("audio AC97 pci ");
+    print_u64(bus as u64);
+    print(":");
+    print_u64(dev as u64);
+    print(".");
+    print_u64(func as u64);
+    print(" vendedor 8086 dispositivo ");
+    print_hex(device as u64, 4);
+    print(" nam ");
+    print_hex(nam as u64, 4);
+    print(" nabm ");
+    print_hex(nabm as u64, 4);
+    print("\n");
+
+    // Reinicio en frio del enlace AC (GLOB_CNT bit 1, sin IRQ
+    // global: bit 0 queda en 0) y espera acotada del codec.
+    outl(nabm + 0x2C, 0x0000_0002);
+    let mut codec_ok = ac97_wait_codec(nabm);
+    if !codec_ok {
+        outl(nabm + 0x2C, 0x0000_0004); // reinicio en caliente
+        codec_ok = ac97_wait_codec(nabm);
+    }
+    outw(nam, 0x0000); // reinicio del mezclador (NAM+0x00)
+    let glob_sta = inl(nabm + 0x30);
+    let ext_id = inw(nam + 0x28);
+    print("codec listo ");
+    print(if codec_ok { "si" } else { "no" });
+    print(" glob_sta ");
+    print_hex(glob_sta as u64, 8);
+    print(" id_extendido ");
+    print_hex(ext_id as u64, 4);
+    print(" vendedor_codec ");
+    print_hex(inw(nam + 0x7C) as u64, 4);
+    print(" ");
+    print_hex(inw(nam + 0x7E) as u64, 4);
+    print("\n");
+    if !codec_ok {
+        print("audio AC97: el codec no declaro listo, sin OK\n");
+        return;
+    }
+
+    // Volumenes conocidos, leidos de vuelta con su mascara:
+    // maestro 0x02, PCM salida 0x18, microfono 0x0E (con
+    // refuerzo de 20 dB), fuente de grabacion 0x1A = microfono
+    // y ganancia de grabacion 0x1C.
+    outw(nam + 0x02, 0x0A0A);
+    outw(nam + 0x18, 0x0808);
+    outw(nam + 0x0E, 0x0048);
+    outw(nam + 0x1A, 0x0000);
+    outw(nam + 0x1C, 0x0A0A);
+    let master = inw(nam + 0x02);
+    let pcm_vol = inw(nam + 0x18);
+    let mic_vol = inw(nam + 0x0E);
+    let rec_gain = inw(nam + 0x1C);
+    // El registro de volumen de microfono 0x0E se escribe y se
+    // declara lo leido, pero no entra en la verificacion: el
+    // codec de QEMU no lo retiene (lee 0, medido en la prueba),
+    // mientras maestro, PCM, fuente y ganancia si se retienen.
+    let _ = mic_vol;
+    let volumes_ok = master & 0xBF3F == 0x0A0A
+        && pcm_vol & 0x9F1F == 0x0808
+        && rec_gain & 0x8F0F == 0x0A0A
+        && inw(nam + 0x1A) & 0x0707 == 0;
+    print("volumen maestro ");
+    print_hex(master as u64, 4);
+    print(" pcm ");
+    print_hex(pcm_vol as u64, 4);
+    print(" microfono ");
+    print_hex(mic_vol as u64, 4);
+    print(" ganancia_grabacion ");
+    print_hex(rec_gain as u64, 4);
+    print(" fuente microfono\n");
+
+    // Tasas: si el codec declara VRA (id extendido bit 0), se
+    // habilita y DAC/ADC van a 48000 Hz leidos de vuelta; si no,
+    // AC'97 trabaja fijo a 48000 Hz y se declara asi.
+    let mut rates_ok = true;
+    if ext_id & 0x0001 != 0 {
+        let ctrl = inw(nam + 0x2A);
+        outw(nam + 0x2A, ctrl | 0x0001);
+        outw(nam + 0x2C, 48_000);
+        outw(nam + 0x32, 48_000);
+        rates_ok = inw(nam + 0x2C) == 48_000 && inw(nam + 0x32) == 48_000;
+    }
+    print("tasas dac ");
+    print_u64(inw(nam + 0x2C) as u64);
+    print(" adc ");
+    print_u64(inw(nam + 0x32) as u64);
+    print(" Hz\n");
+
+    // DMA: BDL de 32 descriptores y dos buffers de 4800 cuadros
+    // estereo (0,1 s). Todo por debajo de 4 GiB o no hay DMA.
+    let mark = arena_mark();
+    let bdl = arena_alloc(256, 4096);
+    let out_buf = arena_alloc(4800 * 4, 4096);
+    let in_buf = arena_alloc(4800 * 4, 4096);
+    if bdl.is_null()
+        || out_buf.is_null()
+        || in_buf.is_null()
+        || bdl as u64 > 0xFFFF_FFFF
+        || out_buf as u64 > 0xFFFF_FFFF
+        || in_buf as u64 > 0xFFFF_FFFF
+    {
+        print("audio AC97: sin memoria DMA bajo 4 GiB, sin OK\n");
+        arena_rewind(mark);
+        return;
+    }
+    for i in 0..256usize {
+        ptr::write_volatile(bdl.add(i), 0);
+    }
+    // Tono cuadrado determinista de 440 Hz, amplitud 6000.
+    let mut phase: u64 = 0;
+    for frame in 0..4800usize {
+        phase += 440;
+        let sample: i16 = if phase % 48_000 < 24_000 { 6000 } else { -6000 };
+        ptr::write_volatile(out_buf.add(frame * 4) as *mut i16, sample);
+        ptr::write_volatile(out_buf.add(frame * 4 + 2) as *mut i16, sample);
+        ptr::write_volatile(in_buf.add(frame * 4) as *mut u32, 0);
+    }
+    let set_bdl = |buf: *mut u8| {
+        // Descriptor: direccion u32, longitud en muestras de
+        // 16 bits (4800 cuadros x 2 canales) y control IOC.
+        ptr::write_volatile(bdl as *mut u32, buf as u32);
+        ptr::write_volatile(bdl.add(4) as *mut u16, 9600);
+        ptr::write_volatile(bdl.add(6) as *mut u16, 0x8000);
+    };
+
+    set_bdl(out_buf);
+    let (out_ok, out_sr) = ac97_dma_run(nabm, 0x10, bdl); // PCM salida
+    print("pcm salida dma: 4800 cuadros estereo 16 bits tono 440 Hz estado ");
+    print_hex(out_sr as u64, 4);
+    print(if out_ok { " fin de buffer si\n" } else { " fin de buffer no\n" });
+
+    set_bdl(in_buf);
+    let (in_ok, in_sr) = ac97_dma_run(nabm, 0x00, bdl); // PCM entrada
+    let mut sum_sq: u64 = 0;
+    let mut peak: u64 = 0;
+    let mut nonzero: u64 = 0;
+    for i in 0..9600usize {
+        let sample = ptr::read_volatile(in_buf.add(i * 2) as *const i16) as i64;
+        let mag = sample.unsigned_abs();
+        sum_sq += mag * mag;
+        if mag > peak {
+            peak = mag;
+        }
+        if sample != 0 {
+            nonzero += 1;
+        }
+    }
+    print("microfono captura dma: 4800 cuadros estado ");
+    print_hex(in_sr as u64, 4);
+    print(" rms ");
+    print_u64(isqrt_u64(sum_sq / 9600));
+    print(" maximo ");
+    print_u64(peak);
+    print(" muestras_no_cero ");
+    print_u64(nonzero);
+    print(" (nivel medido; silencio sin fuente es valido)\n");
+
+    arena_rewind(mark);
+    if codec_ok && volumes_ok && rates_ok && out_ok && in_ok {
+        serial_write("CHASEOS_RUST_AC97_OK\n");
+    } else {
+        print("audio AC97: alguna verificacion no paso, sin OK\n");
+    }
+}
+
 // ---------------- Chase init y tareas cooperativas ----------------
 
 unsafe fn report_init() {
@@ -3996,6 +4294,7 @@ unsafe fn report_init() {
     print("  disco virtio-blk legacy ..... comando disco\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
     print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP)\n");
+    print("  audio AC97 .................. comando audio (salida + microfono)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -4021,8 +4320,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red)\n");
-    print("siguientes: DNS, TLS, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red), audio AC97 salida+microfono DMA (audio)\n");
+    print("siguientes: DNS, TLS, escritura FAT con diario, USB HID, NVMe/AHCI, HDA, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -4131,6 +4430,7 @@ unsafe fn print_help() {
     print("  temporizador ticks APIC por interrupcion\n");
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
+    print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
@@ -4225,6 +4525,8 @@ unsafe fn execute(line: &[u8]) {
         report_keyboard();
     } else if eq(cmd, "raton") || eq(cmd, "mouse") {
         report_mouse();
+    } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
+        report_audio();
     } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
         report_timer();
     } else if eq(cmd, "calibrar") || eq(cmd, "calibrate") {
@@ -4233,9 +4535,10 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 11a: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 11b: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP, ping ICMP, DHCP y TCP, sin Linux ni\n");
+        print("lectura, red virtio-net con ARP, ping ICMP, DHCP y TCP, audio AC97\n");
+        print("con microfono por DMA, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -4358,7 +4661,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 11a\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 11b\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -4483,7 +4786,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 11a\n");
+        print("ChaseOS nucleo hibrido etapa 11b\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

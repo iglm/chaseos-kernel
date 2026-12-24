@@ -31,7 +31,16 @@ aplique, prueba en hardware real declarada como tal.
    inyectados por monitor (10 interrupciones contadas,
    3 paquetes completos; evidencia
    `evidencia/prueba-qemu-etapa11a-2026-12-24.log`).
-   Falta: planificador preemptivo sobre esos ticks y modo
+   ✅ Audio AC'97 básico (etapa 11b, 2026-12-24, M-416):
+   PCI `8086:2415` clase `0401`, NAM/NABM, codec listo,
+   volúmenes leídos de vuelta, DAC/ADC 48000 Hz, DMA BDL
+   propio de salida (tono 440 Hz, 4800 cuadros estéreo) y de
+   captura de micrófono con RMS medido, comando `audio`,
+   `CHASEOS_RUST_AC97_OK` en QEMU (fin de buffer `0x000f` en
+   ambos sentidos, captura en silencio sin fuente, declarado;
+   evidencia `evidencia/prueba-qemu-etapa11b-2026-12-24.log`).
+   Falta: IRQ de audio, HDA/USB audio chip por chip,
+   planificador preemptivo sobre esos ticks y modo
    x2APIC declarado sin encender (IOAPIC llega con disco/red).
 4. 🟡 Disco virtio-blk en QEMU: ✅ etapa 9a (2026-12-23, M-402)
    transporte legacy PCI propio (BAR0 de E/S, negociación,

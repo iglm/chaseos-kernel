@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **41.472
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **46.592
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -100,6 +100,33 @@ con auxiliares según el equipo.
   `CHASEOS-TCP-ETAPA10D`. Sin retransmisión, sin TLS y sin
   Wi-Fi todavía; DNS quedó aplazado porque el UDP saliente
   está bloqueado en la VM de prueba y no se pudo verificar.
+- **Ratón PS/2 por IRQ12 real** (etapa 11a, M-413, comando
+  `raton`, marcador `CHASEOS_RUST_PS2_MOUSE_OK`): PIC esclavo
+  `0x30`, vector 52, paquetes clásicos de 3 bytes con botones y
+  desplazamiento acumulado; en QEMU el movimiento y el clic
+  inyectados por el monitor contaron 10 interrupciones y
+  3 paquetes completos.
+- **Audio AC'97 básico propio, salida y micrófono** (etapa 11b,
+  M-416, comando `audio`, marcador `CHASEOS_RUST_AC97_OK`):
+  descubrimiento PCI del Intel 82801AA (`8086:2415`, clase
+  `0401`), BAR NAM/NABM de E/S, reinicio en frío del enlace y
+  codec listo verificado (`glob_sta 0x00000100`), volúmenes
+  maestro `0x0a0a`, PCM `0x0808` y ganancia de grabación
+  `0x0a0a` escritos y leídos de vuelta con fuente micrófono,
+  tasas DAC/ADC a 48000 Hz y DMA con anillo de descriptores
+  BDL propio en ambos sentidos: salida de 4800 cuadros estéreo
+  de 16 bits con tono determinista de 440 Hz y captura de
+  micrófono de 4800 cuadros con nivel RMS calculado en el
+  kernel, ambos con fin de buffer verificado (estado
+  `0x000f`). En QEMU sin fuente real la captura midió silencio
+  (RMS 0) y así se declara, sin fingir voz; el registro de
+  volumen de micrófono `0x0E` no lo retiene el codec de QEMU
+  (lee 0, medido) y por eso no entra en la verificación. Sin
+  IRQ de audio todavía (sondeo acotado) y sin HDA/USB audio:
+  eso llega chip por chip, como el Wi-Fi. La prueba usa el
+  backend `none` de QEMU porque el backend `wav` graba la
+  salida pero no ofrece entrada y la captura nunca avanzaba
+  con él (medido).
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -132,9 +159,10 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa10d-2026-12-24.log` (la prueba
-  inyecta teclas PS/2 reales por el monitor de QEMU:
-  `sendkey a`, `sendkey backspace`, `sendkey shift`).
+  `evidencia/prueba-qemu-etapa11b-2026-12-24.log` (la prueba
+  inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
+  `sendkey a`, `sendkey backspace`, `sendkey shift`,
+  `mouse_move`, `mouse_button`).
 
 ## Arquitectura híbrida
 
@@ -166,7 +194,8 @@ procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP y cliente TCP
 mínimo de una conexión (sin DNS, sin TLS ni Wi-Fi todavía),
-sin procesos de usuario todavía: el binario Go de Chase
+audio solo AC'97 en QEMU por sondeo sin IRQ (sin HDA ni USB
+audio todavía), sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
 reemplazarlo con evidencia, no con ilusión.
