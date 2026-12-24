@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 12q (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 12s (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -104,7 +104,11 @@
 //! suma a la ficha del proceso corriente y la llamada 11 se
 //! los devuelve al propio proceso (desde anillo 0 devuelve 0,
 //! el nucleo no es un proceso); dormir con hlt en anillo 0 no
-//! suma, porque no es CPU del programa.
+//! suma, porque no es CPU del programa, y mapa propio por
+//! proceso (etapa 12s, M-438): cada hueco de la ronda tiene su
+//! PML4/PDPT/PD/PT, solo su pagina de datos queda USER en su
+//! mapa (las ajenas quedan supervisor) y cada cambio de
+//! contexto carga su CR3, verificado releyendo el registro.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -115,8 +119,9 @@
 //! todavia), planificador en ronda de hasta tres procesos con
 //! preempcion por quantum ponderado por prioridad efectiva
 //! con envejecimiento por espera (sin colas por nivel): el
-//! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
-//! no un mapa por proceso; se recuperan los fallos propios del
+//! mapa por proceso comparte el codigo RX y las tablas del
+//! nucleo en identidad (sin ASLR ni espacios virtuales
+//! distintos todavia); se recuperan los fallos propios del
 //! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
 //! excepcion del nucleo o de hardware (NMI, doble fallo, chequeo
 //! de maquina) sigue deteniendo todo con diagnostico.
@@ -1750,7 +1755,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0012;
+const SYSCALL_VERSION: u64 = 0x000C_0013;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1861,6 +1866,34 @@ static mut SCHED_STACKS: [AlignedStack; SCHED_SLOTS] = [
     AlignedStack([0; 16 * 1024]),
 ];
 
+// Mapa propio por proceso (etapa 12s, M-438): un juego de
+// tablas por hueco. El nucleo se mapea igual en identidad en
+// los tres (comparten PD de ventanas ajenas), pero la ventana
+// del usuario tiene PD y PT propios: en el mapa de cada hueco
+// solo su pagina de datos es USER y las de los otros quedan
+// supervisor, asi un proceso ya no puede leer la pila ajena
+// aunque conozca su direccion. El cambio de contexto carga
+// el CR3 del que entra y lo verifica releyendo el registro.
+static mut PROC_PML4: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static mut PROC_PDPT: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static mut PROC_PD: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static mut PROC_PT: [PageTable; SCHED_SLOTS] = [EMPTY_TABLE; SCHED_SLOTS];
+static SCHED_CR3: [AtomicU64; SCHED_SLOTS] =
+    [const { AtomicU64::new(0) }; SCHED_SLOTS];
+static SCHED_CR3_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static SCHED_MAP_OK: AtomicBool = AtomicBool::new(false);
+
+unsafe fn load_cr3(value: u64) -> bool {
+    asm!("mov cr3, {}", in(reg) value, options(nostack));
+    let active: u64;
+    asm!("mov {}, cr3", out(reg) active, options(nomem, nostack));
+    active & !0xFFF == value & !0xFFF
+}
+
+unsafe fn kernel_cr3() -> u64 {
+    ptr::addr_of_mut!(PML4) as u64
+}
+
 fn sched_index(pid: u64) -> Option<usize> {
     if pid == 0 {
         return None;
@@ -1919,6 +1952,13 @@ unsafe fn sched_switch_to_ready(save_current: bool) -> bool {
     };
     chase_sched_next_rsp = SCHED_SAVED_RSP[other];
     (*ptr::addr_of_mut!(TSS)).rsp0 = SCHED_KSTACK_TOP[other];
+    // Etapa 12s: el que entra corre con su propio mapa. El
+    // nucleo esta mapeado igual en todos, asi que cargar CR3
+    // aqui (anillo 0, en el manejador) no mueve el suelo.
+    let next_cr3 = SCHED_CR3[other].load(Ordering::Relaxed);
+    if next_cr3 != 0 && load_cr3(next_cr3) {
+        SCHED_CR3_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    }
     chase_sched_switch = 1;
     SCHED_SWITCHES.fetch_add(1, Ordering::Relaxed);
     // Etapa 12o: el quantum del que entra es segun su
@@ -2516,7 +2556,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0012",
+    "cmp rax, 0x000c0013",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -3232,6 +3272,65 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     for i in 0..4u64 {
         asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
     }
+    // Etapa 12s (M-438): construir el mapa propio de cada
+    // hueco copiando las tablas vivas y cerrando en cada PT
+    // las paginas de datos ajenas a supervisor.
+    let gib_index = (page >> 30) as usize;
+    let mut maps_ok = true;
+    for slot in 0..SCHED_SLOTS {
+        let pml4 = ptr::addr_of_mut!(PROC_PML4[slot]);
+        let pdpt_p = ptr::addr_of_mut!(PROC_PDPT[slot]);
+        let pd_p = ptr::addr_of_mut!(PROC_PD[slot]);
+        let pt_p = ptr::addr_of_mut!(PROC_PT[slot]);
+        for i in 0..512usize {
+            ptr::write_volatile(pte(pml4, i), 0);
+            ptr::write_volatile(pte(pdpt_p, i), ptr::read_volatile(pte(pdpt, i)));
+            ptr::write_volatile(pte(pd_p, i), ptr::read_volatile(pte(pd, i)));
+            ptr::write_volatile(pte(pt_p, i), ptr::read_volatile(pte(pt, i)));
+        }
+        for i in 1..4usize {
+            if i - 1 != slot {
+                let leaf = ptr::read_volatile(pte(pt_p, code_index + i));
+                ptr::write_volatile(pte(pt_p, code_index + i), leaf & !PTE_USER);
+            }
+        }
+        ptr::write_volatile(
+            pte(pd_p, pde_index),
+            pt_p as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        ptr::write_volatile(
+            pte(pdpt_p, gib_index),
+            pd_p as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        ptr::write_volatile(
+            pte(pml4, 0),
+            pdpt_p as u64 | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        SCHED_CR3[slot].store(pml4 as u64, Ordering::Relaxed);
+        // Verificacion releyendo: codigo USER, datos propios
+        // USER, datos ajenos supervisor, CR3 distinto al del
+        // nucleo y al de los otros huecos.
+        maps_ok &= ptr::read_volatile(pte(pt_p, code_index)) & PTE_USER != 0;
+        for i in 1..4usize {
+            let user = ptr::read_volatile(pte(pt_p, code_index + i)) & PTE_USER != 0;
+            maps_ok &= user == (i - 1 == slot);
+        }
+        maps_ok &= pml4 as u64 != kernel_cr3();
+        for other in 0..slot {
+            maps_ok &= SCHED_CR3[other].load(Ordering::Relaxed) != pml4 as u64;
+        }
+    }
+    // Estado de ronda limpio en cada preparacion: sin esto la
+    // segunda corrida de `usuario` heredaba prioridades 4/1/1
+    // del envejecimiento y la preempcion salia CDCCDD.
+    for slot in 0..SCHED_SLOTS {
+        SCHED_PRIO[slot].store(1, Ordering::Relaxed);
+        SCHED_WAIT[slot].store(0, Ordering::Relaxed);
+        SCHED_EFF_PRIO[slot].store(1, Ordering::Relaxed);
+        SCHED_TICKS[slot].store(0, Ordering::Relaxed);
+    }
+    SCHED_MAP_OK.store(maps_ok, Ordering::Relaxed);
+    SCHED_CR3_SWITCHES.store(0, Ordering::Relaxed);
     SCHED_CODE.store(page, Ordering::Relaxed);
     SCHED_DATA[0].store(page + 4096, Ordering::Relaxed);
     SCHED_DATA[1].store(page + 8192, Ordering::Relaxed);
@@ -3288,7 +3387,9 @@ unsafe fn report_sched() {
     print(" corriendo, pid ");
     print_u64(pid_b);
     print(" listo, alternando por ceder\n");
+    load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
     let last_exit = chase_enter_user(page, page + 8192);
+    load_cr3(kernel_cr3());
     SCHED_ACTIVE.store(false, Ordering::Relaxed);
     CURRENT_PID.store(0, Ordering::Relaxed);
     (*ptr::addr_of_mut!(TSS)).rsp0 =
@@ -3323,6 +3424,25 @@ unsafe fn report_sched() {
     print("usuario planificador salidas 41/43 cesiones 2/2 llamadas 6/6\n");
     if order_ok && switches == 5 && procs_ok {
         serial_write("CHASEOS_RUST_USER_SCHED_OK\n");
+        // Etapa 12s: mapa propio verificado con los cambios
+        // de CR3 contados y el CR3 del nucleo restaurado.
+        let cr3_now: u64;
+        asm!("mov {}, cr3", out(reg) cr3_now, options(nomem, nostack));
+        print("usuario mapa propio cr3 ");
+        print_hex(SCHED_CR3[0].load(Ordering::Relaxed), 16);
+        print(" / ");
+        print_hex(SCHED_CR3[1].load(Ordering::Relaxed), 16);
+        print(" cambios cr3 ");
+        print_u64(SCHED_CR3_SWITCHES.load(Ordering::Relaxed));
+        print("\n");
+        if SCHED_MAP_OK.load(Ordering::Relaxed)
+            && SCHED_CR3_SWITCHES.load(Ordering::Relaxed) >= 5
+            && cr3_now & !0xFFF == kernel_cr3()
+        {
+            serial_write("CHASEOS_RUST_USER_MAP_OK\n");
+        } else {
+            print("usuario mapa propio: alguna verificacion no paso, sin OK\n");
+        }
     } else {
         print("usuario planificador: alguna verificacion no paso, sin OK\n");
     }
@@ -3381,7 +3501,9 @@ unsafe fn report_sched_preempt() {
     print(" corriendo, pid ");
     print_u64(pid_d);
     print(" listo, quantum 10 ticks sin ceder\n");
+    load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
     let last_exit = chase_enter_user(page, page + 8192);
+    load_cr3(kernel_cr3());
     SCHED_PREEMPT.store(false, Ordering::Relaxed);
     SCHED_ACTIVE.store(false, Ordering::Relaxed);
     CURRENT_PID.store(0, Ordering::Relaxed);
@@ -3496,7 +3618,9 @@ unsafe fn report_sched_preempt3(prios: [u64; SCHED_SLOTS]) {
     print("/");
     print_u64(pids[2]);
     print(" en ronda, quantum 10 ticks sin ceder\n");
+    load_cr3(SCHED_CR3[0].load(Ordering::Relaxed));
     let last_exit = chase_enter_user(page, page + 8192);
+    load_cr3(kernel_cr3());
     SCHED_PREEMPT.store(false, Ordering::Relaxed);
     SCHED_ACTIVE.store(false, Ordering::Relaxed);
     CURRENT_PID.store(0, Ordering::Relaxed);
@@ -7357,7 +7481,7 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 12q: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 12s: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
         print("lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97\n");
         print("con microfono por DMA, puerta syscall int 0x80 y primer\n");

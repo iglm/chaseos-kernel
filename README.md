@@ -470,9 +470,24 @@ con auxiliares según el equipo.
   cuenta propia, sin consultar la de otro proceso todavía;
   sigue sin Wi-Fi en el kernel propio y ChaseOS Debian sigue
   siendo el usable.
+- **Mapa propio por proceso** (etapa 12s, M-438, marcador
+  `CHASEOS_RUST_USER_MAP_OK`): cada hueco de la ronda tiene su
+  propio juego PML4/PDPT/PD/PT; el núcleo se mapea igual en
+  identidad en todos, pero en el mapa de cada proceso solo su
+  página de datos/pila queda USER y las de los demás quedan
+  supervisor, así conocer la dirección de la pila ajena ya no
+  basta para tocarla. Cada cambio de contexto carga el CR3 del
+  proceso que entra y lo verifica releyendo el registro (medido
+  en QEMU: CR3 distintos por hueco, 5 cambios de CR3 en la
+  ronda cooperativa ABABAB y CR3 del núcleo restaurado al
+  volver), versión `0x000C0013`. Límite honesto: código RX
+  compartido y mismo espacio virtual en identidad, sin ASLR ni
+  direcciones virtuales distintas por proceso todavía; sigue sin
+  Wi-Fi en el kernel propio y ChaseOS Debian sigue siendo el
+  usable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12r-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12s-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -502,9 +517,9 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 ## Límites honestos
 
-Paginación identidad de anillo 0 todavía sin protección entre
-procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12l), disco solo virtio-blk legacy en QEMU con FAT
+Paginación identidad con mapa propio por proceso en la ronda
+(etapa 12s: datos ajenos supervisor en cada mapa; código RX
+compartido, sin ASLR ni espacios virtuales distintos todavía), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni
@@ -518,11 +533,9 @@ la llamada 8, cesión de CPU por la llamada 9 y cola de
 listos en ronda de hasta tres procesos con preempción por
 quantum ponderado por prioridad efectiva con envejecimiento
 por espera, ajustable por el propio proceso con la llamada
-10 y con ticks de CPU propios consultables por la llamada 11
-(etapas 12l, 12m, 12n, 12o, 12p, 12q y 12r), pero sin colas por
-nivel ni mapa propio
-completo por proceso
-todavía: el
+10, con ticks de CPU propios consultables por la llamada 11 y
+mapa propio por proceso con CR3 al cambiar de contexto
+(etapas 12l a 12s), pero sin colas por nivel todavía: el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta
