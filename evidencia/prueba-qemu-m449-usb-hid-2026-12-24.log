@@ -1,0 +1,38 @@
+M-449 informe USB HID por endpoint de interrupcion xHCI kernel Rust 2026-12-24
+base 79644c1 (M-448 reintento DNS acotado); suite completa sh scripts/regresion-qemu.sh (corre scripts/probar-qemu.sh), salida 0
+el comando usb enumera el teclado, configura su endpoint de interrupcion IN con Configure Endpoint, pone SET_IDLE 0 y SET_PROTOCOL boot, encola un TRB normal con IOC y espera el informe; la prueba pulsa 'h' por el monitor de QEMU al ver el anuncio de espera y el kernel verifica informe boot de 8 bytes con tecla codigo 0x0b; la tecla aun no entra a la terminal, sin hubs, sin raton HID, sin estado persistente ni IRQ todavia; sin WiFi real todavia
+EFI 570368 bytes sha256 b2ad603327769e713793476bfaac46cca8ba44838ffaa47d825372db48286d4a
+
+  usb       xHCI: PCI, anillos, ranura y enumeracion EP0
+  usb xhci .................... comando usb (enumeracion EP0)
+usb xhci pci 0:6.0 vendedor 0x1b36 dispositivo 0x000d clase 0x0c0330 bar0 0x000000c000004000
+xhci bar0 tamano sondeado 0x00004000 mascara 0xffffc004
+xhci bar0 candidato 0x00000000c0000000
+xhci bar0 releido 0xc0000004 cap0 en candidato 0x01000040
+xhci bar0 reubicado bajo 4 GiB: 0x000000c000004000 -> 0x00000000c0000000 verificado por registros de capacidad
+xhci capacidad: version 0x0100 caplen 64 puertos 8 ranuras 64 interrupciones 16 contexto 32 bytes scratchpad 0 ac64 1
+xhci operacion: usbcmd 0x00000001 usbsts 0x00000000 dcbaap 0x0000000001781000 crcr 0x0000000001781080
+xhci puerto 5 conectado velocidad HS portsc 0x00000e03 habilitado si
+xhci evento cambio de puerto 5 codigo 1
+xhci enable slot codigo 1 ranura 1
+xhci address device codigo 1 ranura 1 direccion usb 1 estado ranura 2
+usb descriptor dispositivo codigo 1 bytes 18 usb 0x0200 clase 0 sub 0 proto 0 paquete0 64 vendedor 0x0627 producto 0x0001 configuraciones 1
+usb descriptor configuracion total 34 interfaces 1 valor 1 interfaz0 clase 3 sub 1 proto 1 endpoints 1
+usb enumerado: puerto 5 ranura 1 direccion 1 vendedor 0x0627 producto 0x0001 clase interfaz 3 set_configuration 1 codigo 1
+usb hid endpoint interrupcion IN 0x81 dci 3 paquete 8 intervalo descriptor 7 intervalo xhci 6
+xhci configure endpoint hid codigo 1 ranura 1
+usb hid set_idle codigo 1
+usb hid set_protocol boot codigo 1
+usb hid: esperando tecla por endpoint de interrupcion
+usb hid informe boot: modificadores 0x00 tecla codigo 0x0b bytes 8
+usb hid tecla verificada: codigo 0x0b letra h modificadores 0x00 (informe real por interrupcion, aun sin meterla a la terminal)
+xhci detenido tras enumerar e informe HID: estado persistente e IRQ quedan para la etapa siguiente
+CHASEOS_RUST_XHCI_OK
+CHASEOS_RUST_USB_HID_OK
+PRUEBA QEMU OK: nucleo hibrido M-449 (informe USB HID por interrupcion) sobre M-448 (reintento DNS acotado ante respuesta perdida) sobre M-447 (re-consulta recursiva CNAME acotada) sobre M-446 (alias CNAME cacheado con TTL efectivo) sobre M-445 (DNS CNAME acotado) sobre etapa 12v M-443 (argumentos CHX1 llamada 13) y 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola, nvme/ahci/e1000) y WiFi M-444 integrado sin WiFi real todavia
+
+suite de regresion QEMU: 70 marcadores *_OK derivados de kernel-rust/src/main.rs
+sin deriva: probar-qemu.sh menciona los marcadores no exentos (exentos QEMU: CHASEOS_RUST_ATH9K_DETECT_OK)
+  EXENTO CHASEOS_RUST_ATH9K_DETECT_OK (solo hardware real; QEMU no lo emula)
+marcadores de exito: 69 de 70 presentes en /tmp/m449-regresion.log
+REGRESION QEMU OK: marcadores exigibles presentes, exentos QEMU declarados: CHASEOS_RUST_ATH9K_DETECT_OK, sin negativos, cierre presente (registro: /tmp/m449-regresion.log)

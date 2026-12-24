@@ -51,9 +51,11 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | M-445 | DNS CNAME acotado: cadena de hasta 4 saltos seguida en la respuesta, sin DNAME | M-445 |
 | M-446 | Alias CNAME cacheado con TTL efectivo (mínimo de cadena y registro final) y segunda consulta del alias sin trama UDP | M-446 |
 | M-447 | Re-consulta recursiva CNAME acotada: si la respuesta trae solo el CNAME sin registro final, nueva consulta por el destino al mismo servidor (tope 4 saltos entre respuestas, sin ciclos, TTL mínimo del camino) | M-447 |
+| M-448 | Reintento DNS acotado ante respuesta perdida: hasta 3 intentos por nombre con id nuevo, espera ~3 s por ticks | M-448 |
+| M-449 | Informe USB HID real: endpoint de interrupción IN configurado (Configure Endpoint), protocolo boot y tecla verificada en QEMU | M-449 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
-escritura NVMe/AHCI, TLS, informes USB HID y bulk, gráfico
+escritura NVMe/AHCI, TLS, USB HID persistente en la terminal y bulk, gráfico
 liviano, IRQ de disco/red, planificación en los AP y Wi-Fi chip
 por chip. El
 detalle etapa por etapa, con medidas y límites, sigue abajo y en
@@ -818,6 +820,23 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   drivers por comando; estado persistente con IRQ es el paso
   siguiente. Sigue sin Wi-Fi en el kernel propio y ChaseOS
   Debian sigue siendo el usable.
+- **Informe USB HID por interrupción** (M-449, comando `usb`,
+  marcador `CHASEOS_RUST_USB_HID_OK`): tras enumerar, el kernel
+  busca el endpoint de interrupción IN del teclado en el
+  descriptor de configuración, lo configura con Configure
+  Endpoint (contexto de endpoint tipo 7, intervalo convertido a
+  unidades xHCI de 125 µs), pone `SET_IDLE 0` y
+  `SET_PROTOCOL boot` por EP0 y encola un TRB normal con IOC en
+  el anillo del endpoint. En QEMU el endpoint es `0x81` (DCI 3,
+  paquete 8, intervalo de descriptor 7 → xHCI 6), la prueba
+  pulsa `h` por el monitor al ver el anuncio de espera y el
+  kernel verifica el informe boot de 8 bytes con tecla código
+  `0x0b` y modificadores `0x00`. Suite: 70 marcadores derivados,
+  69 exigibles en QEMU y 1 exento ath9k de hardware real.
+  Límites honestos: la tecla todavía no entra a la terminal, sin
+  hubs, sin ratón HID, sin estado persistente ni IRQ; el
+  controlador se detiene al cerrar el comando como antes.
+  Evidencia `evidencia/prueba-qemu-m449-usb-hid-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

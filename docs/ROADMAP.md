@@ -349,6 +349,20 @@ aplique, prueba en hardware real declarada como tal.
    Límites honestos: mismo servidor, sin DNS de respaldo,
    sin DNAME, sin glue y sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m448-dns-reintento-2026-12-24.log`.
+6i. ✅ M-449 informe USB HID por interrupción (2026-12-24):
+   tras la enumeración xHCI, el endpoint de interrupción IN
+   del teclado boot se configura con Configure Endpoint
+   (contexto tipo 7, intervalo a unidades de 125 µs),
+   `SET_IDLE 0` y `SET_PROTOCOL boot` por EP0, y un TRB
+   normal con IOC recibe el informe boot de 8 bytes. En
+   QEMU endpoint `0x81` DCI 3, tecla `h` pulsada por el
+   monitor verificada con código `0x0b`; marcador
+   `CHASEOS_RUST_USB_HID_OK`. Suite: 70 marcadores
+   derivados, 69 exigibles en QEMU y 1 exento ath9k.
+   Límites honestos: la tecla aún no entra a la terminal,
+   sin hubs, sin ratón HID, sin persistencia ni IRQ.
+   Evidencia
+   `evidencia/prueba-qemu-m449-usb-hid-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -14591,6 +14591,7 @@ unsafe fn report_usb() {
 
     let mut op: u64 = 0;
     let mut mark: Option<u64> = None;
+    let mut hid_ok = false;
     let ok = 'xhci: {
         // Registros de capacidad.
         let cap0 = xhci_r32(base);
@@ -14692,6 +14693,9 @@ unsafe fn report_usb() {
         let evt_ring = arena_alloc(64 * 16, 64);
         let erst = arena_alloc(16, 64);
         let ep0_ring = arena_alloc(64 * 16, 64);
+        // M-449: anillo y bufer del endpoint de interrupcion HID.
+        let hid_ring = arena_alloc(64 * 16, 64);
+        let hid_buf = arena_alloc(64, 64);
         let dev_ctx = arena_alloc(32 * ctx_size, 64);
         let input_ctx = arena_alloc(33 * ctx_size, 64);
         let buffer = arena_alloc(512, 64);
@@ -14701,6 +14705,8 @@ unsafe fn report_usb() {
             && !evt_ring.is_null()
             && !erst.is_null()
             && !ep0_ring.is_null()
+            && !hid_ring.is_null()
+            && !hid_buf.is_null()
             && !dev_ctx.is_null()
             && !input_ctx.is_null()
             && !buffer.is_null();
@@ -14737,6 +14743,8 @@ unsafe fn report_usb() {
         ptr::write_bytes(evt_ring, 0, 64 * 16);
         ptr::write_bytes(erst, 0, 16);
         ptr::write_bytes(ep0_ring, 0, 64 * 16);
+        ptr::write_bytes(hid_ring, 0, 64 * 16);
+        ptr::write_bytes(hid_buf, 0, 64);
         ptr::write_bytes(dev_ctx, 0, (32 * ctx_size) as usize);
         ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
         ptr::write_bytes(buffer, 0, 512);
@@ -14746,6 +14754,7 @@ unsafe fn report_usb() {
         // Enlaces de cierre de ambos anillos de productor.
         xhci_trb_write(cmd_ring, 63, cmd_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
         xhci_trb_write(ep0_ring, 63, ep0_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
+        xhci_trb_write(hid_ring, 63, hid_ring as u64, 0, (6 << 10) | (1 << 1) | 1);
         // ERST: un segmento, el anillo de eventos entero.
         ptr::write_volatile(erst as *mut u64, evt_ring as u64);
         ptr::write_volatile(erst.add(8) as *mut u32, 64);
@@ -15087,6 +15096,10 @@ unsafe fn report_usb() {
         // Recorrer descriptores buscando la primera interfaz.
         let mut off: usize = 0;
         let mut iface: Option<(u8, u8, u8, u8)> = None;
+        let mut iface_num: u8 = 0;
+        // M-449: primer endpoint de interrupcion IN de la
+        // interfaz 0 (direccion, paquete maximo, intervalo).
+        let mut hid_ep: Option<(u8, u16, u8)> = None;
         while off + 2 <= total as usize {
             let len = byte(off) as usize;
             let kind = byte(off + 1);
@@ -15095,6 +15108,14 @@ unsafe fn report_usb() {
             }
             if kind == 4 && len >= 9 && byte(off + 3) == 0 && iface.is_none() {
                 iface = Some((byte(off + 4), byte(off + 5), byte(off + 6), byte(off + 7)));
+                iface_num = byte(off + 2);
+            }
+            if kind == 5 && len >= 7 && hid_ep.is_none() {
+                let addr = byte(off + 2);
+                let attr = byte(off + 3);
+                if addr & 0x80 != 0 && attr & 0x03 == 0x03 {
+                    hid_ep = Some((addr, word(off + 4) as u16, byte(off + 6)));
+                }
             }
             off += len;
         }
@@ -15151,6 +15172,188 @@ unsafe fn report_usb() {
             print("usb set configuration no verifico, sin OK\n");
             break 'xhci false;
         }
+
+        // M-449: informe HID real por el endpoint de
+        // interrupcion. Solo teclado HID boot (clase 3, proto
+        // 1); otro dispositivo se declara y no se finge.
+        let (ep_addr, ep_mps, ep_interval) = match hid_ep {
+            Some(v) if iface_class == 3 && iface_proto == 1 => v,
+            _ => {
+                print("usb hid: sin endpoint de interrupcion IN de teclado boot, sin OK M-449\n");
+                break 'xhci false;
+            }
+        };
+        let ep_num = (ep_addr & 0x0F) as u32;
+        let dci = ep_num * 2 + 1; // DCI de un endpoint IN
+        if ep_num == 0 || ep_mps == 0 || ep_mps > 64 || ep_interval == 0 {
+            print("usb hid: endpoint invalido, sin OK M-449\n");
+            break 'xhci false;
+        }
+        // Periodo del descriptor a unidades xHCI de 125 us:
+        // FS/LS bInterval es en ms; HS es 125us * 2^(n-1).
+        let period_us: u32 = if speed >= 3 {
+            125u32 << core::cmp::min(ep_interval.saturating_sub(1), 15) as u32
+        } else {
+            ep_interval as u32 * 1000
+        };
+        let mut xhci_interval: u32 = 0;
+        while xhci_interval < 15 && 125u32 << xhci_interval < period_us {
+            xhci_interval += 1;
+        }
+        print("usb hid endpoint interrupcion IN ");
+        print_hex(ep_addr as u64, 2);
+        print(" dci ");
+        print_u64(dci as u64);
+        print(" paquete ");
+        print_u64(ep_mps as u64);
+        print(" intervalo descriptor ");
+        print_u64(ep_interval as u64);
+        print(" intervalo xhci ");
+        print_u64(xhci_interval as u64);
+        print("\n");
+        // Configure Endpoint (comando tipo 12): contexto de
+        // entrada con ranura copiada (entradas = DCI) y el
+        // contexto del endpoint de interrupcion IN (tipo 7).
+        ptr::write_bytes(input_ctx, 0, (33 * ctx_size) as usize);
+        ptr::write_volatile(input_ctx as *mut u32, 0);
+        ptr::write_volatile(input_ctx.add(4) as *mut u32, (1u32 << 0) | (1u32 << dci));
+        let in_slot = input_ctx.add(ctx_size as usize);
+        for i in 0..(ctx_size as usize / 4) {
+            let v = ptr::read_volatile(dev_ctx.add(i * 4) as *const u32);
+            ptr::write_volatile(in_slot.add(i * 4) as *mut u32, v);
+        }
+        let slot_dw0 = ptr::read_volatile(in_slot as *const u32);
+        ptr::write_volatile(
+            in_slot as *mut u32,
+            (slot_dw0 & 0x07FF_FFFF) | (dci << 27),
+        );
+        let ep_ctx = input_ctx.add(((dci + 1) as u64 * ctx_size) as usize);
+        ptr::write_volatile(ep_ctx as *mut u32, xhci_interval << 16);
+        ptr::write_volatile(
+            ep_ctx.add(4) as *mut u32,
+            (3 << 1) | (7 << 3) | ((ep_mps as u32) << 16),
+        );
+        ptr::write_volatile(ep_ctx.add(8) as *mut u64, (hid_ring as u64) | 1);
+        ptr::write_volatile(
+            ep_ctx.add(16) as *mut u32,
+            (ep_mps as u32) | ((ep_mps as u32) << 16),
+        );
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let (code, cmd_slot) = match xhci.command(input_ctx as u64, (12 << 10) | (slot << 24)) {
+            Some(v) => v,
+            None => {
+                print("xhci configure endpoint hid: sin evento, sin OK M-449\n");
+                break 'xhci false;
+            }
+        };
+        print("xhci configure endpoint hid codigo ");
+        print_u64(code as u64);
+        print(" ranura ");
+        print_u64(cmd_slot as u64);
+        print("\n");
+        if code != 1 || cmd_slot != slot {
+            print("xhci configure endpoint hid no verifico, sin OK M-449\n");
+            break 'xhci false;
+        }
+        // HID boot: SET_IDLE 0 (informe solo al cambiar) y
+        // SET_PROTOCOL 0 (boot) por EP0, clase interfaz.
+        for (req, nombre) in [(0x0Au8, "set_idle"), (0x0Bu8, "set_protocol boot")] {
+            let setup = [0x21, req, 0, 0, iface_num, 0, 0, 0];
+            let (code, _) = match xhci.control_transfer(setup, buffer, 0, false, false) {
+                Some(v) => v,
+                None => {
+                    print("usb hid ");
+                    print(nombre);
+                    print(": sin evento, sin OK M-449\n");
+                    break 'xhci false;
+                }
+            };
+            print("usb hid ");
+            print(nombre);
+            print(" codigo ");
+            print_u64(code as u64);
+            print("\n");
+            if code != 1 {
+                print("usb hid clase no verifico, sin OK M-449\n");
+                break 'xhci false;
+            }
+        }
+        // Informes boot de 8 bytes por TRB normal con IOC;
+        // hasta 4 informes hasta ver una tecla pulsada (un
+        // informe de soltada trae codigo 0 y no cuenta).
+        print("usb hid: esperando tecla por endpoint de interrupcion\n");
+        let mut hid_idx: usize = 0;
+        let mut tecla: u8 = 0;
+        let mut modificadores: u8 = 0;
+        for _informe in 0..4 {
+            ptr::write_bytes(hid_buf, 0, 64);
+            let trb_addr = hid_ring as u64 + (hid_idx as u64) * 16;
+            xhci_trb_write(hid_ring, hid_idx, hid_buf as u64, 8, (1 << 10) | (1 << 5) | 1);
+            hid_idx += 1;
+            core::sync::atomic::fence(Ordering::SeqCst);
+            xhci_w32(xhci.doorbell + (slot as u64) * 4, dci);
+            let mut evento = None;
+            for _espera in 0..6 {
+                evento = xhci.wait_event(32, trb_addr);
+                if evento.is_some() {
+                    break;
+                }
+            }
+            let (code, ev_slot, ev_ep, residual) = match evento {
+                Some(v) => v,
+                None => {
+                    print("usb hid: sin informe de tecla, sin OK M-449\n");
+                    break 'xhci false;
+                }
+            };
+            let got = 8u32.saturating_sub(residual);
+            if (code != 1 && code != 13) || ev_slot != slot || ev_ep != dci || got < 3 {
+                print("usb hid informe no verifico codigo ");
+                print_u64(code as u64);
+                print(" endpoint ");
+                print_u64(ev_ep as u64);
+                print(" bytes ");
+                print_u64(got as u64);
+                print(", sin OK M-449\n");
+                break 'xhci false;
+            }
+            modificadores = ptr::read_volatile(hid_buf);
+            tecla = ptr::read_volatile(hid_buf.add(2));
+            print("usb hid informe boot: modificadores ");
+            print_hex(modificadores as u64, 2);
+            print(" tecla codigo ");
+            print_hex(tecla as u64, 2);
+            print(" bytes ");
+            print_u64(got as u64);
+            print("\n");
+            if tecla != 0 {
+                break;
+            }
+        }
+        if tecla == 0 {
+            print("usb hid: ningun informe con tecla pulsada, sin OK M-449\n");
+            break 'xhci false;
+        }
+        let letra: u8 = match tecla {
+            0x04..=0x1D => b'a' + (tecla - 0x04),
+            0x1E..=0x26 => b'1' + (tecla - 0x1E),
+            0x27 => b'0',
+            0x28 => b'\n',
+            0x2C => b' ',
+            _ => b'?',
+        };
+        print("usb hid tecla verificada: codigo ");
+        print_hex(tecla as u64, 2);
+        print(" letra ");
+        if letra == b'\n' {
+            print("enter");
+        } else {
+            print(core::str::from_utf8_unchecked(&[letra]));
+        }
+        print(" modificadores ");
+        print_hex(modificadores as u64, 2);
+        print(" (informe real por interrupcion, aun sin meterla a la terminal)\n");
+        hid_ok = true;
         true
     };
 
@@ -15165,8 +15368,11 @@ unsafe fn report_usb() {
         arena_rewind(mark);
     }
     if ok {
-        print("xhci detenido tras enumerar: estado persistente, IRQ e informes HID quedan para la etapa siguiente\n");
+        print("xhci detenido tras enumerar e informe HID: estado persistente e IRQ quedan para la etapa siguiente\n");
         serial_write("CHASEOS_RUST_XHCI_OK\n");
+        if hid_ok {
+            serial_write("CHASEOS_RUST_USB_HID_OK\n");
+        }
     } else {
         print("usb xhci: enumeracion no verifico, sin marcador\n");
     }
