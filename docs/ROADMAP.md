@@ -7,11 +7,16 @@ aplique, prueba en hardware real declarada como tal.
    teclado PS/2, serial.
 2. ✅ Etapa 4 (2026-12-23): IDT propia probada con int3, PCI,
    RTC, CPUID, tareas cooperativas, Chase init, drivers listados.
-3. 🟡 Etapa 5 en curso (2026-12-23, M-389): ✅ GDT propia con
+3. 🟡 Etapas 5–6 (2026-12-23, M-389/M-390): ✅ GDT propia con
    `lgdt` y recarga CS/segmentos, probada en QEMU
-   (`CHASEOS_RUST_GDT_OK`, cs=0x08, ds=ss=0x10) y la IDT sigue
-   atendiendo `int3` sobre ella. Falta: paginación propia,
-   temporizador PIT/APIC con interrupciones, teclado por IRQ.
+   (`CHASEOS_RUST_GDT_OK`, cs=0x08, ds=ss=0x10), la IDT sigue
+   atendiendo `int3` sobre ella y ✅ temporizador local APIC
+   periódico por interrupción (vector 32, `sti`,
+   `CHASEOS_RUST_APIC_TIMER_OK`, ticks 9665 → 9668 en el
+   comando `temporizador`, ~1 kHz sin calibrar en QEMU).
+   Falta: paginación propia, calibración del tick contra
+   PIT/RTC, planificador preemptivo sobre esos ticks, teclado
+   por IRQ (IOAPIC/PIC) y modo x2APIC declarado sin encender.
 4. Disco virtio-blk en QEMU + FAT de solo lectura; luego NVMe/AHCI.
 5. Red virtio-net + smoltcp (0BSD) cosechado con crédito.
 6. Procesos y llamadas al sistema mínimas; primer programa de

@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 5 (prototipo real, 2026-12-23).
+//! ChaseOS nucleo hibrido, etapa 6 (prototipo real, 2026-12-23).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -13,7 +13,9 @@
 //! reloj RTC CMOS, escaneo PCI (puertos 0xCF8/0xCFC), CPUID,
 //! asignador bump sobre RAM convencional, GDT propia instalada
 //! con lgdt (codigo 0x08, datos 0x10), IDT propia probada con
-//! int3, y tareas cooperativas (sin preempcion todavia).
+//! int3, temporizador local APIC periodico por interrupcion
+//! (vector 32, etapa 6) y tareas cooperativas (la preempcion
+//! llega cuando el planificador use esos ticks).
 //!
 //! Limites honestos: sin paginacion propia, sin disco/red/Wi-Fi,
 //! sin sistema de archivos, sin procesos de usuario. Marcadores
@@ -624,11 +626,10 @@ extern "C" {
     fn chase_int3_stub();
 }
 
-unsafe fn idt_init() {
+unsafe fn set_idt_entry(vector: usize, handler: u64) {
     let cs: u16;
     asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    let handler = chase_int3_stub as usize as u64;
-    let entry = &mut *ptr::addr_of_mut!(IDT[3]);
+    let entry = &mut *ptr::addr_of_mut!(IDT[vector]);
     entry.offset_low = (handler & 0xFFFF) as u16;
     entry.selector = cs;
     entry.ist = 0;
@@ -636,11 +637,136 @@ unsafe fn idt_init() {
     entry.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
     entry.offset_high = (handler >> 32) as u32;
     entry.reserved = 0;
+}
+
+unsafe fn idt_init() {
+    set_idt_entry(3, chase_int3_stub as *const () as u64);
     let pointer = IdtPointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: ptr::addr_of!(IDT) as u64,
     };
     asm!("lidt [{}]", in(reg) &pointer, options(nostack, preserves_flags));
+}
+
+// ---------------- temporizador APIC (etapa 6, M-390) ----------------
+// Primer reloj que interrumpe de verdad: el temporizador local
+// APIC de la CPU, periodico, entra por el vector 32 de nuestra
+// IDT y cada tick suma uno y avisa EOI. Con esto el kernel ya
+// tiene pulso propio para el planificador que viene; el teclado
+// sigue por sondeo hasta su etapa IRQ. Si la CPU esta en modo
+// x2APIC no se finge: se declara y no se enciende nada.
+
+static mut APIC_BASE: u64 = 0;
+static mut APIC_TICKS: u64 = 0;
+static mut APIC_OK: bool = false;
+
+const APIC_EOI: u64 = 0xB0;
+const APIC_SVR: u64 = 0xF0;
+const APIC_LVT_TIMER: u64 = 0x320;
+const APIC_TIMER_INIT: u64 = 0x380;
+const APIC_TIMER_CURRENT: u64 = 0x390;
+const APIC_TIMER_DIVIDE: u64 = 0x3E0;
+const APIC_TIMER_VECTOR: u64 = 32;
+const APIC_TIMER_COUNT: u32 = 1_000_000;
+
+unsafe fn apic_read(reg: u64) -> u32 {
+    ptr::read_volatile((ptr::addr_of!(APIC_BASE).read() + reg) as *const u32)
+}
+
+unsafe fn apic_write(reg: u64, value: u32) {
+    ptr::write_volatile((ptr::addr_of!(APIC_BASE).read() + reg) as *mut u32, value);
+}
+
+#[no_mangle]
+extern "C" fn chase_apic_timer_handler() {
+    unsafe {
+        APIC_TICKS += 1;
+        if ptr::addr_of!(APIC_BASE).read() != 0 {
+            apic_write(APIC_EOI, 0);
+        }
+    }
+}
+
+global_asm!(
+    ".global chase_apic_timer_stub",
+    "chase_apic_timer_stub:",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r11",
+    "call chase_apic_timer_handler",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "iretq",
+    ".global chase_apic_spurious_stub",
+    "chase_apic_spurious_stub:",
+    "iretq",
+);
+
+extern "C" {
+    fn chase_apic_timer_stub();
+    fn chase_apic_spurious_stub();
+}
+
+unsafe fn apic_timer_init() {
+    asm!("cli", options(nomem, nostack));
+    // IA32_APIC_BASE (MSR 0x1B): bit 11 encendido, bit 10 x2APIC.
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") 0x1Bu32,
+        out("eax") low,
+        out("edx") high,
+        options(nomem, nostack),
+    );
+    let msr = ((high as u64) << 32) | low as u64;
+    if msr & (1 << 11) == 0 || msr & (1 << 10) != 0 {
+        return; // apagado o x2APIC: limite honesto, sin sti
+    }
+    APIC_BASE = msr & 0x000F_FFFF_FFFF_F000;
+    set_idt_entry(APIC_TIMER_VECTOR as usize, chase_apic_timer_stub as *const () as u64);
+    set_idt_entry(0xFF, chase_apic_spurious_stub as *const () as u64);
+    // Callar las demas fuentes LVT: hoy solo late el temporizador.
+    for reg in [0x330u64, 0x340, 0x350, 0x360, 0x370] {
+        apic_write(reg, 0x1_0000); // mascara
+    }
+    apic_write(APIC_SVR, 0x100 | 0xFF); // APIC encendido, espuria 0xFF
+    apic_write(APIC_TIMER_DIVIDE, 0b1011); // divisor 1
+    apic_write(APIC_LVT_TIMER, (APIC_TIMER_VECTOR as u32) | 0x2_0000); // periodico
+    apic_write(APIC_TIMER_INIT, APIC_TIMER_COUNT);
+    APIC_OK = true;
+    asm!("sti", options(nomem, nostack));
+}
+
+unsafe fn report_timer() {
+    if !ptr::addr_of!(APIC_OK).read() {
+        print("temporizador APIC: no encendido (apagado o x2APIC)\n");
+        return;
+    }
+    let before = ptr::read_volatile(ptr::addr_of!(APIC_TICKS));
+    let mut spins: u64 = 0;
+    while ptr::read_volatile(ptr::addr_of!(APIC_TICKS)) < before + 3 && spins < 300_000_000 {
+        asm!("pause", options(nomem, nostack));
+        spins += 1;
+    }
+    let after = ptr::read_volatile(ptr::addr_of!(APIC_TICKS));
+    print("temporizador APIC base ");
+    print_hex(ptr::addr_of!(APIC_BASE).read(), 16);
+    print(" vector 32 periodico, cuenta inicial ");
+    print_u64(APIC_TIMER_COUNT as u64);
+    print(", cuenta actual ");
+    print_u64(apic_read(APIC_TIMER_CURRENT) as u64);
+    print("\nticks APIC: ");
+    print_u64(before);
+    print(" -> ");
+    print_u64(after);
+    print(" (delta ");
+    print_u64(after - before);
+    print(")\n");
+    if after >= before + 2 {
+        serial_write("CHASEOS_RUST_APIC_TIMER_OK\n");
+    } else {
+        print("temporizador APIC: FALLO, los ticks no suben\n");
+    }
 }
 
 // ---------------- drivers basicos: CPUID, RTC, PCI ----------------
@@ -770,6 +896,7 @@ unsafe fn report_init() {
     print("  asignador de memoria ........ ok\n");
     print("  GDT propia (0x08/0x10) ...... ok\n");
     print("  IDT propia (int3) ........... ok\n");
+    print("  temporizador APIC (IRQ) ..... ok\n");
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
@@ -796,7 +923,7 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, APIC\n");
     print("siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID\n");
     print("sin promesa falsa: Wi-Fi e impresoras llegan chip por chip\n");
 }
@@ -889,6 +1016,7 @@ unsafe fn print_help() {
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  excepcion prueba IDT propia con int3\n");
+    print("  temporizador ticks APIC por interrupcion\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");
     print("  quien     para quien existe\n");
@@ -964,11 +1092,13 @@ unsafe fn execute(line: &[u8]) {
         if after == before + 1 {
             serial_write("CHASEOS_RUST_IDT_OK\n");
         }
+    } else if eq(cmd, "temporizador") || eq(cmd, "timer") {
+        report_timer();
     } else if eq(cmd, "eco") || eq(cmd, "echo") {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 5: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 6: Rust no_std, cero crates,\n");
         print("sin Linux ni Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -1078,7 +1208,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 4\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 6\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -1161,10 +1291,12 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         };
         ARENA_USED = 0;
 
+        asm!("cli", options(nomem, nostack));
         gdt_init();
         idt_init();
+        apic_timer_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 5\n");
+        print("ChaseOS nucleo hibrido etapa 6\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

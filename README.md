@@ -11,18 +11,21 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-23)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **14.336
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **15.360
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
   PS/2, asignador de memoria, **GDT propia** instalada con
-  `lgdt` (código `0x08`, datos `0x10`, etapa 5, M-389) e IDT
-  propia probada con `int3` sobre esa GDT,
+  `lgdt` (código `0x08`, datos `0x10`, etapa 5, M-389), IDT
+  propia probada con `int3` sobre esa GDT y **temporizador
+  local APIC periódico por interrupción** (vector 32, `sti`,
+  etapa 6, M-390: en QEMU los ticks subieron 9665 → 9668
+  durante el comando `temporizador`, ~1 kHz sin calibrar),
   reloj RTC, escaneo PCI, CPUID, tareas cooperativas y terminal
   `chase>` con Chase como init.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa5-2026-12-23.log`.
+  `evidencia/prueba-qemu-etapa6-2026-12-23.log`.
 
 ## Arquitectura híbrida
 

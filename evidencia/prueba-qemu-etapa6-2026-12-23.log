@@ -1,0 +1,117 @@
+   Compiling chaseos-kernel v0.4.0 (/home/hatch/workspace/chaseos-nucleo-hibrido-2026-12-23/kernel-rust)
+warning: type `SystemTable` is more private than the item `efi_main`
+    --> src/main.rs:1199:1
+     |
+1199 | pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> EfiStatus {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `efi_main` is reachable at visibility `pub`
+     |
+note: but type `SystemTable` is only usable at visibility `pub(crate)`
+    --> src/main.rs:135:1
+     |
+ 135 | struct SystemTable {
+     | ^^^^^^^^^^^^^^^^^^
+     = note: `#[warn(private_interfaces)]` on by default
+
+warning: `chaseos-kernel` (bin "chaseos-kernel") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 2.60s
+qemu-system-x86_64: terminating on signal 15 from pid 70161 (sh)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+ChaseOS nucleo hibrido etapa 6
+Rust no_std, cero crates, Chase init.
+ChaseOS nucleo hibrido etapa 6
+Sin Linux ni Windows debajo: Rust habla con el hardware,
+Chase es el init. Escribe ayuda y pulsa Enter.
+regiones del mapa: 126
+RAM usable MiB: 205
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+chase> CHASEOS_RUST_TERMINAL_OK
+ayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  excepcion prueba IDT propia con int3
+  temporizador ticks APIC por interrupcion
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  limpiar   limpia la pantalla
+  reiniciar / apagar
+chase> init
+Chase init (PID 1 conceptual) supervisa:
+  consola GOP + serial COM1 ... ok
+  teclado PS/2 ................ ok
+  asignador de memoria ........ ok
+  GDT propia (0x08/0x10) ...... ok
+  IDT propia (int3) ........... ok
+  temporizador APIC (IRQ) ..... ok
+  reloj RTC + escaneo PCI ..... ok
+  agente Chase en Go .......... espera espacio de usuario
+CHASEOS_RUST_INIT_OK
+chase> memoria
+regiones del mapa: 126
+RAM usable MiB: 205
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+chase> asignador
+asignador: 1 MiB reservado, patron verificado byte a byte: OK
+CHASEOS_RUST_ALLOC_OK
+chase> cpu
+CPU fabricante: AuthenticAMD
+chase> pci
+pci 0:0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2 vendedor 0x1af4 dispositivo 0x1000 clase 0x0200 virtio
+pci 0:31 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+dispositivos PCI encontrados: 4
+CHASEOS_RUST_PCI_OK
+chase> reloj
+reloj RTC: 2026-12-24 01:53:03 UTC (segun CMOS)
+CHASEOS_RUST_RTC_OK
+chase> drivers
+drivers propios hoy: serial COM1, GOP, teclado PS/2, RTC, PCI, CPUID, GDT, APIC
+siguientes: virtio-net, virtio-blk, FAT de solo lectura, USB HID
+sin promesa falsa: Wi-Fi e impresoras llegan chip por chip
+chase> tareas
+tareas cooperativas, 9 rodajas:
+  rodaja 1: tarea reloj paso 1
+  rodaja 2: tarea memoria paso 1
+  rodaja 3: tarea consola paso 1
+  rodaja 4: tarea reloj paso 2
+  rodaja 5: tarea memoria paso 2
+  rodaja 6: tarea consola paso 2
+  rodaja 7: tarea reloj paso 3
+  rodaja 8: tarea memoria paso 3
+  rodaja 9: tarea consola paso 3
+CHASEOS_RUST_TASKS_OK
+chase> gdt
+gdtr limite 23 base 0x000000000dd83000
+selectores cs=0x0008 ds=0x0010 ss=0x0010
+descriptores: nulo / codigo 0x08 / datos 0x10 (planos, anillo 0)
+CHASEOS_RUST_GDT_OK
+chase> temporizador
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 1000000, cuenta actual 236210
+ticks APIC: 9665 -> 9668 (delta 3)
+CHASEOS_RUST_APIC_TIMER_OK
+chase> excepcion
+idtr limite 4095 base 0x000000000dd8b078 handler 0x000000000dd7f03f
+int3 atendida por IDT propia: contador 0 -> 1
+CHASEOS_RUST_IDT_OK
+chase> eco hola-chaseos-hibrido
+hola-chaseos-hibrido
+chase> version
+ChaseOS nucleo hibrido etapa 6: Rust no_std, cero crates,
+sin Linux ni Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+chase> PRUEBA QEMU OK: nucleo hibrido etapa 6
