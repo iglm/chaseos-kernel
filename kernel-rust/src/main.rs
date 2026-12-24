@@ -60,7 +60,10 @@
 //! termina solo ese programa con codigo 139 y el nucleo sigue
 //! vivo en la terminal, en vez de detener todo el equipo, y
 //! dormir como llamada (etapa 12f, M-423): la llamada 5 espera
-//! ticks del temporizador APIC con hlt, validando el limite.
+//! ticks del temporizador APIC con hlt, validando el limite, y
+//! excepciones de usuario recuperables (etapa 12g, M-424): una
+//! instruccion invalida (#UD) u otro fallo propio del programa
+//! de anillo 3 termina solo ese programa con codigo 128+senal.
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
@@ -71,8 +74,10 @@
 //! todavia), un solo programa de usuario en anillo 3 sin
 //! planificador preemptivo ni procesos separados todavia: el
 //! mapa de usuario es un solo rango (codigo RX + datos RW+NX),
-//! no un mapa por proceso; solo se recupera el #PF de usuario
-//! (otras excepciones de anillo 3 todavia detienen el nucleo).
+//! no un mapa por proceso; se recuperan los fallos propios del
+//! programa de anillo 3 (#PF, #UD, #GP y afines), pero una
+//! excepcion del nucleo o de hardware (NMI, doble fallo, chequeo
+//! de maquina) sigue deteniendo todo con diagnostico.
 //! Marcadores solo cuando son verdad.
 
 #![no_std]
@@ -1185,19 +1190,26 @@ extern "C" {
 // manejador Rust con la ABI Win64 respetada (alineacion de 16
 // bytes y shadow space de 32). El manejador cuenta el fallo por
 // serial y detiene el nucleo: nada de triple fault silencioso.
-// Etapa 12e (M-422): la unica excepcion recuperable es el #PF
-// (vector 14) que viene de anillo 3 (CS con RPL 3 y bit U/S del
-// codigo de error) con un programa de usuario corriendo: se
-// registra el fallo (error, rip, cr2, cs) y se devuelve 139
-// (128+11, como un SIGSEGV) para que el tronco comun restaure
-// la pila del nucleo guardada por el lanzador y el programa
-// muera solo. Todo lo demas sigue deteniendo el nucleo con
-// diagnostico: un #PF del propio nucleo nunca se disfraza.
+// Etapa 12e (M-422): el #PF (vector 14) que viene de anillo 3
+// (CS con RPL 3 y bit U/S del codigo de error) con un programa
+// de usuario corriendo se registra (error, rip, cr2, cs) y se
+// devuelve 139 (128+11, como un SIGSEGV) para que el tronco
+// comun restaure la pila del nucleo guardada por el lanzador y
+// el programa muera solo. Etapa 12g (M-424): lo mismo para los
+// demas fallos propios del programa (#DE/#OF/#BR/#MF/#XM ->
+// 136, int3 -> 133, #UD/#NM -> 132, #GP -> 139, #AC -> 135).
+// Nunca se recuperan NMI, doble fallo, segmentos/pila, chequeo
+// de maquina ni nada que venga de anillo 0: eso sigue
+// deteniendo el nucleo con diagnostico, sin disfraz.
 static USER_PF_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_USER_PF_ERROR: AtomicU64 = AtomicU64::new(0);
 static LAST_USER_PF_RIP: AtomicU64 = AtomicU64::new(0);
 static LAST_USER_PF_CR2: AtomicU64 = AtomicU64::new(0);
 static LAST_USER_PF_CS: AtomicU64 = AtomicU64::new(0);
+static USER_EXC_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_USER_EXC_VECTOR: AtomicU64 = AtomicU64::new(0);
+static LAST_USER_EXC_RIP: AtomicU64 = AtomicU64::new(0);
+static LAST_USER_EXC_CS: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn chase_exception_handler(vector: u64, error: u64, rip: u64, cs: u64) -> u64 {
@@ -1218,6 +1230,39 @@ extern "C" fn chase_exception_handler(vector: u64, error: u64, rip: u64, cs: u64
             serial_hex(cr2);
             serial_write(": programa terminado, nucleo sigue\n");
             return 139;
+        }
+        // Etapa 12g (M-424): fallos propios del programa de
+        // anillo 3, con codigo de salida 128+senal como en
+        // Unix. La lista es cerrada a proposito: fuera de ella
+        // (NMI, doble fallo, chequeo de maquina, vectores de
+        // segmento/pila) se detiene el nucleo como siempre.
+        if cs & 3 == 3 && chase_user_running != 0 {
+            let code: u64 = match vector {
+                0 | 4 | 5 | 16 | 19 => 136, // #DE #OF #BR #MF #XM
+                3 => 133,                    // int3
+                6 | 7 => 132,                // #UD #NM
+                13 => 139,                   // #GP
+                17 => 135,                   // #AC
+                _ => 0,
+            };
+            if code != 0 {
+                USER_EXC_COUNT.fetch_add(1, Ordering::Relaxed);
+                LAST_USER_EXC_VECTOR.store(vector, Ordering::Relaxed);
+                LAST_USER_EXC_RIP.store(rip, Ordering::Relaxed);
+                LAST_USER_EXC_CS.store(cs, Ordering::Relaxed);
+                if vector == 6 {
+                    serial_write("\n#UD de usuario");
+                } else {
+                    serial_write("\nexcepcion de usuario vector ");
+                    serial_u64(vector);
+                }
+                serial_write(" error ");
+                serial_hex(error);
+                serial_write(" rip ");
+                serial_hex(rip);
+                serial_write(": programa terminado, nucleo sigue\n");
+                return code;
+            }
         }
         asm!("cli", options(nomem, nostack));
         serial_write("\nEXCEPCION CPU vector ");
@@ -1249,8 +1294,8 @@ global_asm!(
     "and rsp, -16",
     "sub rsp, 32",
     "call chase_exception_handler",
-    // Etapa 12e: retorno distinto de cero = #PF de usuario
-    // recuperado; rax trae el codigo 139 y se vuelve al
+    // Etapa 12e/12g: retorno distinto de cero = excepcion de
+    // usuario recuperada; rax trae el codigo y se vuelve al
     // lanzador restaurando su pila, igual que la llamada 4
     // (salir). La puerta apago IF: sti antes del ret.
     "test rax, rax",
@@ -1614,7 +1659,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0006 (etapa 12, revision 6).
+//   3 version: devuelve 0x000C0007 (etapa 12, revision 7).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -1631,7 +1676,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0006;
+const SYSCALL_VERSION: u64 = 0x000C_0007;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -1855,7 +1900,8 @@ unsafe fn report_syscall() {
 // planificador ni procesos, el rango validado en escribir es
 // ese par de paginas (etapa 12c), un #PF de usuario ya se
 // recupera matando solo al programa (etapa 12e), dormir espera
-// ticks con hlt sin planificador todavia (etapa 12f), y salir vuelve al
+// ticks con hlt sin planificador todavia (etapa 12f), un #UD de
+// usuario tambien mata solo al programa (etapa 12g), y salir vuelve al
 // lanzador del nucleo en vez de a un planificador que todavia
 // no existe. Ojo medido en QEMU (M-421): align(8192) en el
 // estatico NO lo honra el cargador PE/UEFI (la seccion queda
@@ -1893,7 +1939,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0006",
+    "cmp rax, 0x000c0007",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -2014,6 +2060,22 @@ global_asm!(
     "chase_user_fault_end:",
 );
 
+// Programa que ejecuta una instruccion invalida a proposito
+// (etapa 12g, M-424): ud2 genera #UD (vector 6) y el nucleo
+// debe terminar solo este programa con 132 (128+4, SIGILL).
+// Si ud2 no fallara, saldria 99 y la prueba lo cazaria.
+global_asm!(
+    ".global chase_user_ud_start",
+    ".global chase_user_ud_end",
+    "chase_user_ud_start:",
+    "ud2",
+    "mov rax, 4",
+    "mov rdi, 99",
+    "int 0x80",
+    "jmp chase_user_ud_start",
+    "chase_user_ud_end:",
+);
+
 extern "sysv64" {
     fn chase_enter_user(entry: u64, stack_top: u64) -> u64;
 }
@@ -2022,6 +2084,8 @@ extern "C" {
     static chase_user_program_end: u8;
     static chase_user_fault_start: u8;
     static chase_user_fault_end: u8;
+    static chase_user_ud_start: u8;
+    static chase_user_ud_end: u8;
 }
 
 // Enciende EFER.NXE (etapa 12d, M-421) solo si CPUID
@@ -2095,7 +2159,8 @@ unsafe fn enable_nxe() -> bool {
 // W^X verificado) releyendo la tabla y EFER. Sin paginacion
 // propia o sin NX en la CPU no se entra: no se promete un
 // aislamiento que el hardware no este aplicando.
-unsafe fn prepare_user_pages(fault_program: bool) -> Option<(u64, bool, bool, bool)> {
+// kind: 0 programa normal, 1 fallo de pagina, 2 instruccion invalida.
+unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
@@ -2151,10 +2216,15 @@ unsafe fn prepare_user_pages(fault_program: bool) -> Option<(u64, bool, bool, bo
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    let (start, end) = if fault_program {
+    let (start, end) = if kind == 1 {
         (
             ptr::addr_of!(chase_user_fault_start) as u64,
             ptr::addr_of!(chase_user_fault_end) as u64,
+        )
+    } else if kind == 2 {
+        (
+            ptr::addr_of!(chase_user_ud_start) as u64,
+            ptr::addr_of!(chase_user_ud_end) as u64,
         )
     } else {
         (
@@ -2209,7 +2279,7 @@ unsafe fn prepare_user_pages(fault_program: bool) -> Option<(u64, bool, bool, bo
 }
 
 unsafe fn report_user() {
-    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages(false) {
+    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages(0) {
         Some(v) => v,
         None => {
             print("usuario: sin paginacion propia o sin NX en la CPU no se entra a anillo 3, sin OK\n");
@@ -2262,7 +2332,7 @@ unsafe fn report_user() {
     // 139 por #PF de usuario (error 0x7, cr2 = su pagina de
     // codigo, cs 0x2b) y el nucleo debe seguir vivo: se
     // comprueba pidiendo la version por int 0x80 despues.
-    let (fault_page, _, _, _) = match prepare_user_pages(true) {
+    let (fault_page, _, _, _) = match prepare_user_pages(1) {
         Some(v) => v,
         None => {
             print("usuario fallo: no se pudo repreparar paginas, sin OK\n");
@@ -2301,6 +2371,46 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_PF_OK\n");
     } else {
         print("usuario fallo: alguna verificacion no paso, sin OK\n");
+    }
+    // Etapa 12g (M-424): tercer programa que ejecuta ud2 a
+    // proposito. Debe morir solo con 132 por #UD de usuario
+    // (vector 6, cs 0x2b, rip en su pagina) y el nucleo debe
+    // seguir vivo: se comprueba pidiendo la version despues.
+    let (ud_page, _, _, _) = match prepare_user_pages(2) {
+        Some(v) => v,
+        None => {
+            print("usuario ud: no se pudo repreparar paginas, sin OK\n");
+            return;
+        }
+    };
+    let exc_before = USER_EXC_COUNT.load(Ordering::Relaxed);
+    let ud_exit = chase_enter_user(ud_page, ud_page + 8192);
+    let exc_after = USER_EXC_COUNT.load(Ordering::Relaxed);
+    let exc_vector = LAST_USER_EXC_VECTOR.load(Ordering::Relaxed);
+    let exc_rip = LAST_USER_EXC_RIP.load(Ordering::Relaxed);
+    let exc_cs = LAST_USER_EXC_CS.load(Ordering::Relaxed);
+    print("usuario instruccion invalida recuperada: programa terminado codigo ");
+    print_u64(ud_exit);
+    print(" vector ");
+    print_u64(exc_vector);
+    print(" cs ");
+    print_hex(exc_cs, 4);
+    print("\n");
+    let alive2_version = syscall(3, 0, 0);
+    print("usuario nucleo vivo tras #UD de usuario: version ");
+    print_hex(alive2_version, 8);
+    print("\n");
+    if ud_exit == 132
+        && exc_after == exc_before + 1
+        && exc_vector == 6
+        && exc_cs == 0x2B
+        && exc_rip >= ud_page
+        && exc_rip < ud_page + 4096
+        && alive2_version == SYSCALL_VERSION
+    {
+        serial_write("CHASEOS_RUST_USER_UD_OK\n");
+    } else {
+        print("usuario ud: alguna verificacion no paso, sin OK\n");
     }
 }
 
@@ -5579,7 +5689,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
-    print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks) y #PF recuperado (139)\n");
+    print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  calibrar  mide APIC contra RTC y fija 1000 Hz\n");
     print("  eco <txt> repite el texto\n");
     print("  version   que es este sistema\n");

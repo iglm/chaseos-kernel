@@ -277,9 +277,23 @@ con auxiliares según el equipo.
   programa y un solo rango, sin mapa por proceso ni
   planificador preemptivo todavía; dormir es la pieza que
   ese planificador usará para bloquear tareas.
+- **Excepciones de usuario recuperables** (etapa 12g, M-424,
+  marcador `CHASEOS_RUST_USER_UD_OK`): los fallos propios del
+  programa de anillo 3 terminan solo ese programa con código
+  128+señal como en Unix — `#DE`/`#OF`/`#BR`/`#MF`/`#XM` 136,
+  `int3` 133, `#UD`/`#NM` 132, `#GP` 139, `#AC` 135, además
+  del `#PF` 139 de la etapa 12e — y el núcleo sigue vivo. La
+  lista es cerrada a propósito: NMI, doble fallo, chequeo de
+  máquina, vectores de segmento/pila y cualquier excepción
+  de anillo 0 siguen deteniendo el núcleo con diagnóstico.
+  La prueba corre un tercer programa que ejecuta `ud2` a
+  propósito: muere con código 132, vector 6 y CS `0x002B`, y
+  después el núcleo responde la versión `0x000C0007` por
+  `int 0x80`, vivo. Límites honestos: un solo programa y un
+  solo rango, sin mapa por proceso ni planificador todavía.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa12f-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa12g-2026-12-24.log` (la prueba
   inyecta teclas y ratón PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`,
   `mouse_move`, `mouse_button`).
@@ -311,7 +325,7 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos (NX/W^X ya rige en las páginas del programa de
-usuario, etapa 12f), disco solo virtio-blk legacy en QEMU con FAT
+usuario, etapa 12g), disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
 virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP, cliente TCP
 mínimo de una conexión y cliente DNS A mínimo (sin TLS ni

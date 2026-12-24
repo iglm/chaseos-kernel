@@ -144,7 +144,16 @@ aplique, prueba en hardware real declarada como tal.
    `CHASEOS_RUST_USER_SLEEP_OK` en QEMU (evidencia
    `evidencia/prueba-qemu-etapa12f-2026-12-24.log`). Es
    bloqueante: todavía no hay planificador que corra otra
-   tarea mientras duerme. Falta: procesos separados con
+   tarea mientras duerme. ✅ Etapa 12g (2026-12-24, M-424):
+   excepciones de usuario recuperables — los fallos propios
+   del programa de anillo 3 terminan solo ese programa con
+   código 128+señal (`#UD` probado con `ud2`: código 132,
+   vector 6, CS `0x002B`, versión `0x000C0007` respondida
+   después, `CHASEOS_RUST_USER_UD_OK` en QEMU, evidencia
+   `evidencia/prueba-qemu-etapa12g-2026-12-24.log`); NMI,
+   doble fallo, chequeo de máquina y excepciones de anillo 0
+   siguen deteniendo el núcleo con diagnóstico. Falta:
+   procesos separados con
    mapa propio por proceso y planificador preemptivo
    sobre estos ticks y este dormir.
 7. Chase Go encima: primero init reducido compilado para nuestro
