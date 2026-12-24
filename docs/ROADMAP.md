@@ -243,10 +243,23 @@ aplique, prueba en hardware real declarada como tal.
    escritura, e1000 sin DHCP/TCP ni IRQ, cargador sin
    ELF/relocalización/argumentos y fuera de la ronda, ASLR
    solo en la ronda y entropía sin DRBG auditado. Siguiente
-   plan: Chase Go init reducido sobre el cargador, informes
+   plan: Chase Go init reducido sobre el cargador (primer
+   paso hecho en 6c), informes
    USB HID, abstracción de enlace para DHCP/TCP sobre e1000,
    escritura NVMe/AHCI con diario, planificación en AP y
    Wi-Fi chip por chip.
+6c. ✅ Etapa 12v / M-443 (2026-12-24): argumentos al cargador
+   CHX1 — `cargar PROG.CHX <argumentos>` pasa hasta 128 bytes
+   imprimibles y la llamada 13 los copia al bufer del programa
+   validando rango (`-14` fuera, `-22` nulo/capacidad fuera de
+   1..=256, devuelve longitud total para declarar
+   truncamiento); se limpian al salir. En QEMU `PROG.CHX`
+   recogió `chase-init` exacto y salió 77,
+   `CHASEOS_RUST_LOADER_ARGS_OK`, versión `0x000C0016`,
+   evidencia `evidencia/prueba-qemu-etapa12v-2026-12-24.log`,
+   EFI 515.072 bytes. Es el paso previo al init reducido:
+   un programa cargado ya puede recibir su orden de arranque.
+   Sigue sin ELF/relocalización y fuera de la ronda.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

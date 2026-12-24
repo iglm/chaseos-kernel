@@ -45,6 +45,7 @@ la labor no se da por hecha, como planilla de campo sin sello.
 | 12l–12n | Cola de listos, preempción por tick y ronda de tres procesos | M-430 a M-432 |
 | 12o–12r | Prioridades ponderadas, prioridad propia, envejecimiento y ticks de CPU propios (llamadas 10 y 11) | M-433 a M-436 |
 | 12s–12t | Mapa propio por proceso con CR3 y código físico propio en la misma dirección virtual | M-438, M-439 |
+| 12v / M-443 | Argumentos al cargador CHX1: `cargar PROG.CHX <args>` y llamada 13 acotada con validación de rango, versión `0x000C0016` | M-443 |
 | 12u / M-442 | Integración de 16 carriles: USB xHCI, SMP, IRQ AC'97, caché DNS, escritura FAT acotada, e1000/e1000e, NVMe/AHCI lectura, RNG + llamada 12, ASLR, ronda de 6, cargador CHX1, cursor GOP, consola GOP con historial | M-442 |
 
 Lo que falta, declarado: Chase Go corriendo encima, FAT general,
@@ -836,18 +837,27 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   caer dentro del código. Si algo no cuadra se rechaza limpio
   con el motivo y no se ejecuta ni un byte; si cuadra, entra
   en anillo 3 por la entrada declarada como proceso con pid y
-  solo conoce la ABI `int 0x80`. En QEMU, `PROG.CHX` (1269
-  bytes en clusters no contiguos 12 → 15, código 157, datos
+  solo conoce la ABI `int 0x80`. Etapa 12v (M-443):
+  `cargar PROG.CHX <argumentos>` pasa hasta 128 bytes
+  imprimibles que el programa recoge con la llamada 13
+  (bufer y capacidad validados contra su rango, `-14` fuera,
+  `-22` nulo o capacidad fuera de 1..=256, devuelve la
+  longitud total para declarar truncamiento; los argumentos
+  se limpian al salir y ningún programa hereda los de otro),
+  versión `0x000C0016`, marcador
+  `CHASEOS_RUST_LOADER_ARGS_OK`. En QEMU, `PROG.CHX` (1358
+  bytes en clusters no contiguos 12 → 15, código 246, datos
   1080, entrada 16 con `ud2` en el 0 para cazar a quien ignore
   la entrada) escribió desde su segmento de datos, verificó
-  versión y pid, comprobó y reescribió su magic de datos y
+  versión y pid, recogió por la llamada 13 los argumentos
+  `chase-init` exactos, comprobó y reescribió su magic de datos y
   salió 77; `MALO.CHX` (magic falso) y `GRANDE.CHX` (código de
   8192 bytes declarado) se rechazaron limpios sin ejecutar y
   el núcleo siguió vivo. Límite honesto: un programa cargado a
   la vez reutilizando el par de páginas de usuario (todavía no
   entra a la ronda del planificador), solo raíz 8.3 FAT12/16
   de solo lectura sobre virtio-blk, sin ELF, sin
-  relocalización y sin argumentos: el binario debe ser
+  relocalización: el binario debe ser
   independiente de posición.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
@@ -961,7 +971,8 @@ aparcados en `hlt` (hasta 8 núcleos xAPIC, sin x2APIC ni
 planificación en los AP todavía), y cargador CHX1 de un
 programa a la vez desde la raíz FAT (etapa 12u: código
 hasta 4 KiB, datos hasta 3584 bytes, sin ELF, sin
-relocalización, sin argumentos y todavía fuera de la
+relocalización, con argumentos acotados por la llamada 13
+(etapa 12v) y todavía fuera de la
 ronda del planificador): el
 binario Go de Chase aún no corre
 encima. ChaseOS Debian sigue siendo el producto
