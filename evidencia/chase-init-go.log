@@ -1,0 +1,9 @@
+Chase init (Go) - capa pesada fuera del kernel
+sistema anfitrion de desarrollo: linux/amd64, RAM MiB: 7997
+sugerencia: modelo local mediano (3B-7B cuantizado) desde Hugging Face o API propia
+ servicio: respaldo listo
+ servicio: herramientas listo
+ servicio: avisos listo
+ servicio: consola listo
+ servicio: memoria-editable listo
+CHASE_INIT_GO_OK
