@@ -1235,6 +1235,95 @@ static mut POINTER_CLAMPED: u64 = 0;
 static mut POINTER_BG: [u32; (POINTER_W * POINTER_H) as usize] =
     [0; (POINTER_W * POINTER_H) as usize];
 
+// M-467: clic del raton USB sobre botones de la consola. Un
+// boton es una palabra entre corchetes en el buffer de celdas
+// (panel del comando `botones`: [ayuda] [version] [reloj]
+// [limpiar]); el texto plano no se activa, asi un clic sobre
+// cualquier palabra de la salida no ejecuta nada. El flanco
+// izquierdo USB se detecta en pointer_poll (contexto normal,
+// nunca en IRQ) y solo ENCOLA: quien resalta y ejecuta es la
+// terminal en reposo, con la linea vacia, para no pelear con
+// un print() en curso ni con texto tecleado sin ejecutar.
+static mut POINTER_PREV_USB_BUTTONS: u8 = 0;
+static mut CLICK_PENDING: bool = false;
+static mut CLICK_COL: u32 = 0;
+static mut CLICK_ROW: u32 = 0;
+static mut CLICK_START_COL: u32 = 0;
+static mut CLICK_END_COL: u32 = 0;
+static mut CLICK_WORD: [u8; 16] = [0; 16];
+static mut CLICK_WORD_LEN: usize = 0;
+static mut CLICK_QUEUED: u64 = 0;
+static mut CLICK_ACTIVATED: u64 = 0;
+static mut CLICK_IGNORED: u64 = 0;
+static mut CLICK_MARKER_SENT: bool = false;
+
+// Encola el clic si el punto caliente cae sobre un boton
+// [comando] de la lista permitida. Devuelve nada: sin boton
+// bajo el cursor no pasa nada y no se cuenta como error.
+unsafe fn pointer_queue_click(x: i64, y: i64) {
+    if CLICK_PENDING || x < 0 || y < 0 {
+        return;
+    }
+    let col = (x as u32) / CELL_W;
+    let row = (y as u32) / CELL_H;
+    if col >= fb_cols() || row >= fb_rows()
+        || (col as usize) >= CELL_MAX_COLS
+        || (row as usize) >= CELL_MAX_ROWS
+    {
+        return;
+    }
+    let base = row as usize * CELL_MAX_COLS;
+    let cell = |c: u32| CELL_CH[base + c as usize];
+    // Palabra bajo el cursor: expandir a izquierda/derecha
+    // mientras haya letras; el clic puede caer en el corchete.
+    let mut start = col;
+    if cell(start) == b'[' {
+        start += 1;
+    }
+    if start >= fb_cols() || !cell(start).is_ascii_alphabetic() {
+        return;
+    }
+    while start > 0 && cell(start - 1).is_ascii_alphabetic() {
+        start -= 1;
+    }
+    let mut end = start;
+    while end + 1 < fb_cols() && cell(end + 1).is_ascii_alphabetic() {
+        end += 1;
+    }
+    // Boton de verdad: corchetes pegados a ambos lados.
+    if start == 0 || cell(start - 1) != b'['
+        || end + 1 >= fb_cols() || cell(end + 1) != b']'
+    {
+        return;
+    }
+    let len = (end - start + 1) as usize;
+    if len == 0 || len > 16 {
+        return;
+    }
+    let mut word = [0u8; 16];
+    let mut i = 0;
+    while i < len {
+        word[i] = cell(start + i as u32);
+        i += 1;
+    }
+    // Lista permitida cerrada: solo los botones del panel.
+    let allowed = eq(&word[..len], "ayuda")
+        || eq(&word[..len], "version")
+        || eq(&word[..len], "reloj")
+        || eq(&word[..len], "limpiar");
+    if !allowed {
+        return;
+    }
+    CLICK_WORD = word;
+    CLICK_WORD_LEN = len;
+    CLICK_COL = col;
+    CLICK_ROW = row;
+    CLICK_START_COL = start - 1;
+    CLICK_END_COL = end + 1;
+    CLICK_PENDING = true;
+    CLICK_QUEUED += 1;
+}
+
 unsafe fn pointer_usable() -> bool {
     FB_BASE != 0 && FB_WIDTH >= POINTER_W && FB_HEIGHT >= POINTER_H && FB_FORMAT <= 1
 }
@@ -1355,6 +1444,16 @@ unsafe fn pointer_poll() {
     if moved && (usb_delta_x != 0 || usb_delta_y != 0) {
         POINTER_USB_MOVES += 1;
     }
+    // M-467: flanco de subida del boton izquierdo USB encola
+    // el clic sobre el boton de consola bajo el punto caliente
+    // (ya con el desplazamiento de este sondeo aplicado). El
+    // raton PS/2 no encola: el paso es clic USB. Solo encola;
+    // la terminal en reposo resalta y ejecuta.
+    let usb_buttons = USB_MOUSE_BUTTONS;
+    if usb_buttons & 1 != 0 && POINTER_PREV_USB_BUTTONS & 1 == 0 {
+        pointer_queue_click(new_x, new_y);
+    }
+    POINTER_PREV_USB_BUTTONS = usb_buttons;
     if POINTER_VISIBLE && !moved && buttons == POINTER_BUTTONS_DRAWN {
         return; // ya esta dibujado donde debe: no repintar
     }
@@ -16412,6 +16511,17 @@ unsafe fn report_usb() {
         } else {
             print("usb raton hid: sin segundo dispositivo raton boot enumerado\n");
         }
+        // M-467: clics USB sobre botones de la consola.
+        print("usb raton clic consola: encolados ");
+        print_u64(CLICK_QUEUED);
+        print(", activados ");
+        print_u64(CLICK_ACTIVATED);
+        print(", ignorados ");
+        print_u64(CLICK_IGNORED);
+        print("\n");
+        if CLICK_ACTIVATED > 0 && CLICK_QUEUED >= CLICK_ACTIVATED {
+            serial_write("CHASEOS_RUST_USB_MOUSE_CLICK_OK\n");
+        }
         print("usb hid repeticion automatica: ");
         print_u64(USB_HID_REPEATS);
         print(" repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)\n");
@@ -17900,6 +18010,68 @@ unsafe fn report_wifi() {
     }
 }
 
+// M-467: panel de botones clicables de la consola. Cada boton
+// es [comando] con fondo amarillo en el buffer de celdas; el
+// clic izquierdo del raton USB sobre el lo encola y la
+// terminal lo resalta y ejecuta (ver shell). Se imprime la
+// celda y el pixel objetivo del boton version y la posicion
+// actual del cursor, para apuntar sin adivinar. La fila final
+// descuenta el desplazamiento que hara la propia linea de
+// coordenadas al imprimir su salto si la pantalla esta llena.
+unsafe fn report_botones() {
+    pointer_poll();
+    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta\n");
+    print("\x1b[30;43m[ayuda]\x1b[0m \x1b[30;43m[version]\x1b[0m \x1b[30;43m[reloj]\x1b[0m \x1b[30;43m[limpiar]\x1b[0m\n");
+    // Buscar la ultima aparicion de [version] en las celdas.
+    let needle: &[u8] = b"[version]";
+    let cols = core::cmp::min(fb_cols() as usize, CELL_MAX_COLS);
+    let rows = core::cmp::min(fb_rows() as usize, CELL_MAX_ROWS);
+    let mut found: Option<(u32, u32)> = None;
+    let mut r = 0;
+    while r < rows {
+        let mut c = 0;
+        while c + needle.len() <= cols {
+            let base = r * CELL_MAX_COLS + c;
+            let mut ok = true;
+            let mut i = 0;
+            while i < needle.len() {
+                if CELL_CH[base + i] != needle[i] {
+                    ok = false;
+                }
+                i += 1;
+            }
+            if ok {
+                found = Some((c as u32, r as u32));
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    match found {
+        Some((col, row)) => {
+            let final_row = if CURSOR_ROW + 1 >= fb_rows() && row > 0 {
+                row - 1
+            } else {
+                row
+            };
+            print("boton version en celda col ");
+            print_u64(col as u64);
+            print(" fila ");
+            print_u64(final_row as u64);
+            print(", objetivo x=");
+            print_u64(((col + 4) * CELL_W + CELL_W / 2) as u64);
+            print(" y=");
+            print_u64((final_row * CELL_H + CELL_H / 2) as u64);
+            print(", cursor x=");
+            print_u64(POINTER_X as u64);
+            print(" y=");
+            print_u64(POINTER_Y as u64);
+            print("\n");
+        }
+        None => print("botones consola: panel no localizado en celdas, sin objetivo\n"),
+    }
+}
+
 unsafe fn print_help() {
     print("comandos:\n");
     print("  ayuda     esta lista\n");
@@ -17927,6 +18099,7 @@ unsafe fn print_help() {
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
+    print("  botones   botones de consola clicables con el raton USB: [ayuda] [version] [reloj] [limpiar]\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -18043,6 +18216,8 @@ unsafe fn execute(line: &[u8]) {
         report_mouse();
     } else if eq(cmd, "cursor") || eq(cmd, "puntero") {
         report_cursor();
+    } else if eq(cmd, "botones") {
+        report_botones();
     } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
         report_audio();
     } else if eq(cmd, "usb") || eq(cmd, "xhci") {
@@ -18212,6 +18387,63 @@ unsafe fn shell() -> ! {
                 // QEMU y se coalescen ticks. Sin APIC, pause.
                 fb_flush();
                 pointer_poll();
+                // M-467: clic USB encolado sobre un boton de la
+                // consola. Solo con la linea vacia: con texto
+                // tecleado sin ejecutar se declara ignorado y
+                // no se pisa lo que la persona estaba escribiendo.
+                if CLICK_PENDING {
+                    CLICK_PENDING = false;
+                    let mut cmd = [0u8; 16];
+                    cmd[..CLICK_WORD_LEN]
+                        .copy_from_slice(&CLICK_WORD[..CLICK_WORD_LEN]);
+                    let cmd_len = CLICK_WORD_LEN;
+                    if len == 0 {
+                        // Resaltar el boton (fondo verde, distinto
+                        // del amarillo del panel, letras negras)
+                        // y verificar el pixel
+                        // de la ultima celda releyendo el GOP.
+                        let base = CLICK_ROW as usize * CELL_MAX_COLS;
+                        let mut c = CLICK_START_COL;
+                        while c <= CLICK_END_COL {
+                            CELL_BG[base + c as usize] =
+                                pack_rgb((80, 220, 80));
+                            CELL_FG[base + c as usize] =
+                                pack_rgb((16, 16, 16));
+                            c += 1;
+                        }
+                        FB_DIRTY = true;
+                        fb_flush();
+                        let highlight_ok = fb_read_pixel(
+                            CLICK_END_COL * CELL_W + 1,
+                            CLICK_ROW * CELL_H + 1,
+                        ) == fb_color(80, 220, 80);
+                        CLICK_ACTIVATED += 1;
+                        print("\nclic consola: boton [");
+                        print(core::str::from_utf8_unchecked(&cmd[..cmd_len]));
+                        print("] celda col ");
+                        print_u64(CLICK_COL as u64);
+                        print(" fila ");
+                        print_u64(CLICK_ROW as u64);
+                        print(" activado por raton USB, resaltado verificado ");
+                        print(if highlight_ok { "si" } else { "no" });
+                        print(", activados ");
+                        print_u64(CLICK_ACTIVATED);
+                        print("\n");
+                        execute(&cmd[..cmd_len]);
+                        print_prompt();
+                        if highlight_ok && !CLICK_MARKER_SENT {
+                            CLICK_MARKER_SENT = true;
+                            serial_write("CHASEOS_RUST_USB_MOUSE_CLICK_OK\n");
+                        }
+                    } else {
+                        CLICK_IGNORED += 1;
+                        print("\nclic consola: boton [");
+                        print(core::str::from_utf8_unchecked(&cmd[..cmd_len]));
+                        print("] ignorado, hay texto sin ejecutar en la linea\n");
+                        redraw!();
+                    }
+                    continue;
+                }
                 if APIC_OK.load(Ordering::Relaxed) {
                     asm!("hlt", options(nomem, nostack));
                 } else {

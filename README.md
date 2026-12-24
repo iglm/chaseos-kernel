@@ -1093,6 +1093,35 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   memoria DMA retenida hasta apagar, sin WiFi real todavía.
   Evidencia
   `evidencia/prueba-qemu-m466-usb-mouse-hotplug-2026-12-24.log`.
+- **Clic del ratón USB sobre botones de la consola** (M-467,
+  marcador `CHASEOS_RUST_USB_MOUSE_CLICK_OK`, comando
+  `botones`): el panel dibuja `[ayuda] [version] [reloj]
+  [limpiar]` con fondo amarillo en el buffer de celdas y
+  declara la celda y el pixel objetivo del botón `version`
+  junto a la posición del cursor. El flanco izquierdo del
+  ratón HID USB se detecta en `pointer_poll` (contexto
+  normal, nunca en IRQ; el PS/2 no encola) y solo encola si
+  el punto caliente cae sobre una palabra entre corchetes de
+  la lista permitida cerrada: el texto plano de la salida no
+  ejecuta nada. La terminal en reposo, con la línea vacía,
+  resalta el botón en verde, verifica el pixel releyendo el
+  GOP y ejecuta su comando; con texto tecleado sin ejecutar
+  el clic se declara ignorado y no se pisa la línea. En QEMU
+  el arnés movió el ratón USB reconectado desde x=680 y=440
+  hasta el objetivo x=150 y=747 (celda col 8 fila 41) y
+  pulsó: `clic consola: boton [version] celda col 12 fila 41
+  activado por raton USB, resaltado verificado si`, la
+  salida de `version` apareció una vez más, la captura PPM
+  externa contó 1377 píxeles verdes de resaltado y el quinto
+  `usb` informó encolados 1, activados 1, ignorados 0, con
+  133 teclas USB, 0 errores y 285 interrupciones xHCI con
+  0 ajenas. Suite: 82 marcadores derivados, 81 exigibles en
+  QEMU y 1 exento ath9k, sin ensanche de calibración
+  (segunda medición 996 ticks/s). Límites honestos: solo
+  botones del panel y lista permitida cerrada, un clic
+  encolado a la vez, sin doble clic ni arrastre, sin hubs,
+  sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m467-usb-mouse-click-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

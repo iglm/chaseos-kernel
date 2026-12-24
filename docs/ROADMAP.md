@@ -518,6 +518,24 @@ aplique, prueba en hardware real declarada como tal.
    Límites: sin hubs, sin reintento automático si no
    verifica. Evidencia
    `evidencia/prueba-qemu-m466-usb-mouse-hotplug-2026-12-24.log`.
+6u. ✅ M-467 clic del ratón USB sobre botones de la consola
+   (2026-12-24): comando `botones` con panel `[ayuda]
+   [version] [reloj] [limpiar]` en celdas amarillas; el
+   flanco izquierdo USB encola solo sobre botón entre
+   corchetes de la lista permitida (texto plano no ejecuta,
+   PS/2 no encola) y la terminal en reposo con línea vacía
+   resalta en verde, verifica el pixel GOP y ejecuta el
+   comando; con texto sin ejecutar se declara ignorado. En
+   QEMU: objetivo x=150 y=747 (celda col 8 fila 41) desde
+   x=680 y=440, clic en col 12 fila 41, resaltado verificado
+   sí, `version` ejecutada una vez más, PPM externa con
+   1377 píxeles verdes, encolados 1 activados 1 ignorados 0,
+   133 teclas USB 0 errores, 285 IRQ xHCI 0 ajenas. Marcador
+   `CHASEOS_RUST_USB_MOUSE_CLICK_OK`. Suite: 82 derivados,
+   81 exigibles, 1 exento ath9k, sin ensanche (996 ticks/s).
+   Límites: solo panel y lista cerrada, un clic encolado,
+   sin doble clic ni arrastre, sin hubs. Evidencia
+   `evidencia/prueba-qemu-m467-usb-mouse-click-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
