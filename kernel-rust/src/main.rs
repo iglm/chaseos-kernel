@@ -1,4 +1,4 @@
-//! ChaseOS nucleo hibrido, etapa 10c (prototipo real, 2026-12-24).
+//! ChaseOS nucleo hibrido, etapa 10d (prototipo real, 2026-12-24).
 //!
 //! Diseno hibrido sin depender de Linux ni de Windows:
 //! - Rust `no_std`, cero crates, habla directo con el hardware:
@@ -33,13 +33,15 @@
 //! M-404, comando `red`) y sobre esa MAC aprendida un ping
 //! IPv4/ICMP propio, cero crates, con checksums propios y
 //! respuesta eco verificada (etapa 10b, M-405) y DHCP/UDP
-//! propio con DORA completo verificado (etapa 10c, M-406).
+//! propio con DORA completo verificado (etapa 10d, M-406) y
+//! TCP/IPv4 propio minimo que abre una conexion, pide HTTP y
+//! verifica la respuesta y el cierre (etapa 10d, M-410).
 //!
 //! Limites honestos: paginacion identidad de anillo 0 (sin
 //! proteccion entre procesos todavia), disco solo virtio-blk
 //! legacy en QEMU (sin NVMe/AHCI, FAT solo lectura y sin
 //! escritura), red solo virtio-net legacy con ARP, IPv4/ICMP
-//! y DHCP/UDP minimo (sin TCP todavia y sin Wi-Fi), sin procesos
+//! y DHCP/UDP y TCP minimo (sin TLS todavia y sin Wi-Fi), sin procesos
 //! de usuario. Marcadores
 //! solo cuando son verdad.
 
@@ -2642,7 +2644,7 @@ unsafe fn report_fat() {
     }
 }
 
-// ---------------- red virtio-net legacy (etapas 10a/10b/10c, M-404/M-405/M-406) ----------------
+// ---------------- red virtio-net legacy (etapas 10a/10b/10c/10d, M-404/M-405/M-406/M-410) ----------------
 // Mismo transporte legacy PCI que el disco: vendedor 0x1AF4,
 // dispositivo 0x1000, BAR0 de E/S y registros +0x00..+0x13.
 // La config de red vive en +0x14: MAC de 6 bytes si el
@@ -2662,8 +2664,13 @@ unsafe fn report_fat() {
 // checksums validos. Etapa 10c (M-406): DHCP/UDP propio con
 // DORA completo (Discover/Offer/Request/Ack) sobre la misma
 // cola; solo hay CHASEOS_RUST_DHCP_OK si el Ack confirma la
-// IP ofertada con mascara, puerta, DNS y arriendo. Sin TCP
-// todavia y sin Wi-Fi: Debian cubre el hardware real.
+// IP ofertada con mascara, puerta, DNS y arriendo. Etapa 10d
+// (M-410): con la IP de ese arriendo, cliente TCP/IPv4 propio
+// minimo (SYN, SYN-ACK verificado, ACK, HTTP GET, datos y FIN
+// verificados) contra 10.0.2.100:80, que la prueba de QEMU
+// reenvia con guestfwd a un servidor local determinista; solo
+// hay CHASEOS_RUST_TCP_OK si la respuesta trae su marca. Sin
+// TLS todavia y sin Wi-Fi: Debian cubre el hardware real.
 
 struct NetQueue {
     queue: *mut u8,
@@ -3052,6 +3059,197 @@ unsafe fn dhcp_parse(r: *mut u8, len: u32, mac: &[u8; 6], xid: u32) -> Option<Dh
     }
 }
 
+// Etapa 10d (M-410): cliente TCP/IPv4 propio minimo, cero
+// crates. Una sola conexion saliente desde la IP del arriendo
+// DHCP (puerto 0x4348) hacia 10.0.2.100:80 por la MAC del
+// gateway aprendida por ARP; en la prueba de QEMU ese destino
+// se reenvia con guestfwd a un servidor HTTP local, sin
+// depender de internet. Se verifican seq/ack en cada paso,
+// checksums IPv4 y TCP (con pseudo-encabezado) al enviar y al
+// recibir, la marca en los datos y el FIN del servidor. Sin
+// retransmision ni ventana deslizante todavia: eso llega
+// cuando el destino deje de ser la red local de la prueba.
+const TCP_DST: [u8; 4] = [10, 0, 2, 100];
+const TCP_ISN: u32 = 0x4348_5450; // "CHTP"
+
+struct TcpSegment {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload_off: usize,
+    payload_len: usize,
+}
+
+unsafe fn tcp_send(
+    tx: &NetQueue,
+    io: u16,
+    tx_idx: u16,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> bool {
+    let tcp_len = 20 + payload.len();
+    let frame_len = 14 + 20 + tcp_len;
+    let f = tx.buffer.add(10);
+    for i in 0..frame_len {
+        ptr::write_volatile(f.add(i), 0);
+    }
+    for i in 0..6 {
+        ptr::write_volatile(f.add(i), gateway_mac[i]);
+        ptr::write_volatile(f.add(6 + i), mac[i]);
+    }
+    ptr::write_volatile(f.add(12), 0x08);
+    ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+    let ip = f.add(14);
+    ptr::write_volatile(ip, 0x45);
+    ptr::write_volatile(ip.add(2), ((20 + tcp_len) >> 8) as u8);
+    ptr::write_volatile(ip.add(3), (20 + tcp_len) as u8);
+    ptr::write_volatile(ip.add(4), 0x43); // id "CH"
+    ptr::write_volatile(ip.add(5), 0x54); // id "CT" (TCP)
+    ptr::write_volatile(ip.add(6), 0x40); // DF
+    ptr::write_volatile(ip.add(8), 64); // TTL
+    ptr::write_volatile(ip.add(9), 6); // TCP
+    for i in 0..4 {
+        ptr::write_volatile(ip.add(12 + i), src_ip[i]);
+        ptr::write_volatile(ip.add(16 + i), TCP_DST[i]);
+    }
+    let ip_csum = ip_checksum(ip, 20);
+    ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+    ptr::write_volatile(ip.add(11), ip_csum as u8);
+    let tcp = ip.add(20);
+    ptr::write_volatile(tcp, 0x43); // puerto origen 0x4348
+    ptr::write_volatile(tcp.add(1), 0x48);
+    ptr::write_volatile(tcp.add(3), 80); // puerto HTTP
+    for i in 0..4 {
+        ptr::write_volatile(tcp.add(4 + i), (seq >> (24 - 8 * i)) as u8);
+        ptr::write_volatile(tcp.add(8 + i), (ack >> (24 - 8 * i)) as u8);
+    }
+    ptr::write_volatile(tcp.add(12), 0x50); // cabecera 20 bytes
+    ptr::write_volatile(tcp.add(13), flags);
+    ptr::write_volatile(tcp.add(14), 0x10); // ventana 4096
+    for i in 0..payload.len() {
+        ptr::write_volatile(tcp.add(20 + i), payload[i]);
+    }
+    // Checksum TCP con pseudo-encabezado (origen, destino,
+    // protocolo 6, longitud TCP).
+    let mut sum: u32 = 6 + tcp_len as u32;
+    for i in (0..4).step_by(2) {
+        sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
+        sum += ((TCP_DST[i] as u32) << 8) | TCP_DST[i + 1] as u32;
+    }
+    let mut i = 0usize;
+    while i + 1 < tcp_len {
+        sum += ((ptr::read_volatile(tcp.add(i)) as u32) << 8)
+            | ptr::read_volatile(tcp.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < tcp_len {
+        sum += (ptr::read_volatile(tcp.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let tcp_csum = !(sum as u16);
+    ptr::write_volatile(tcp.add(16), (tcp_csum >> 8) as u8);
+    ptr::write_volatile(tcp.add(17), tcp_csum as u8);
+    ptr::write_volatile(tx.queue.add(8) as *mut u32, (10 + frame_len) as u32);
+    net_repost(tx, io, 1, tx_idx);
+    net_wait_used(tx, tx_idx).is_some()
+}
+
+unsafe fn tcp_parse(
+    r: *mut u8,
+    len: u32,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+) -> Option<TcpSegment> {
+    if len < 10 + 14 + 20 + 20 {
+        return None;
+    }
+    if ptr::read_volatile(r.add(12)) != 0x08 || ptr::read_volatile(r.add(13)) != 0x00 {
+        return None;
+    }
+    for i in 0..6 {
+        if ptr::read_volatile(r.add(i)) != mac[i]
+            || ptr::read_volatile(r.add(6 + i)) != gateway_mac[i]
+        {
+            return None;
+        }
+    }
+    let ip = r.add(14);
+    let ihl = (ptr::read_volatile(ip) & 0x0F) as usize * 4;
+    if ptr::read_volatile(ip) >> 4 != 4 || ihl < 20 || ptr::read_volatile(ip.add(9)) != 6 {
+        return None;
+    }
+    let ip_total = ((ptr::read_volatile(ip.add(2)) as usize) << 8)
+        | ptr::read_volatile(ip.add(3)) as usize;
+    if ip_total < ihl + 20 || 14 + ip_total > (len - 10) as usize {
+        return None;
+    }
+    if ip_checksum(ip, ihl) != 0 {
+        return None;
+    }
+    for i in 0..4 {
+        if ptr::read_volatile(ip.add(12 + i)) != TCP_DST[i]
+            || ptr::read_volatile(ip.add(16 + i)) != src_ip[i]
+        {
+            return None;
+        }
+    }
+    let tcp = ip.add(ihl);
+    let src_port = ((ptr::read_volatile(tcp) as u16) << 8) | ptr::read_volatile(tcp.add(1)) as u16;
+    let dst_port =
+        ((ptr::read_volatile(tcp.add(2)) as u16) << 8) | ptr::read_volatile(tcp.add(3)) as u16;
+    if src_port != 80 || dst_port != 0x4348 {
+        return None;
+    }
+    let tcp_len = ip_total - ihl;
+    let data_off = (ptr::read_volatile(tcp.add(12)) >> 4) as usize * 4;
+    if data_off < 20 || data_off > tcp_len {
+        return None;
+    }
+    // Checksum TCP recibido: pseudo-encabezado mas segmento
+    // deben sumar 0xFFFF (checksum calculado cero).
+    let mut sum: u32 = 6 + tcp_len as u32;
+    for i in (0..4).step_by(2) {
+        sum += ((TCP_DST[i] as u32) << 8) | TCP_DST[i + 1] as u32;
+        sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
+    }
+    let mut i = 0usize;
+    while i + 1 < tcp_len {
+        sum += ((ptr::read_volatile(tcp.add(i)) as u32) << 8)
+            | ptr::read_volatile(tcp.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < tcp_len {
+        sum += (ptr::read_volatile(tcp.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    if sum as u16 != 0xFFFF {
+        return None;
+    }
+    let mut seq: u32 = 0;
+    let mut ack: u32 = 0;
+    for i in 0..4 {
+        seq = (seq << 8) | ptr::read_volatile(tcp.add(4 + i)) as u32;
+        ack = (ack << 8) | ptr::read_volatile(tcp.add(8 + i)) as u32;
+    }
+    Some(TcpSegment {
+        seq,
+        ack,
+        flags: ptr::read_volatile(tcp.add(13)) & 0x3F,
+        payload_off: 14 + ihl + data_off,
+        payload_len: tcp_len - data_off,
+    })
+}
+
 unsafe fn report_net() {
     let mut found: Option<(u32, u32, u32)> = None;
     for bus in 0..=255u32 {
@@ -3333,6 +3531,7 @@ unsafe fn report_net() {
     // Discover/Offer usan el 3 y Request/Ack el 4, con hasta 4
     // tramas ajenas toleradas por fase republicando el RX.
     let mut dhcp_ok = false;
+    let mut tcp_ok = false;
     if ok {
         let xid: u32 = 0x4348_4350; // "CHCP"
         let mut rx_idx: u16 = 3;
@@ -3413,6 +3612,221 @@ unsafe fn report_net() {
                                         && ack.router != [0, 0, 0, 0]
                                         && ack.dns != [0, 0, 0, 0]
                                         && ack.lease > 0;
+                                    if dhcp_ok {
+                                        // Etapa 10d (M-410): cliente
+                                        // TCP propio con la IP del
+                                        // arriendo, por la MAC del
+                                        // gateway del ARP. SYN ->
+                                        // SYN-ACK -> ACK -> GET ->
+                                        // datos con marca -> FIN.
+                                        let src_ip = ack.yiaddr;
+                                        net_repost(&rx, io, 0, rx_idx);
+                                        let syn_tx = tcp_send(
+                                            &tx, io, tx_idx, &mac, &gateway_mac,
+                                            &src_ip, TCP_ISN, 0, 0x02, &[],
+                                        );
+                                        tx_idx += 1;
+                                        print("tcp syn a 10.0.2.100:80 desde ");
+                                        print_ip(&src_ip);
+                                        print(" puerto 0x4348 seq 0x43485450, tx usado ");
+                                        print(if syn_tx { "si" } else { "no" });
+                                        print("\n");
+                                        let mut srv_seq: u32 = 0;
+                                        let mut established = false;
+                                        if syn_tx {
+                                            for _ in 0..4 {
+                                                match net_wait_used(&rx, rx_idx) {
+                                                    Some(len) => {
+                                                        let parsed = tcp_parse(
+                                                            rx.buffer.add(10), len, &mac,
+                                                            &gateway_mac, &src_ip,
+                                                        );
+                                                        rx_idx += 1;
+                                                        if let Some(seg) = parsed {
+                                                            if seg.flags == 0x12
+                                                                && seg.ack == TCP_ISN + 1
+                                                            {
+                                                                srv_seq = seg.seq;
+                                                                established = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        net_repost(&rx, io, 0, rx_idx);
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                        }
+                                        if established {
+                                            print("tcp syn-ack verificado: ack es nuestro seq+1, seq servidor ");
+                                            print_hex(srv_seq as u64, 8);
+                                            print("\n");
+                                            let req: &[u8] =
+                                                b"GET / HTTP/1.0\r\nHost: chaseos\r\n\r\n";
+                                            // ACK del handshake y, en el
+                                            // mismo segmento, el GET con
+                                            // PSH: seq ISN+1, ack srv+1.
+                                            net_repost(&rx, io, 0, rx_idx);
+                                            let get_tx = tcp_send(
+                                                &tx, io, tx_idx, &mac, &gateway_mac,
+                                                &src_ip, TCP_ISN + 1, srv_seq + 1,
+                                                0x18, req,
+                                            );
+                                            tx_idx += 1;
+                                            print("tcp ack+get http enviado, bytes ");
+                                            print_u64(req.len() as u64);
+                                            print(", tx usado ");
+                                            print(if get_tx { "si" } else { "no" });
+                                            print("\n");
+                                            let mut expect_seq = srv_seq + 1;
+                                            let mut mark_ok = false;
+                                            let mut fin_ok = false;
+                                            let mut fin_sent = false;
+                                            let mut cierre_ok = false;
+                                            let mut expect_ack =
+                                                TCP_ISN + 1 + req.len() as u32;
+                                            let mut data_bytes: u64 = 0;
+                                            if get_tx {
+                                                for _ in 0..8 {
+                                                    if fin_ok || cierre_ok {
+                                                        break;
+                                                    }
+                                                    match net_wait_used(&rx, rx_idx) {
+                                                        Some(len) => {
+                                                            let parsed = tcp_parse(
+                                                                rx.buffer.add(10), len,
+                                                                &mac, &gateway_mac,
+                                                                &src_ip,
+                                                            );
+                                                            rx_idx += 1;
+                                                            if let Some(seg) = parsed {
+                                                                print("tcp segmento flags ");
+                                                                print_hex(seg.flags as u64, 2);
+                                                                print(" seq ");
+                                                                print_hex(seg.seq as u64, 8);
+                                                                print(" ack ");
+                                                                print_hex(seg.ack as u64, 8);
+                                                                print(" datos ");
+                                                                print_u64(seg.payload_len as u64);
+                                                                print("\n");
+                                                                if seg.seq == expect_seq
+                                                                    && seg.flags & 0x10 != 0
+                                                                    && seg.ack == expect_ack
+                                                                {
+                                                                    if seg.payload_len > 0 {
+                                                                        let base = rx
+                                                                            .buffer
+                                                                            .add(10 + seg.payload_off);
+                                                                        let mark: &[u8] =
+                                                                            b"CHASEOS-TCP-ETAPA10D";
+                                                                        if seg.payload_len
+                                                                            >= mark.len()
+                                                                        {
+                                                                            let mut at = 0usize;
+                                                                            while at + mark.len()
+                                                                                <= seg.payload_len
+                                                                            {
+                                                                                let mut same =
+                                                                                    true;
+                                                                                for j in
+                                                                                    0..mark.len()
+                                                                                {
+                                                                                    if ptr::read_volatile(base.add(at + j)) != mark[j] {
+                                                                                        same = false;
+                                                                                    }
+                                                                                }
+                                                                                if same {
+                                                                                    mark_ok = true;
+                                                                                    break;
+                                                                                }
+                                                                                at += 1;
+                                                                            }
+                                                                        }
+                                                                        data_bytes +=
+                                                                            seg.payload_len
+                                                                                as u64;
+                                                                        expect_seq = expect_seq
+                                                                            .wrapping_add(
+                                                                                seg.payload_len
+                                                                                    as u32,
+                                                                            );
+                                                                    }
+                                                                    if fin_sent
+                                                                        && seg.payload_len == 0
+                                                                        && seg.flags & 0x10 != 0
+                                                                    {
+                                                                        // El servidor
+                                                                        // confirmo nuestro
+                                                                        // FIN: cierre activo
+                                                                        // verificado aunque
+                                                                        // su FIN no llegue
+                                                                        // por guestfwd.
+                                                                        cierre_ok = true;
+                                                                    }
+                                                                    if seg.flags & 0x01 != 0 {
+                                                                        fin_ok = true;
+                                                                        expect_seq = expect_seq
+                                                                            .wrapping_add(1);
+                                                                    }
+                                                                    // ACK de datos; si ya
+                                                                    // llego la marca y el
+                                                                    // servidor no cerro,
+                                                                    // cerramos nosotros con
+                                                                    // FIN+ACK y esperamos
+                                                                    // su FIN (cierre activo,
+                                                                    // como hace un cliente
+                                                                    // HTTP/1.0 de verdad).
+                                                                    let close_now =
+                                                                        mark_ok && !fin_ok
+                                                                            && !fin_sent;
+                                                                    let _ = tcp_send(
+                                                                        &tx, io, tx_idx,
+                                                                        &mac, &gateway_mac,
+                                                                        &src_ip,
+                                                                        expect_ack,
+                                                                        expect_seq,
+                                                                        if close_now {
+                                                                            0x11
+                                                                        } else {
+                                                                            0x10
+                                                                        },
+                                                                        &[],
+                                                                    );
+                                                                    tx_idx += 1;
+                                                                    if close_now {
+                                                                        fin_sent = true;
+                                                                        expect_ack += 1;
+                                                                        print("tcp fin+ack de cierre enviado tras la marca\n");
+                                                                    }
+                                                                }
+                                                            }
+                                                            if !fin_ok && !cierre_ok {
+                                                                net_repost(
+                                                                    &rx, io, 0, rx_idx,
+                                                                );
+                                                            }
+                                                        }
+                                                        None => break,
+                                                    }
+                                                }
+                                            }
+                                            print("tcp respuesta http: bytes datos ");
+                                            print_u64(data_bytes);
+                                            print(" marca ");
+                                            print(if mark_ok { "si" } else { "no" });
+                                            print(" cierre verificado ");
+                                            print(if fin_ok || cierre_ok {
+                                                "si"
+                                            } else {
+                                                "no"
+                                            });
+                                            print("\n");
+                                            tcp_ok = mark_ok && (fin_ok || cierre_ok) && data_bytes > 0;
+                                        }
+                                        if !tcp_ok {
+                                            print("red virtio-net: la conexion TCP no verifico, sin OK de etapa 10d\n");
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -3425,7 +3839,7 @@ unsafe fn report_net() {
         }
         let _ = tx_idx;
         if !dhcp_ok {
-            print("red virtio-net: el DORA DHCP no verifico, sin OK de etapa 10c\n");
+            print("red virtio-net: el DORA DHCP no verifico, sin OK de etapa 10d\n");
         }
     }
     // Reiniciar el dispositivo antes de devolver la memoria de
@@ -3441,6 +3855,9 @@ unsafe fn report_net() {
     }
     if dhcp_ok {
         serial_write("CHASEOS_RUST_DHCP_OK\n");
+    }
+    if tcp_ok {
+        serial_write("CHASEOS_RUST_TCP_OK\n");
     }
 }
 
@@ -3459,7 +3876,7 @@ unsafe fn report_init() {
     print("  reloj RTC + escaneo PCI ..... ok\n");
     print("  disco virtio-blk legacy ..... comando disco\n");
     print("  FAT12/16 solo lectura ....... comando fat\n");
-    print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP)\n");
+    print("  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP)\n");
     print("  agente Chase en Go .......... espera espacio de usuario\n");
     serial_write("CHASEOS_RUST_INIT_OK\n");
 }
@@ -3485,8 +3902,8 @@ unsafe fn run_tasks() {
 }
 
 unsafe fn report_drivers() {
-    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP (red)\n");
-    print("siguientes: TCP, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip\n");
+    print("drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 solo lectura (fat), virtio-net legacy ARP+ICMP+DHCP+TCP (red)\n");
+    print("siguientes: DNS, TLS, escritura FAT con diario, USB HID, NVMe/AHCI, Wi-Fi chip por chip\n");
     print("sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico\n");
 }
 
@@ -3586,7 +4003,7 @@ unsafe fn print_help() {
     print("  drivers   drivers propios y siguientes\n");
     print("  disco     disco virtio-blk: lee sector 0 por DMA\n");
     print("  fat       FAT12/16 solo lectura: raiz y HOLA.TXT\n");
-    print("  red       virtio-net: MAC, ARP, ping ICMP y DHCP DORA\n");
+    print("  red       virtio-net: MAC, ARP, ping ICMP, DHCP DORA y TCP HTTP\n");
     print("  tareas    planificador cooperativo\n");
     print("  gdt       GDT propia y selectores vivos\n");
     print("  paginacion tablas PML4/PDPT/PD propias y CR3 vivo\n");
@@ -3649,7 +4066,7 @@ unsafe fn execute(line: &[u8]) {
         report_disk();
     } else if eq(cmd, "fat") || eq(cmd, "archivos") {
         report_fat();
-    } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") {
+    } else if eq(cmd, "red") || eq(cmd, "net") || eq(cmd, "dhcp") || eq(cmd, "tcp") {
         report_net();
     } else if eq(cmd, "tareas") {
         run_tasks();
@@ -3694,9 +4111,9 @@ unsafe fn execute(line: &[u8]) {
         print(core::str::from_utf8_unchecked(arg));
         print("\n");
     } else if eq(cmd, "version") {
-        print("ChaseOS nucleo hibrido etapa 10c: Rust no_std, cero crates,\n");
+        print("ChaseOS nucleo hibrido etapa 10d: Rust no_std, cero crates,\n");
         print("paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo\n");
-        print("lectura, red virtio-net con ARP, ping ICMP y DHCP, sin Linux ni\n");
+        print("lectura, red virtio-net con ARP, ping ICMP, DHCP y TCP, sin Linux ni\n");
         print("Windows debajo. Chase init en terminal;\n");
         print("el agente Go vivira encima con espacio de usuario.\n");
     } else if eq(cmd, "quien") {
@@ -3819,7 +4236,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         let boot = (*system).boot_services;
         let con_out = (*system).con_out;
         RUNTIME_SERVICES = (*system).runtime_services;
-        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10c\n");
+        conout_write(con_out, "ChaseOS nucleo hibrido etapa 10d\n");
         conout_write(con_out, "Rust no_std, cero crates, Chase init.\n");
 
         // GOP antes de salir del firmware.
@@ -3944,7 +4361,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system: *mut SystemTable) -> E
         // remapeado; necesita el APIC vivo (LINT0 ExtINT + sti).
         keyboard_irq_init();
         fb_clear();
-        print("ChaseOS nucleo hibrido etapa 10c\n");
+        print("ChaseOS nucleo hibrido etapa 10d\n");
         print("Sin Linux ni Windows debajo: Rust habla con el hardware,\n");
         print("Chase es el init. Escribe ayuda y pulsa Enter.\n");
         report_memory();

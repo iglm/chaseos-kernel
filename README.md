@@ -11,7 +11,7 @@ con auxiliares según el equipo.
 
 ## Estado real, verificado en QEMU (2026-12-24)
 
-- Kernel Rust `no_std`, **cero crates**, binario EFI de **37.888
+- Kernel Rust `no_std`, **cero crates**, binario EFI de **41.472
   bytes** (SHA-256 en `evidencia/`).
 - Arranca por UEFI, llama `ExitBootServices` y desde ahí todo es
   propio: pantalla GOP con fuente propia, serial COM1, teclado
@@ -84,7 +84,22 @@ con auxiliares según el equipo.
   el Ack confirme la IP ofertada con máscara, puerta, DNS y
   arriendo. En QEMU: oferta y Ack de `10.0.2.15`, máscara
   `255.255.255.0`, puerta y servidor `10.0.2.2`, DNS
-  `10.0.2.3`, arriendo 86400 s. Sin TCP todavía y sin Wi-Fi.
+  `10.0.2.3`, arriendo 86400 s.
+- **Cliente TCP/IPv4 propio mínimo** (etapa 10d, M-410, mismo
+  comando `red` o `tcp`, marcador `CHASEOS_RUST_TCP_OK`): con
+  la IP del arriendo DHCP abre una conexión saliente a
+  `10.0.2.100:80` por la MAC del gateway aprendida por ARP
+  (SYN con seq `0x43485450`, SYN-ACK verificado en ack,
+  ACK+GET HTTP en un segmento, datos verificados en
+  seq/ack/checksums y cierre activo FIN+ACK confirmado por el
+  servidor, o FIN del servidor si llega). En QEMU la prueba
+  reenvía ese destino con `guestfwd` a un servidor HTTP local
+  determinista en `127.0.0.1:18080`, sin depender de internet:
+  el servidor recibió `GET / HTTP/1.0` del kernel y la
+  respuesta de 102 bytes trajo la marca
+  `CHASEOS-TCP-ETAPA10D`. Sin retransmisión, sin TLS y sin
+  Wi-Fi todavía; DNS quedó aplazado porque el UDP saliente
+  está bloqueado en la VM de prueba y no se pudo verificar.
 - **Paginación propia x86-64** (M-398, comando `paginacion`,
   marcador `CHASEOS_RUST_PAGING_OK`): tablas PML4/PDPT/PD con
   páginas de 2 MiB en identidad, 0..3 GiB de RAM cacheable,
@@ -117,7 +132,7 @@ con auxiliares según el equipo.
   re-firmarse con la clave confiable.
 - Prueba automática: `sh scripts/probar-qemu.sh` teclea comandos
   reales por serial y exige respuestas reales. Registro en
-  `evidencia/prueba-qemu-etapa10c-2026-12-24.log` (la prueba
+  `evidencia/prueba-qemu-etapa10d-2026-12-24.log` (la prueba
   inyecta teclas PS/2 reales por el monitor de QEMU:
   `sendkey a`, `sendkey backspace`, `sendkey shift`).
 
@@ -149,8 +164,8 @@ UEFI (desactivar arranque seguro si el equipo lo exige).
 Paginación identidad de anillo 0 todavía sin protección entre
 procesos ni NX, disco solo virtio-blk legacy en QEMU con FAT
 de solo lectura (sin escritura ni NVMe/AHCI), red solo
-virtio-net legacy con ARP, IPv4/ICMP y DHCP/UDP mínimo (sin
-TCP ni Wi-Fi todavía),
+virtio-net legacy con ARP, IPv4/ICMP, DHCP/UDP y cliente TCP
+mínimo de una conexión (sin DNS, sin TLS ni Wi-Fi todavía),
 sin procesos de usuario todavía: el binario Go de Chase
 aún no corre encima. ChaseOS Debian sigue siendo el producto
 usable hoy; este kernel crece por etapas verificadas hasta

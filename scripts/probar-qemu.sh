@@ -14,10 +14,11 @@ cp "$ROOT/kernel-rust/target/x86_64-unknown-uefi/release/chaseos-kernel.efi" \
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 [ -f "$CODE" ] || { echo "OVMF no encontrado (paquete ovmf)" >&2; exit 1; }
 TMP=$(mktemp -d)
-QPID=""; CPID=""
+QPID=""; CPID=""; SPID=""
 cleanup() {
   [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true
   [ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true
+  [ -n "$SPID" ] && kill "$SPID" 2>/dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -88,12 +89,44 @@ img[sector_cluster(3):sector_cluster(3) + len(leeme)] = leeme
 open(sys.argv[1], "wb").write(img)
 print("imagen FAT16 de prueba: datos en sector", datos_start, "HOLA.TXT", len(hola), "bytes clusters 2->5")
 PY
+# Etapa 10d (M-410): servidor HTTP local determinista para el
+# cliente TCP del kernel. QEMU reenvia con guestfwd el destino
+# 10.0.2.100:80 del huesped a 127.0.0.1:18080 de esta maquina:
+# sin internet, sin DNS y con la peticion guardada como prueba.
+python3 - "$TMP" <<'PYTCP' &
+import socket, sys
+tmp = sys.argv[1]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 18080))
+srv.listen(1)
+srv.settimeout(180)
+open(tmp + "/tcp.ready", "w").write("listo\n")
+conn, _ = srv.accept()
+conn.settimeout(60)
+data = b""
+while b"\r\n\r\n" not in data:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+open(tmp + "/tcp-request.log", "wb").write(data)
+body = b"CHASEOS-TCP-ETAPA10D hola desde el servidor local de la prueba\n"
+conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: " + str(len(body)).encode()
+             + b"\r\n\r\n" + body)
+conn.close()
+srv.close()
+PYTCP
+SPID=$!
+i=0
+while [ ! -f "$TMP/tcp.ready" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+[ -f "$TMP/tcp.ready" ] || { echo "FALLO: servidor TCP local no arranco" >&2; exit 1; }
 mkfifo "$TMP/ser.in" "$TMP/ser.out" "$TMP/mon.in" "$TMP/mon.out"
 qemu-system-x86_64 -machine q35 -m 256M \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$TMP/VARS.fd" \
   -drive file=fat:rw:"$ESP",format=raw,if=ide \
-  -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on \
+  -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:18080 -device virtio-net-pci,netdev=n0,disable-modern=on \
   -drive file="$TMP/disco.img",format=raw,if=none,id=disco0 \
   -device virtio-blk-pci,drive=disco0,disable-modern=on \
   -display none \
@@ -137,7 +170,7 @@ for expected in CHASEOS_RUST_EXIT_BOOT_OK CHASEOS_RUST_BOOT_OK \
     CHASEOS_RUST_TERMINAL_OK CHASEOS_RUST_INIT_OK CHASEOS_RUST_ALLOC_OK \
     CHASEOS_RUST_PCI_OK CHASEOS_RUST_RTC_OK CHASEOS_RUST_TASKS_OK \
     CHASEOS_RUST_GDT_OK CHASEOS_RUST_PAGING_OK CHASEOS_RUST_PS2_IRQ_OK CHASEOS_RUST_APIC_TIMER_OK CHASEOS_RUST_APIC_CALIB_OK CHASEOS_RUST_IDT_OK hola-chaseos-hibrido "dispositivos PCI" \
-    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
+    "CPU fabricante" "reloj RTC" "int3 atendida" "gdtr limite 39" "selectores cs=0x0008" "paginacion propia instalada" "paginacion x86-64 propia" "3-4 GiB MMIO PCD|PWT" "disco virtio-blk legacy pci" "capacidad MiB 16" "sector 0 leido por DMA" "CHASEOS-DISCO-ETAPA9" CHASEOS_RUST_VIRTIO_BLK_OK "fat16 solo lectura" "HOLA.TXT cluster 2 bytes 1500" "LEEME.TXT cluster 3" "contenido HOLA.TXT" "CHASEOS-FAT-ETAPA9B" "fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters" CHASEOS_RUST_FAT_OK "red virtio-net legacy pci" "mac 52:54:00:12:34:56" "arp enviado broadcast: quien tiene 10.0.2.2" "arp respuesta: 10.0.2.2 esta en" CHASEOS_RUST_VIRTIO_NET_OK "icmp echo enviado a 10.0.2.2" "icmp echo respuesta de 10.0.2.2" CHASEOS_RUST_ICMP_OK "dhcp discover broadcast udp 68->67" "dhcp oferta: ip 10.0.2.15" "dhcp request broadcast" "dhcp ack: ip 10.0.2.15 confirmada" CHASEOS_RUST_DHCP_OK "tcp syn a 10.0.2.100:80" "tcp syn-ack verificado" "tcp ack+get http enviado" "tcp respuesta http: bytes datos" "marca si cierre verificado si" CHASEOS_RUST_TCP_OK "teclado PS/2 por IRQ1 vector 41" "interrupciones de teclado contadas:" "ticks APIC" "vector 32 periodico" "ticks APIC por segundo RTC" "cuenta inicial calibrada para 1000 Hz" CHASEOS_RUST_EXCEPTION_OK "EXCEPCION CPU vector 6"; do
   grep -q "$expected" "$TMP/serial.log" || {
     echo "FALLO: no se vio: $expected" >&2; exit 1; }
 done
@@ -149,4 +182,7 @@ awk '/ticks APIC por segundo RTC:/{n++; v=$6} END{
   }
   print "segunda medicion tras calibrar: " v " ticks/s (meta 1000)"
 }' "$TMP/serial.log"
-echo "PRUEBA QEMU OK: nucleo hibrido etapa 10c"
+grep -q "GET / HTTP/1.0" "$TMP/tcp-request.log" || {
+  echo "FALLO: el servidor local no recibio el GET del kernel" >&2; exit 1; }
+echo "servidor TCP local recibio: $(head -n 1 "$TMP/tcp-request.log")"
+echo "PRUEBA QEMU OK: nucleo hibrido etapa 10d"

@@ -56,9 +56,15 @@ aplique, prueba en hardware real declarada como tal.
    UDP con pseudo-encabezado, xid y chaddr verificados,
    `CHASEOS_RUST_DHCP_OK`): en QEMU, IP 10.0.2.15, máscara
    255.255.255.0, puerta/servidor 10.0.2.2, DNS 10.0.2.3,
-   arriendo 86400 s. Falta: TCP (cosechar
-   smoltcp 0BSD con crédito o mínimo propio), IRQ de red,
-   e1000e/r8169 para hardware real y luego Wi-Fi chip por chip.
+   arriendo 86400 s. ✅ Etapa 10d (2026-12-24, M-410):
+   cliente TCP/IPv4 propio mínimo cero crates (SYN, SYN-ACK
+   verificado, ACK+GET HTTP, datos con marca y cierre activo
+   confirmado, `CHASEOS_RUST_TCP_OK`) contra 10.0.2.100:80
+   reenviado por guestfwd a un servidor local determinista de
+   la prueba (102 bytes de respuesta). Falta: DNS (UDP
+   saliente bloqueado en la VM de prueba, no verificado),
+   retransmisión/ventana, TLS, IRQ de red, e1000e/r8169 para
+   hardware real y luego Wi-Fi chip por chip.
 6. Procesos y llamadas al sistema mínimas; primer programa de
    usuario en Rust.
 7. Chase Go encima: primero init reducido compilado para nuestro
