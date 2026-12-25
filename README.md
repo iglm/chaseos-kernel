@@ -3006,3 +3006,60 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   de usuario; sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m567-aleatorio-2026-12-25.log`.
+
+- **Preparación de clone/hilos estilo Linux** (M-568,
+  marcador `CHASEOS_RUST_LINUX_HILOS_OK`, versión de la
+  ventanilla `0x000C0042`): octava pieza de la capa mínima
+  de llamadas Linux que el runtime Go espera, tras la pila
+  de M-548, la entrada `syscall` de M-549, el TLS de M-552,
+  el `mmap` anónimo de M-555, el `futex` de M-557, las
+  llamadas chicas de arranque de M-562 y el `getrandom` de
+  M-567. Son las tres llamadas que glibc y el runtime Go
+  hacen antes de crear hilos: `set_tid_address` (218)
+  guarda el puntero `clear_child_tid` por proceso (0
+  limpia; no nulo se valida entero, 4 bytes, o devuelve
+  -14 EFAULT sin guardar) y devuelve el tid, que es el pid
+  mientras no haya hilos, declarado; al salir por
+  `exit`/`exit_group` o por el cierre equivalente, el
+  núcleo escribe 0 en ese puntero si sigue válido, como
+  hace Linux, antes de desmontar la ventana del que sale,
+  y lo anuncia en el registro porque el programa que sale
+  no puede verlo. `set_robust_list` (273) exige `len`
+  exactamente 24, el tamaño de `robust_list_head` en Linux
+  x86-64, o devuelve -22 EINVAL; `head` 0 limpia y `head`
+  no nulo se valida entero (24 bytes) o devuelve -14
+  EFAULT sin guardar; guarda cabeza y longitud por
+  proceso. `get_robust_list` (274) acepta pid 0 o el
+  propio y devuelve lo guardado exacto (0/0 si nunca se
+  fijó lista, como espera glibc en la práctica); otro pid
+  devuelve -3 ESRCH porque no hay otros hilos ni procesos
+  de usuario visibles por esta vía, declarado; valida los
+  dos punteros de salida enteros antes de escribir ninguno,
+  así que uno malo da -14 sin tocar el bueno. La prueba es
+  `init-hilos/hilos.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `HILOS.ELF` de
+  14064 bytes, clusters 3400 a 3413, código 2136, datos
+  272, entrada 5014; desde anillo 3 verifica tid igual al
+  pid, lectura inicial 0/0, puntero malo -14 sin pisar el
+  bueno, `len` mala -22 y cabeza fuera -14 sin guardar
+  nada, cabeza buena con `len` 24 leída exacta con pid 0 y
+  con el pid propio, pid ajeno -3, puntero de salida malo
+  -14 con centinela intacto en los dos sentidos, limpieza
+  con cabeza 0 re-leída 0/0, `write(1)` vivo y sale 98 por
+  `exit_group` con 20 llamadas y cs puerta `0x0043`, con
+  AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 97/96/95/94/93/92/91/85/86/90 en
+  la misma corrida. Suite: 128 marcadores derivados, 127
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 987 ticks/s. Límites honestos: todavía
+  no hay `clone` ni hilos de verdad, así que el futex wake
+  de join no tiene esperantes que despertar y la lista
+  robusta se guarda sin recorrerse ni desbloquear futex
+  robustos al salir, porque no hay dueños que mueran,
+  todo declarado y sin fingir; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de verdad y una
+  arena mayor; un solo CPU de usuario; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m568-hilos-2026-12-25.log`.

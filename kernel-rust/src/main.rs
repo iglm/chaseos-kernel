@@ -2924,7 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0041 (etapa 12, revision 59:
+//   3 version: devuelve 0x000C0042 (etapa 12, revision 60:
+//     M-568 set_tid_address/set_robust_list/get_robust_list
+//     estilo Linux como preparacion de clone/hilos, sobre
 //     M-567 getrandom 318 estilo Linux sobre el servicio de
 //     entropia existente, sobre las llamadas chicas de
 //     arranque de M-562, el futex minimo de
@@ -3350,7 +3352,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0041;
+const SYSCALL_VERSION: u64 = 0x000C_0042;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3481,6 +3483,20 @@ static PROC_CPU_TICKS: [AtomicU64; PROC_SLOTS] =
 // proceso vuelve a 0, para que ningun programa herede el
 // bloque TLS de otro ni el nucleo corra con FS ajeno.
 static PROC_FS_BASE: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Preparacion de clone/hilos estilo Linux (M-568): puntero
+// clear_child_tid que deja set_tid_address (218) y cabeza
+// de la lista robusta que deja set_robust_list (273), por
+// proceso, con su longitud guardada (24 o 0). Todavia no
+// hay hilos: el tid es el pid, al salir se escribe 0 en
+// clear_child_tid como hace Linux pero no hay esperantes
+// futex que despertar ni lista robusta que recorrer,
+// declarado; eso llega con clone de verdad.
+static PROC_CLEAR_TID: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_ROBUST_HEAD: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_ROBUST_LEN: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
@@ -3779,8 +3795,47 @@ fn proc_register_state(state: u64) -> u64 {
     // registrar solo ocurre desde el nucleo, sin programa
     // corriendo, asi que limpiar el MSR aqui no pisa a nadie.
     PROC_FS_BASE[slot].store(0, Ordering::Relaxed);
+    // M-568: proceso nuevo nace sin clear_child_tid ni
+    // lista robusta; nada se hereda del hueco reciclado.
+    PROC_CLEAR_TID[slot].store(0, Ordering::Relaxed);
+    PROC_ROBUST_HEAD[slot].store(0, Ordering::Relaxed);
+    PROC_ROBUST_LEN[slot].store(0, Ordering::Relaxed);
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
+}
+
+// M-568: al terminar un proceso, si dejo puntero
+// clear_child_tid con set_tid_address y sigue entero
+// dentro de su rango, se escribe 0 en el, que es lo que
+// Linux hace para que quien espera en join lo vea. No hay
+// esperantes futex todavia (sin hilos), asi que no se
+// despierta a nadie y se declara en el anuncio; tampoco
+// se recorre la lista robusta ni se desbloquean futex
+// robustos, porque no hay duenos que mueran todavia. Se
+// llama desde el propio manejador de salida, antes de
+// cambiar de proceso o de volver al lanzador, cuando la
+// ventana del que sale todavia es la corriente; proc_finish
+// lo repite como red para salidas por excepcion y el
+// intercambio a 0 evita escribir dos veces.
+fn linux_clear_child_tid_on_exit(pid: u64) {
+    if pid == 0 {
+        return;
+    }
+    let slot = proc_slot(pid);
+    let ptr_tid = PROC_CLEAR_TID[slot].swap(0, Ordering::Relaxed);
+    PROC_ROBUST_HEAD[slot].store(0, Ordering::Relaxed);
+    PROC_ROBUST_LEN[slot].store(0, Ordering::Relaxed);
+    if ptr_tid == 0 {
+        return;
+    }
+    if user_buffer_ok(ptr_tid, 4) {
+        unsafe {
+            ptr::write_volatile(ptr_tid as *mut u32, 0);
+        }
+        unsafe { print("cargador: clear_child_tid escrito 0 al salir, sin esperantes futex todavia\n") };
+    } else {
+        unsafe { print("cargador: clear_child_tid ya no valido al salir, sin escribir\n") };
+    }
 }
 
 // Cierra el proceso corriente con su codigo de salida, venga
@@ -3788,6 +3843,10 @@ fn proc_register_state(state: u64) -> u64 {
 fn proc_finish(exit_code: u64) {
     let pid = CURRENT_PID.swap(0, Ordering::Relaxed);
     if pid != 0 {
+        // M-568: red para la salida por excepcion; si el
+        // manejador de salida ya escribio el 0, esto no
+        // hace nada porque el puntero quedo en 0.
+        linux_clear_child_tid_on_exit(pid);
         let slot = proc_slot(pid);
         PROC_EXIT[slot].store(exit_code, Ordering::Relaxed);
         PROC_STATE[slot].store(2, Ordering::Relaxed);
@@ -4331,6 +4390,14 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
         // lanzador; el lanzador solo vuelve cuando no queda
         // ninguno listo.
         4 => {
+            if caller_cs & 3 == 3 {
+                // M-568: escribir el 0 de clear_child_tid
+                // antes de cambiar de proceso, con la
+                // ventana del que sale todavia corriente.
+                linux_clear_child_tid_on_exit(
+                    CURRENT_PID.load(Ordering::Relaxed),
+                );
+            }
             if caller_cs & 3 == 3 && SCHED_ACTIVE.load(Ordering::Relaxed) {
                 let pid = CURRENT_PID.load(Ordering::Relaxed);
                 // sched_switch_to_ready necesita el pid
@@ -5791,6 +5858,97 @@ unsafe fn linux_getrandom(buf: u64, len: u64, flags: u64) -> u64 {
     n
 }
 
+// ---------------- preparacion de clone/hilos (M-568) ----------------
+// Octava pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el
+// TLS de M-552, el mmap de M-555, el futex de M-557, las
+// llamadas chicas de M-562 y getrandom de M-567: las tres
+// llamadas que glibc y el runtime Go hacen antes de crear
+// hilos, set_tid_address (218), set_robust_list (273) y
+// get_robust_list (274). Sin fingir hilos todavia:
+//   set_tid_address guarda el puntero clear_child_tid por
+//     proceso (0 limpia; no nulo se valida entero, 4 bytes,
+//     con user_buffer_ok o -14 EFAULT sin guardar) y
+//     devuelve el tid, que es el pid mientras no haya
+//     hilos, declarado. Al salir (exit/exit_group y el
+//     cierre equivalente de int 0x80 o por excepcion) el
+//     nucleo escribe 0 en ese puntero si sigue valido,
+//     como Linux, antes de desmontar la ventana del que
+//     sale; el futex wake de join no tiene esperantes
+//     todavia y no se inventa cola, declarado.
+//   set_robust_list exige len exactamente 24, el tamano de
+//     robust_list_head en Linux x86-64 (next, futex_offset,
+//     list_op_pending), o -22 EINVAL; head 0 limpia; head
+//     no nulo se valida entero (24 bytes) o -14 EFAULT sin
+//     guardar; guarda head y len por proceso y devuelve 0.
+//     Al salir NO se recorre la lista ni se desbloquean
+//     futex robustos: sin hilos no hay duenos que mueran,
+//     declarado, no fingido.
+//   get_robust_list acepta pid 0 o el propio; otro pid
+//     devuelve -3 ESRCH porque no hay otros hilos ni
+//     procesos de usuario visibles por esta via, declarado.
+//     Valida head_ptr (8 bytes) y len_ptr (8 bytes) enteros
+//     antes de escribir ninguno: si alguno falla, -14
+//     EFAULT sin tocar el otro. Escribe lo guardado; si
+//     nunca se fijo lista, head 0 y len 0, que es lo que
+//     glibc espera en la practica, declarado.
+unsafe fn linux_set_tid_address(tidptr: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if tidptr != 0 && !user_buffer_ok(tidptr, 4) {
+        return (-14i64) as u64; // -EFAULT: sin guardar
+    }
+    if pid != 0 {
+        PROC_CLEAR_TID[proc_slot(pid)]
+            .store(tidptr, Ordering::Relaxed);
+    }
+    pid
+}
+
+unsafe fn linux_set_robust_list(head: u64, len: u64) -> u64 {
+    if len != 24 {
+        return (-22i64) as u64; // -EINVAL: len no es 24
+    }
+    if head != 0 && !user_buffer_ok(head, 24) {
+        return (-14i64) as u64; // -EFAULT: sin guardar
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid != 0 {
+        let slot = proc_slot(pid);
+        PROC_ROBUST_HEAD[slot].store(head, Ordering::Relaxed);
+        PROC_ROBUST_LEN[slot].store(
+            if head == 0 { 0 } else { 24 },
+            Ordering::Relaxed,
+        );
+    }
+    0
+}
+
+unsafe fn linux_get_robust_list(
+    pid_pedido: u64,
+    head_ptr: u64,
+    len_ptr: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid_pedido != 0 && pid_pedido != pid {
+        return (-3i64) as u64; // -ESRCH: no hay otro visible
+    }
+    if !user_buffer_ok(head_ptr, 8) || !user_buffer_ok(len_ptr, 8) {
+        return (-14i64) as u64; // -EFAULT: sin escribir ninguno
+    }
+    let (head, len) = if pid != 0 {
+        let slot = proc_slot(pid);
+        (
+            PROC_ROBUST_HEAD[slot].load(Ordering::Relaxed),
+            PROC_ROBUST_LEN[slot].load(Ordering::Relaxed),
+        )
+    } else {
+        (0, 0)
+    };
+    ptr::write_volatile(head_ptr as *mut u64, head);
+    ptr::write_volatile(len_ptr as *mut u64, len);
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -5896,6 +6054,21 @@ extern "C" fn chase_linux_syscall_handler(
             // entropia existente, tope 256 declarado (M-567).
             linux_getrandom(arg1, arg2, arg3)
         },
+        218 => unsafe {
+            // set_tid_address(tidptr): guarda clear_child_tid
+            // por proceso y devuelve el tid = pid (M-568).
+            linux_set_tid_address(arg1)
+        },
+        273 => unsafe {
+            // set_robust_list(head, len): len 24 exacto,
+            // head validado entero, guardado por proceso.
+            linux_set_robust_list(arg1, arg2)
+        },
+        274 => unsafe {
+            // get_robust_list(pid, head_ptr, len_ptr): solo
+            // pid 0 o el propio; otro -3 ESRCH declarado.
+            linux_get_robust_list(arg1, arg2, arg3)
+        },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
             // haya hilos (declarado, M-562).
@@ -5943,6 +6116,12 @@ extern "C" fn chase_linux_syscall_handler(
             // exit / exit_group(codigo): mismo cierre que la
             // llamada 4 de int 0x80; el tronco restaura al
             // lanzador (o cambia al siguiente listo).
+            // M-568: primero el 0 de clear_child_tid, con la
+            // ventana del que sale todavia corriente y antes
+            // de cualquier cambio de proceso.
+            linux_clear_child_tid_on_exit(
+                CURRENT_PID.load(Ordering::Relaxed),
+            );
             if SCHED_ACTIVE.load(Ordering::Relaxed) {
                 let pid = CURRENT_PID.load(Ordering::Relaxed);
                 let switched = unsafe { sched_switch_to_ready(false) };
@@ -6978,7 +7157,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0041",
+    "cmp rax, 0x000c0042",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16306,6 +16485,17 @@ unsafe fn report_loader() {
     // tocar el resto, longitud 0, -EFAULT/-EINVAL exactos y
     // sale 97 por exit_group.
     let aleatorio_elf = loader_run(b"AZAR.ELF");
+    // M-568: HILOS.ELF (init-hilos/hilos.c, -pie) verifica
+    // la preparacion de clone/hilos desde anillo 3:
+    // set_tid_address devuelve tid = pid, puntero malo -14
+    // sin pisar el bueno, set_robust_list con len mala -22
+    // y head fuera -14 sin guardar, head bueno con len 24,
+    // get_robust_list exacto para pid 0 y propio, -3 para
+    // pid ajeno, -14 con puntero malo sin tocar el bueno,
+    // limpieza con head 0 y sale 98 por exit_group; al
+    // salir el nucleo anuncia que escribio 0 en
+    // clear_child_tid.
+    let hilos_elf = loader_run(b"HILOS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16481,6 +16671,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_ALEATORIO_OK\n");
     } else {
         print("cargador: la verificacion getrandom Linux no paso, sin OK\n");
+    }
+    // M-568: el marcador hilos solo sale si HILOS.ELF salio
+    // 98 (set_tid_address/set_robust_list/get_robust_list
+    // verificados en anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if hilos_elf == Ok(98) && alive_version == SYSCALL_VERSION {
+        print("cargador: hilos Linux preparacion clone verificada, sin hilos de verdad todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_HILOS_OK\n");
+    } else {
+        print("cargador: la verificacion hilos Linux no paso, sin OK\n");
     }
 }
 

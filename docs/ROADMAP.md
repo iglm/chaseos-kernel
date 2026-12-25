@@ -1794,6 +1794,45 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bp. ✅ M-568 preparación de clone/hilos estilo Linux
+   (2026-12-25): octava pieza de la capa mínima Linux para
+   el runtime Go, tras la pila de M-548, la entrada syscall
+   de M-549, el TLS de M-552, el mmap de M-555, el futex de
+   M-557, las llamadas chicas de M-562 y getrandom de
+   M-567. set_tid_address (218) guarda clear_child_tid por
+   proceso (0 limpia, no nulo validado entero 4 bytes o
+   -14 EFAULT sin guardar) y devuelve el tid, igual al pid
+   sin hilos todavía, declarado; al salir el núcleo escribe
+   0 en el puntero bueno antes de desmontar la ventana y lo
+   anuncia en el registro, sin esperantes futex que
+   despertar todavía. set_robust_list (273) exige len 24
+   exacto (robust_list_head x86-64) o -22 EINVAL, head 0
+   limpia, head no nulo validado entero o -14 sin guardar,
+   y guarda cabeza y longitud por proceso.
+   get_robust_list (274) acepta pid 0 o el propio y
+   devuelve lo guardado exacto (0/0 si nunca se fijó),
+   pid ajeno -3 ESRCH declarado sin otros visibles, y
+   puntero de salida malo -14 sin tocar el bueno.
+   HILOS.ELF (init-hilos/hilos.c, -pie, 14064 bytes,
+   clusters 3400 a 3413) verifica todo eso en anillo 3 con
+   códigos de fallo 205 a 221 y sale 98 por exit_group, 20
+   llamadas, cs puerta 0x0043; AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos 97/96/95/94/
+   93/92/91/85/86/90. Marcador CHASEOS_RUST_LINUX_HILOS_OK,
+   versión 0x000C0042. Suite: 128 derivados, 127 exigibles,
+   1 exento ath9k, 987 ticks/s. Límites: sin clone ni hilos
+   de verdad todavía, sin esperantes futex y sin recorrer
+   la lista robusta ni desbloquear futex robustos al salir
+   porque no hay dueños que mueran, declarado; arena mmap
+   acotada tras la imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor, un solo CPU de usuario;
+   sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m568-hilos-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
