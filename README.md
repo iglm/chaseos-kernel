@@ -2864,3 +2864,50 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   solo CPU de usuario; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m555-mmap-2026-12-25.log`.
+
+- **`futex` mínimo estilo Linux** (M-557, marcador
+  `CHASEOS_RUST_LINUX_FUTEX_OK`, versión de la ventanilla
+  `0x000C003F`): quinta pieza de la capa mínima de llamadas
+  Linux que el runtime Go espera, tras la pila de M-548, la
+  entrada `syscall` de M-549, el TLS de M-552 y el `mmap`
+  anónimo de M-555. El kernel atiende `futex` (202)
+  `FUTEX_WAIT`/`FUTEX_WAKE` con `FUTEX_PRIVATE_FLAG`
+  tolerado sobre palabras de 32 bits en la imagen cargada o
+  en la arena `mmap`. Como todavía no hay hilos (`clone`) ni
+  cola de esperantes —corre un solo programa a la vez—, la
+  semántica honesta es la que Linux permite: `WAIT` con el
+  valor distinto del esperado devuelve -11 EAGAIN sin
+  dormir; con el valor igual y plazo cero devuelve -110
+  ETIMEDOUT; con el valor igual y plazo vivo o ausente
+  devuelve 0 de inmediato como despertar espurio legal,
+  declarado, sin bloquear de verdad; y `WAKE` devuelve 0
+  porque nadie espera todavía. Lo que sí se verifica sin
+  fingir: dirección desalineada a 4 devuelve -22 EINVAL,
+  fuera del rango de usuario -14 EFAULT, el plazo se valida
+  entero (16 bytes en rango, `sec >= 0`, `0 <= nsec < 1e9`;
+  fuera: -14/-22), una operación desconocida devuelve -38
+  ENOSYS y cualquier bit fuera de comando/PRIVATE (incluido
+  `CLOCK_REALTIME` en `WAIT`) devuelve -22, declarado; sin
+  `WAIT_BITSET`/`WAKE_BITSET`/`REQUEUE` todavía. La prueba
+  es `init-futex/futex.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: 14240 bytes,
+  clusters 3100 a 3113, código 1868, datos 304, entrada
+  4802; desde anillo 3 verifica EAGAIN, despertar espurio,
+  ETIMEDOUT, plazo de 1 s sin esperarlo, los casos malos
+  con su -errno exacto, WAKE 0 sin esperantes, la misma
+  semántica sobre una palabra en la arena `mmap` y sale 95
+  por `exit_group` con 23 llamadas y cs puerta `0x0043`,
+  con MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 94/93/92/91/85/86/90 en la misma corrida. Suite:
+  125 marcadores derivados, 124 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 980
+  ticks/s. Límites honestos: `WAIT` nunca bloquea de verdad
+  hasta que haya hilos que cambien el valor y llamen
+  `WAKE` —un programa que espere un cambio que nadie puede
+  hacer girará en despertares espurios en vez de dormir,
+  correcto pero gasta CPU, declarado—, la arena `mmap`
+  sigue acotada a lo que sobre de la ventana de 511 páginas
+  tras la imagen, el runtime Go todavía no corre encima;
+  un solo CPU de usuario; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m557-futex-2026-12-25.log`.

@@ -2924,12 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003E (etapa 12, revision 56:
-//     M-555 mmap anonimo estilo Linux (mmap/mprotect/munmap
-//     sobre la arena de la ventana de usuario, tronco
-//     syscall de seis argumentos), sobre el TLS de M-552,
-//     la entrada syscall de M-549 y la pila Linux de
-//     M-548).
+//   3 version: devuelve 0x000C003F (etapa 12, revision 57:
+//     M-557 futex minimo estilo Linux (202 WAIT/WAKE con
+//     despertar espurio legal declarado, sin hilos todavia),
+//     sobre el mmap anonimo de M-555, el TLS de M-552, la
+//     entrada syscall de M-549 y la pila Linux de M-548).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3350,7 +3349,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003E;
+const SYSCALL_VERSION: u64 = 0x000C_003F;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5156,6 +5155,9 @@ extern "C" {
 //     paginas libres de la ventana de usuario tras la
 //     imagen y la pila (ver la seccion mmap abajo);
 //     10 mprotect y 11 munmap sobre esa misma arena.
+//   202 futex (M-557): WAIT/WAKE minimo (ver la seccion
+//     futex abajo), con despertar espurio legal declarado
+//     porque todavia no hay hilos ni cola de esperantes.
 //   otro numero: -38 ENOSYS, sin tumbar el programa.
 // Mecanismo: MSR STAR (nucleo 0x08/0x10, usuario base 0x30
 // para que sysret entregue SS 0x3B y CS 0x43 del par nuevo
@@ -5177,7 +5179,7 @@ extern "C" {
 // nucleo, nunca por sysret, que dejaria al nucleo en
 // anillo 3. Limites honestos: un solo CPU de usuario (los AP
 // no ejecutan programas ni tienen la entrada armada), sin
-// futex todavia y el runtime Go aun no corre.
+// hilos todavia y el runtime Go aun no corre.
 #[repr(C)]
 struct LinuxPerCpu {
     kernel_rsp: u64, // gs:[0]: tope de pila de nucleo al entrar
@@ -5300,8 +5302,7 @@ unsafe fn linux_syscall_init() {
 // lo que sobre de la ventana (pedir mas devuelve -12
 // ENOMEM) y munmap/mprotect exigen rango entero asignado
 // (munmap sobre liberado -22, mprotect sobre liberado
-// -12, mas estrictos que Linux y declarado). Sin futex
-// todavia: el runtime Go aun no corre.
+// -12, mas estrictos que Linux y declarado).
 static MMAP_ARENA_BASE: AtomicU64 = AtomicU64::new(0);
 static MMAP_ARENA_PAGES: AtomicU64 = AtomicU64::new(0);
 // Nibble por pagina de arena: 511 paginas en 32 u64.
@@ -5528,6 +5529,99 @@ unsafe fn linux_munmap(addr: u64, len: u64) -> u64 {
     0
 }
 
+// ---------------- futex minimo estilo Linux (M-557) ----------------
+// Quinta pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el
+// TLS de M-552 y el mmap de M-555: el runtime duerme y
+// despierta sus hilos con futex (202) FUTEX_WAIT_PRIVATE /
+// FUTEX_WAKE_PRIVATE sobre palabras de 32 bits. Todavia no
+// hay hilos (clone) ni cola de esperantes en este kernel:
+// corre un solo programa a la vez, asi que no existe quien
+// despierte a un esperante ni a quien despertar. La
+// semantica honesta y legal en Linux es el despertar
+// espurio: WAIT con el valor igual devuelve 0 de inmediato
+// sin bloquear (Linux permite despertares espurios y quien
+// llama debe re-verificar el valor, que es justo lo que
+// hace el runtime Go), y WAKE devuelve 0 porque nadie
+// espera. Lo que si se verifica de verdad, sin fingir:
+//   WAIT (0, con PRIVATE 128 tolerado): direccion
+//     desalineada a 4 devuelve -22 EINVAL y fuera del rango
+//     de usuario (imagen o arena mmap legible) -14 EFAULT;
+//     plazo no nulo se valida entero (16 bytes en rango,
+//     sec >= 0, 0 <= nsec < 1e9; fuera: -14 / -22); valor
+//     distinto del esperado devuelve -11 EAGAIN sin dormir;
+//     valor igual con plazo cero devuelve -110 ETIMEDOUT;
+//     valor igual con plazo mayor o sin plazo devuelve 0
+//     espurio declarado, sin esperar el plazo.
+//   WAKE (1, PRIVATE tolerado): misma validacion de
+//     direccion (-22 desalineada, -14 fuera de rango) y
+//     devuelve 0 esperantes despertados, siempre, porque
+//     no hay cola todavia; el numero pedido no importa.
+//   Operacion desconocida (cmd fuera de 0/1) devuelve -38
+//     ENOSYS y cualquier bit fuera de cmd/PRIVATE (incluido
+//     CLOCK_REALTIME en WAIT, que Linux solo acepta en
+//     WAIT_BITSET) devuelve -22, declarado. Sin
+//     WAIT_BITSET/WAKE_BITSET/REQUEUE todavia.
+// Limites honestos: WAIT nunca bloquea de verdad hasta que
+// haya hilos que puedan cambiar el valor y llamar WAKE;
+// un programa que espere un cambio que nadie puede hacer
+// girara en despertares espurios en vez de dormir, que es
+// correcto pero gasta CPU, declarado. El runtime Go aun
+// no corre: le faltan clone/hilos y mas llamadas.
+unsafe fn linux_futex(
+    uaddr: u64,
+    op: u64,
+    val: u64,
+    timeout: u64,
+) -> u64 {
+    // Bits fuera de cmd (0..127, mascara de Linux) y
+    // PRIVATE (128): -EINVAL declarado, CLOCK_REALTIME
+    // (256) incluido; el cmd en si se juzga despues.
+    if op & !0xFF != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let cmd = op & 0x7F;
+    if cmd != 0 && cmd != 1 {
+        return (-38i64) as u64; // -ENOSYS: operacion no ofrecida
+    }
+    if uaddr % 4 != 0 {
+        return (-22i64) as u64; // -EINVAL: desalineada a 4
+    }
+    if !user_buffer_ok(uaddr, 4) {
+        return (-14i64) as u64; // -EFAULT: fuera del rango propio
+    }
+    if cmd == 1 {
+        // WAKE: nadie espera todavia, cero despertados.
+        return 0;
+    }
+    // WAIT: el plazo, si viene, se valida entero antes de
+    // mirar el valor (declarado): 16 bytes en rango, sec no
+    // negativo y nsec en [0, 1e9).
+    let mut plazo_cero = false;
+    if timeout != 0 {
+        if !user_buffer_ok(timeout, 16) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let sec = ptr::read_volatile(timeout as *const i64);
+        let nsec = ptr::read_volatile((timeout + 8) as *const i64);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return (-22i64) as u64; // -EINVAL: plazo imposible
+        }
+        plazo_cero = sec == 0 && nsec == 0;
+    }
+    let actual = ptr::read_volatile(uaddr as *const u32);
+    if actual != val as u32 {
+        return (-11i64) as u64; // -EAGAIN: el valor ya cambio
+    }
+    if plazo_cero {
+        return (-110i64) as u64; // -ETIMEDOUT: plazo vencido
+    }
+    // Valor igual y plazo vivo o ausente: despertar espurio
+    // legal declarado, sin bloqueo real porque no hay hilos
+    // que puedan cambiar el valor ni llamar WAKE.
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -5589,6 +5683,11 @@ extern "C" fn chase_linux_syscall_handler(
         11 => unsafe {
             // munmap(addr, len) sobre la arena.
             linux_munmap(arg1, arg2)
+        },
+        202 => unsafe {
+            // futex(uaddr, op, val, plazo): WAIT/WAKE minimo
+            // con despertar espurio legal declarado (M-557).
+            linux_futex(arg1, arg2, arg3, arg4)
         },
         158 => {
             // arch_prctl(codigo, direccion): TLS por FS.
@@ -6667,7 +6766,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003e",
+    "cmp rax, 0x000c003f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -15971,6 +16070,14 @@ unsafe fn report_loader() {
     // los casos malos, munmap parcial y sale 94 por
     // exit_group.
     let mmap_elf = loader_run(b"MMAP.ELF");
+    // M-557: FUTEX.ELF (init-futex/futex.c, -pie) verifica
+    // futex WAIT/WAKE minimo desde anillo 3: -EAGAIN con
+    // valor distinto, 0 espurio legal con valor igual,
+    // -ETIMEDOUT con plazo cero, -EFAULT/-EINVAL/-ENOSYS
+    // exactos en los casos malos, WAKE 0 sin esperantes, la
+    // misma semantica sobre una palabra en la arena mmap y
+    // sale 95 por exit_group.
+    let futex_elf = loader_run(b"FUTEX.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16117,6 +16224,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MMAP_OK\n");
     } else {
         print("cargador: la verificacion mmap Linux no paso, sin OK\n");
+    }
+    // M-557: el marcador futex solo sale si FUTEX.ELF salio
+    // 95 (WAIT/WAKE minimo verificado en anillo 3, con
+    // despertar espurio legal declarado sin hilos todavia)
+    // y el nucleo sigue vivo en la version nueva.
+    if futex_elf == Ok(95) && alive_version == SYSCALL_VERSION {
+        print("cargador: futex Linux WAIT/WAKE minimo verificado, despertar espurio legal sin hilos todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_FUTEX_OK\n");
+    } else {
+        print("cargador: la verificacion futex Linux no paso, sin OK\n");
     }
 }
 

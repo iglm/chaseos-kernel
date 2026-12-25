@@ -1680,6 +1680,44 @@ aplique, prueba en hardware real declarada como tal.
    pieza verificable por corrida; WiFi chip por chip
    sigue esperando hardware real.
 
+6bm. ✅ M-557 futex minimo estilo Linux (2026-12-25):
+   quinta pieza de la capa minima Linux para el runtime
+   Go, tras la pila de M-548, la entrada syscall de
+   M-549, el TLS de M-552 y el mmap de M-555. futex
+   (202) WAIT/WAKE con PRIVATE tolerado sobre palabras
+   de 32 bits en la imagen o en la arena mmap. Sin
+   hilos (clone) ni cola de esperantes todavia, la
+   semantica honesta es la legal en Linux: WAIT valor
+   distinto -11 EAGAIN sin dormir, valor igual con
+   plazo cero -110 ETIMEDOUT, valor igual con plazo
+   vivo o ausente 0 espurio declarado sin bloquear de
+   verdad, WAKE 0 porque nadie espera. Verificado sin
+   fingir: desalineada -22, fuera de rango -14, plazo
+   validado entero (16 bytes, sec >= 0, nsec < 1e9;
+   -14/-22), operacion desconocida -38 ENOSYS, bits
+   fuera de comando/PRIVATE (CLOCK_REALTIME incluido)
+   -22 declarado; sin WAIT_BITSET/WAKE_BITSET/REQUEUE.
+   FUTEX.ELF (init-futex/futex.c, -pie, 14240 bytes,
+   clusters 3100 a 3113) verifica en anillo 3 EAGAIN,
+   espurio, ETIMEDOUT, plazo 1 s sin esperarlo, casos
+   malos con -errno exacto, WAKE 0, misma semantica en
+   la arena mmap y sale 95 por exit_group, 23 llamadas,
+   cs puerta 0x0043; MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_FUTEX_OK, version
+   0x000C003F. Suite: 125 derivados, 124 exigibles, 1
+   exento ath9k, 980 ticks/s. Limites: WAIT nunca
+   bloquea de verdad hasta que haya hilos (girar en
+   espurios gasta CPU, declarado), arena mmap acotada
+   tras la imagen, el runtime Go todavia no corre, un
+   solo CPU de usuario; sin WiFi real todavia.
+   Evidencia evidencia/prueba-qemu-m557-futex-2026-12-25.log.
+   Siguiente paso: llamadas chicas que el runtime Go
+   pide al arrancar (sched_yield 24, nanosleep 35,
+   clock_gettime 228, gettid 186) o clone/hilos de
+   verdad, una pieza verificable por corrida; WiFi
+   chip por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
