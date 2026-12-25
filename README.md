@@ -1240,6 +1240,23 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   línea todavía no; sin hubs, sin WiFi real todavía.
   Evidencia
   `evidencia/prueba-qemu-m483-usb-mouse-select-2026-12-24.log`.
+- **Pegar el portapapeles en la línea con Ctrl-V** (M-485,
+  marcador `CHASEOS_RUST_USB_MOUSE_PASTE_OK`): Ctrl-V en la
+  terminal (también desde el teclado USB HID, que traduce
+  Ctrl+V a 0x16) inserta el portapapeles del kernel en el
+  cursor, solo imprimibles, acotado al tope de la línea de
+  128 bytes y declarando si truncó; pegar no ejecuta nada
+  (no es Enter) y `usb` informa pegados y último tamaño.
+  En QEMU, tras copiar 113 bytes con el arrastre, Ctrl-V
+  insertó `113 de 113, truncado no, pegados 1, linea bytes
+  113` y la línea pegada se vio tras el prompt; luego
+  Ctrl-U la limpió. Suite: 88 marcadores derivados, 87
+  exigibles en QEMU y 1 exento ath9k, sin ensanche de
+  calibración (segunda medición 1007 ticks/s). Límites
+  honestos: la línea sigue topada a 128 bytes (un
+  portapapeles de 512 se trunca declarado), sin hubs, sin
+  WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m485-usb-mouse-paste-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

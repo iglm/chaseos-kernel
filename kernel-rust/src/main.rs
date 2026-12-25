@@ -1310,6 +1310,10 @@ static mut CLIP_BUF: [u8; CLIP_MAX] = [0; CLIP_MAX];
 static mut CLIP_LEN: usize = 0;
 static mut CLIP_COPIES: u64 = 0;
 static mut CLIP_MARKER_SENT: bool = false;
+// M-485: pegar el portapapeles en la linea con Ctrl-V.
+static mut CLIP_PASTES: u64 = 0;
+static mut CLIP_LAST_PASTED: usize = 0;
+static mut CLIP_PASTE_MARKER_SENT: bool = false;
 
 // Raiz cuadrada entera (Newton) para la distancia del arrastre
 // sin flotantes en el nucleo.
@@ -16968,6 +16972,15 @@ unsafe fn report_usb() {
         if CLIP_COPIES > 0 && CLIP_LEN >= 9 {
             serial_write("CHASEOS_RUST_USB_MOUSE_SELECT_OK\n");
         }
+        // M-485: pegados del portapapeles con Ctrl-V.
+        print("usb raton pegado consola: pegados ");
+        print_u64(CLIP_PASTES);
+        print(", ultimo pegado bytes ");
+        print_u64(CLIP_LAST_PASTED as u64);
+        print(", tope linea bytes 128\n");
+        if CLIP_PASTES > 0 && CLIP_LAST_PASTED >= 9 {
+            serial_write("CHASEOS_RUST_USB_MOUSE_PASTE_OK\n");
+        }
         // M-468: desconexion en caliente del teclado
         // verificada solo con informes nuevos del raton tras
         // retirarlo, raton activo y cursor visible releyendo
@@ -18622,7 +18635,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
     print("  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]\n");
-    print("  portapapeles texto copiado al arrastrar el raton USB sobre la consola\n");
+    print("  portapapeles texto copiado al arrastrar el raton USB sobre la consola (Ctrl-V lo pega en la linea)\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -19257,6 +19270,46 @@ unsafe fn shell() -> ! {
                     recalled = false;
                     redraw!();
                 }
+            }
+            0x16 => {                                    // Ctrl-V pegar
+                // M-485: insertar el portapapeles en el cursor,
+                // solo imprimibles, acotado al tope de la linea
+                // (128); si no cabe entero se declara truncado.
+                // No ejecuta nada: pegar no es Enter.
+                let room = line.len() - len;
+                let want = CLIP_LEN;
+                let n = core::cmp::min(room, want);
+                if n > 0 {
+                    line.copy_within(pos..len, pos + n);
+                    let mut i = 0;
+                    while i < n {
+                        let ch = CLIP_BUF[i];
+                        line[pos + i] =
+                            if (32..127).contains(&ch) { ch } else { b' ' };
+                        i += 1;
+                    }
+                    len += n;
+                    pos += n;
+                    recalled = false;
+                    CLIP_PASTES += 1;
+                    CLIP_LAST_PASTED = n;
+                }
+                print("\npegado portapapeles: bytes insertados ");
+                print_u64(n as u64);
+                print(" de ");
+                print_u64(want as u64);
+                print(", truncado ");
+                print(if n < want { "si" } else { "no" });
+                print(", pegados ");
+                print_u64(CLIP_PASTES);
+                print(", linea bytes ");
+                print_u64(len as u64);
+                print("\n");
+                if n >= 9 && !CLIP_PASTE_MARKER_SENT {
+                    CLIP_PASTE_MARKER_SENT = true;
+                    serial_write("CHASEOS_RUST_USB_MOUSE_PASTE_OK\n");
+                }
+                redraw!();
             }
             0x0b => { len = pos; redraw!(); }            // Ctrl-K
             0x15 => { len = 0; pos = 0; nav = None; recalled = false; redraw!(); } // Ctrl-U

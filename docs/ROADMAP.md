@@ -610,6 +610,17 @@ aplique, prueba en hardware real declarada como tal.
    (1039 ticks/s). Límites: copiar sí, pegar todavía no,
    sin hubs, sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m483-usb-mouse-select-2026-12-24.log`.
+6aa. ✅ M-485 pegar el portapapeles en la línea con Ctrl-V
+   (2026-12-24): inserción en el cursor, solo imprimibles,
+   tope de línea 128 bytes con truncado declarado, pegar
+   no ejecuta; contadores en `usb`. En QEMU: 113 de 113
+   bytes insertados, truncado no, 1 pegado, línea visible
+   tras el prompt y limpia con Ctrl-U. Marcador
+   `CHASEOS_RUST_USB_MOUSE_PASTE_OK`. Suite: 88 derivados,
+   87 exigibles, 1 exento ath9k, sin ensanche
+   (1007 ticks/s). Límites: línea topada a 128 bytes, sin
+   hubs, sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m485-usb-mouse-paste-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
