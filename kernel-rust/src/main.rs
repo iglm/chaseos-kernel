@@ -2912,10 +2912,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0038 (etapa 12, revision 50:
-//     M-537 ventana de usuario de 1 MiB, 256 paginas, con
-//     techos del cargador para acercar el init Go, sobre
-//     la ventana de 32 paginas de M-535).
+//   3 version: devuelve 0x000C0039 (etapa 12, revision 51:
+//     M-538 ventana de usuario de 511 paginas, casi 2 MiB,
+//     con techos del cargador para la imagen Go completa,
+//     sobre la ventana de 1 MiB de M-537).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3336,7 +3336,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0038;
+const SYSCALL_VERSION: u64 = 0x000C_0039;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5934,21 +5934,20 @@ unsafe fn report_syscall() {
 // se reservan 12288 bytes alineados a 4096 y la base util se
 // alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
-// M-537: ventana de usuario de 256 paginas (1 MiB), el
-// salto de MiB que M-535 declaro como siguiente paso para
-// acercar el init Go de verdad (binario completo medido
-// 1355928 bytes, imagen ~1,76 MiB: todavia no cabe entero,
-// pero un init reducido ya tiene sitio de sobra). La base
-// util se alinea a 2 MiB en ejecucion, no a 8192 como desde
-// M-421: asi las 256 hojas caen siempre en la primera mitad
-// de la tabla partida de la pagina de 2 MiB (code_index 0) y
-// la vecina sigue dentro de la tabla; con alineacion menor
-// la ventana podria cruzar el borde de la tabla segun donde
-// el enlazador dejara la reserva. La reserva es de 3 MiB:
-// hasta 2 MiB de holgura de alineacion mas el MiB util. Es
-// BSS: solo se tocan las paginas del programa cargado.
-const USER_WINDOW_PAGES: usize = 256;
-const USER_PAGES_RESERVE: usize = 3145728;
+// M-538: ventana de usuario de 511 paginas (2093056 bytes,
+// casi 2 MiB), el mapa que M-537 declaro como siguiente
+// paso para que la imagen Go completa (~1,76 MiB medidos)
+// ya tenga sitio entero en la ventana. La base util se
+// alinea a 2 MiB en ejecucion (M-537): las 511 hojas ocupan
+// casi toda la tabla partida de la pagina de 2 MiB
+// (code_index 0) y la hoja 511, la vecina, sigue dentro de
+// la tabla como supervisor verificable; una ventana de 512
+// no dejaria vecina que verificar. La reserva es de 4 MiB:
+// hasta 2 MiB de holgura de alineacion mas casi 2 MiB
+// utiles. Es BSS: solo se tocan las paginas del programa
+// cargado.
+const USER_WINDOW_PAGES: usize = 511;
+const USER_PAGES_RESERVE: usize = 4194304;
 #[repr(C, align(4096))]
 struct UserPages([u8; USER_PAGES_RESERVE]);
 static mut USER_PAGES: UserPages = UserPages([0; USER_PAGES_RESERVE]);
@@ -5986,7 +5985,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0038",
+    "cmp rax, 0x000c0039",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7279,16 +7278,15 @@ unsafe fn prepare_user_pages_inner(
     data_copy_len: usize,
     data_len: usize,
 ) -> Option<(u64, bool, bool, bool, u64)> {
-    // M-526 multipagina, ventana de MiB en M-537: codigo
-    // 1..=524288 bytes (hasta 128 paginas RX) y datos
-    // 0..=523776 (hasta 128 paginas RW+NX con los 512 bytes
+    // M-526 multipagina, ventana casi 2 MiB en M-538: codigo
+    // 1..=1048576 bytes (hasta 256 paginas RX) y datos
+    // 0..=1048064 (hasta 255 paginas RW+NX con los 512 bytes
     // de pila garantizados tras los datos), con un maximo de
-    // 256 paginas de usuario en total. El binario Go completo
-    // (1355928 bytes medidos el 2026-12-25, imagen ~1,76 MiB)
-    // todavia no cabe entero: falta el mapa por proceso con
-    // varias paginas grandes o un init Go reducido contra
-    // esta ventana, declarado sin prometer.
-    if code.is_null() || code_len == 0 || code_len > 524288 || data_len > 523776
+    // 511 paginas de usuario en total. La imagen Go completa
+    // (~1,76 MiB medidos el 2026-12-25) ya cabe entera en la
+    // ventana; compilarla para esta ABI es el siguiente paso,
+    // declarado sin prometer que ya corra.
+    if code.is_null() || code_len == 0 || code_len > 1048576 || data_len > 1048064
         || code_copy_len > code_len || data_copy_len > data_len
     {
         return None;
@@ -7318,7 +7316,7 @@ unsafe fn prepare_user_pages_inner(
 
 // M-533: plan generico de paginas de usuario. Cada copia es
 // (fuente, desplazamiento destino en la ventana, bytes) y
-// cada pagina de la ventana de 256 declara su clase: 0
+// cada pagina de la ventana de 511 declara su clase: 0
 // supervisor, 1 RX de usuario, 2 RW+NX de usuario. Lo usan
 // el camino codigo/datos de siempre y el cargador ELF64 de
 // herramienta real, que conserva la distribucion relativa
@@ -7363,8 +7361,9 @@ unsafe fn prepare_user_pages_plan(
         return None;
     }
     // Base util alineada a 2 MiB dentro de la reserva
-    // (M-537): las 256 paginas caen siempre en la primera
-    // mitad de la misma pagina de 2 MiB partida en hojas.
+    // (M-537/M-538): las 511 paginas caen siempre dentro de
+    // la misma pagina de 2 MiB partida en hojas, con la
+    // vecina en la hoja 511 de la tabla.
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = user_window_base();
     if page + (USER_WINDOW_PAGES as u64) * 4096 > raw + USER_PAGES_RESERVE as u64
@@ -7438,7 +7437,7 @@ unsafe fn prepare_user_pages_plan(
         );
     }
     // Permisos finales W^X por clase de pagina; el resto de
-    // la ventana de 256 vuelve a supervisor: nadie hereda
+    // la ventana de 511 vuelve a supervisor: nadie hereda
     // paginas ajenas de un programa anterior.
     for i in 0..USER_WINDOW_PAGES {
         let flags = match page_kinds[i] {
@@ -7514,8 +7513,8 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool, u64)> 
     let len = (end - start) as usize;
     // El programa incrustado sigue cabiendo en una pagina de
     // codigo; si un dia crece, prepare_user_pages_from ya
-    // acepta hasta 524288 bytes en varias paginas (M-537).
-    if len == 0 || len > 524288 {
+    // acepta hasta 1048576 bytes en varias paginas (M-538).
+    if len == 0 || len > 1048576 {
         return None;
     }
     prepare_user_pages_from(start as *const u8, len, ptr::null(), 0)
@@ -7559,7 +7558,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     }
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
     // 13 hojas del planificador y cierre de las restantes de
-    // la ventana de 256 (M-537): un programa amplio del
+    // la ventana de 511 (M-538): un programa amplio del
     // cargador pudo dejarlas USER y ningun proceso de la
     // ronda debe heredar ese alias identidad a datos ajenos.
     for i in 0..USER_WINDOW_PAGES {
@@ -14037,15 +14036,15 @@ unsafe fn report_fat_write() {
 //   desplazamiento 4:  version u32, hoy solo 1
 //   desplazamiento 8:  tamano de cabecera u32, hoy solo 32
 //   desplazamiento 12: entrada u32, desplazamiento dentro del codigo
-//   desplazamiento 16: tamano de codigo u32, de 1 a 524288 bytes
-//   desplazamiento 20: tamano de datos u32, de 0 a 523776 bytes
+//   desplazamiento 16: tamano de codigo u32, de 1 a 1048576 bytes
+//   desplazamiento 20: tamano de datos u32, de 0 a 1048064 bytes
 //   desplazamiento 24: reservado u32, debe ser 0
 //   desplazamiento 28: reservado u32, debe ser 0
 // Tras la cabecera van el codigo y despues los datos, sin
 // huecos: el tamano del archivo debe ser exactamente
-// 32 + codigo + datos. M-526, ventana de MiB en M-537: el
-// codigo se copia a paginas RX de usuario y los datos a las
-// paginas RW+NX siguientes (maximo 256 paginas en total, 512
+// 32 + codigo + datos. M-526, ventana casi 2 MiB en M-538:
+// el codigo se copia a paginas RX de usuario y los datos a
+// las paginas RW+NX siguientes (maximo 511 paginas, 512
 // bytes de pila tras los
 // datos; la base de datos es la primera pagina tras el
 // codigo redondeado a pagina); se entra en anillo 3 por la
@@ -14061,8 +14060,8 @@ unsafe fn report_fat_write() {
 // ELF64 ET_EXEC x86-64 little-endian de herramienta real:
 // hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni por
 // pagina mezclada), segmentos GNU de solo lectura, filesz
-// <= memsz con el BSS en cero, techos M-535 (codigo+rodata
-// <= 524288, datos <= 523776, imagen + pila <= 256 paginas) y
+// <= memsz con el BSS en cero, techos M-538 (codigo+rodata
+// <= 1048576, datos <= 1048064, imagen + pila <= 511 paginas) y
 // entrada dentro de un RX. La imagen conserva la
 // distribucion relativa de sus PT_LOAD en la ventana de
 // usuario: el programa debe direccionarse con rip (-fpie);
@@ -14077,6 +14076,11 @@ unsafe fn report_fat_write() {
 // 256 paginas (1 MiB, base alineada a 2 MiB en la reserva)
 // con codigo hasta 524288 y datos hasta 523776; MEGA.CHX
 // (codigo y datos de 300000 bytes, entrada en 290000) lo
+// prueba en anillo 3. M-538: la ventana sube a 511 paginas
+// (2093056 bytes, casi 2 MiB, vecina supervisor en la hoja
+// 511) con codigo hasta 1048576 y datos hasta 1048064, sitio
+// entero para la imagen Go completa (~1,76 MiB); GIGA.CHX
+// (codigo y datos de 700000 bytes, entrada en 690000) lo
 // prueba en anillo 3. Limites honestos:
 // un programa cargado a la vez
 // (reusa el par de paginas de usuario, no entra a la ronda
@@ -14087,13 +14091,13 @@ unsafe fn report_fat_write() {
 // (139/132) porque entra por el mismo lanzador.
 
 const LOADER_HEADER: usize = 32;
-const LOADER_MAX_CODE: usize = 524288;
-const LOADER_MAX_DATA: usize = 523776;
-// M-528 el bufer crecio a 128 KiB, M-535 a 256 KiB y M-537
-// a 2 MiB, para que un ELF64 con cabeceras y segmentos
-// alineados a pagina quepa junto a los techos de codigo y
-// datos sin recortar ninguno.
-const LOADER_BUF_SIZE: usize = 2097152;
+const LOADER_MAX_CODE: usize = 1048576;
+const LOADER_MAX_DATA: usize = 1048064;
+// M-528 el bufer crecio a 128 KiB, M-535 a 256 KiB, M-537
+// a 2 MiB y M-538 a 3 MiB, para que un ELF64 con cabeceras
+// y segmentos alineados a pagina quepa junto a los techos
+// de codigo y datos sin recortar ninguno.
+const LOADER_BUF_SIZE: usize = 3145728;
 // Argumentos del programa cargado (etapa 12v, M-443): los fija
 // loader_run antes de entrar a anillo 3 y los limpia al salir,
 // para que ningun programa herede los argumentos de otro. La
@@ -14379,7 +14383,7 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
     if code_size.div_ceil(4096) + (data_size + 512).div_ceil(4096).max(1)
         > USER_WINDOW_PAGES
     {
-        return Err("codigo y datos pasan de 256 paginas de usuario");
+        return Err("codigo y datos pasan de 511 paginas de usuario");
     }
     if entry >= code_size {
         return Err("entrada fuera del codigo");
@@ -14626,9 +14630,9 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     let span = max_end - image_base;
     let image_pages = span.div_ceil(4096) as usize;
     // Imagen mas una pagina de pila RW+NX, dentro de la
-    // ventana de 256 paginas de usuario (M-537).
+    // ventana de 511 paginas de usuario (M-538).
     if image_pages == 0 || image_pages + 1 > USER_WINDOW_PAGES {
-        return Err("codigo y datos pasan de 256 paginas de usuario");
+        return Err("codigo y datos pasan de 511 paginas de usuario");
     }
     let total_pages = image_pages + 1;
     // Clase por pagina y copias con destino relativo.
@@ -15039,6 +15043,13 @@ unsafe fn report_loader() {
     // pasados los 290000 bytes de datos) y solo sale 88 si
     // la ventana de 256 paginas lo cargo y ejecuto entero.
     let mega = loader_run(b"MEGA.CHX");
+    // M-538: GIGA.CHX supera los techos de M-537 en las dos
+    // clases (codigo 700000 > 524288 y datos 700000 >
+    // 523776, entrada en el desplazamiento 690000, mensaje
+    // y magic pasados los 690000 bytes de datos) y solo sale
+    // 89 si la ventana de 511 paginas lo cargo entero: es el
+    // sitio que la imagen Go completa necesita.
+    let giga = loader_run(b"GIGA.CHX");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15126,6 +15137,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_MIB_OK\n");
     } else {
         print("cargador: la verificacion de ventana MiB no paso, sin OK\n");
+    }
+    // M-538: el marcador de ventana casi 2 MiB solo sale si
+    // GIGA.CHX salio 89 (codigo y datos de 700000 bytes en
+    // anillo 3, imposibles con la ventana de 256 paginas) y
+    // el nucleo sigue vivo en la version nueva.
+    if giga == Ok(89) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_2MIB_OK\n");
+    } else {
+        print("cargador: la verificacion de ventana 2 MiB no paso, sin OK\n");
     }
 }
 

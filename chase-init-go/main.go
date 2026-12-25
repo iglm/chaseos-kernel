@@ -282,23 +282,25 @@
 // direccion real de carga,
 // con hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni
 // por pagina mezclada), segmentos GNU de solo lectura y
-// BSS en cero, hasta 32768 bytes de codigo+rodata y 32256
-// de datos, con imagen mas pila en 16 paginas de usuario
-// como maximo. La imagen conserva la distribucion relativa
-// de sus segmentos: el programa se direcciona con rip
-// (-fpie), sin enlazado dinamico todavia, y la version de
-// la ventanilla es 0x000C0038.
+// BSS en cero, hasta 1048576 bytes de codigo+rodata y
+// 1048064 de datos, con imagen mas pila en 511 paginas de
+// usuario como maximo (M-538, ventana de casi 2 MiB). La
+// imagen conserva la distribucion relativa de sus
+// segmentos: el programa se direcciona con rip (-fpie),
+// sin enlazado dinamico todavia, y la version de la
+// ventanilla es 0x000C0039.
 // Probado en QEMU con AMPLIO.CHX (salida 83,
 // CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
-// 84, CHASEOS_RUST_LOADER_ELF_OK) e INITELF.ELF compilado
+// 84, CHASEOS_RUST_LOADER_ELF_OK), INITELF.ELF compilado
 // con cc desde init-elf/init.c (salida 85,
-// CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK) e INITPIE.ELF
+// CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK), INITPIE.ELF
 // -static-pie desde init-pie/pie.c (salida 86,
-// CHASEOS_RUST_LOADER_ELF_PIE_OK).
-// El binario Go todavia no corre encima: falta compilarlo
-// para este espacio de usuario bajo estos techos (las
-// relocalizaciones RELATIVE ya no son el freno), y un Go
-// completo aun pasa de ellos.
+// CHASEOS_RUST_LOADER_ELF_PIE_OK), ANCHO.CHX (salida 87),
+// MEGA.CHX (salida 88) y GIGA.CHX codigo/datos de 700000
+// bytes (salida 89, CHASEOS_RUST_LOADER_2MIB_OK).
+// El binario Go todavia no corre encima: su imagen
+// completa (~1,76 MiB) ya cabe en la ventana, falta
+// compilarlo para este espacio de usuario y su ABI.
 package main
 
 import (
