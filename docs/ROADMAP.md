@@ -1606,6 +1606,37 @@ aplique, prueba en hardware real declarada como tal.
    arch_prctl/TLS), una pieza verificable por corrida; WiFi
    chip por chip sigue esperando hardware real.
 
+6bk. ✅ M-552 TLS estilo Linux via arch_prctl (2026-12-25):
+   tercera pieza de la capa minima Linux para el runtime Go,
+   tras la pila de M-548 y la entrada syscall de M-549.
+   arch_prctl (158): ARCH_SET_FS (0x1002) instala la base FS
+   solo si es 0 o cae entera en el rango de usuario (fuera:
+   -22 EINVAL sin mover la base, verificado releyendo el MSR
+   IA32_FS_BASE); ARCH_GET_FS (0x1003) escribe la base en el
+   puntero validado (fuera: -14 EFAULT); ARCH_SET_GS/GET_GS
+   y codigos desconocidos -22, GS reservado al swapgs del
+   tronco. Base por proceso (PROC_FS_BASE): el planificador
+   la guarda y restaura en cada cambio y al registrar o
+   terminar un proceso vuelve a 0. TLS.ELF (init-tls/tls.c,
+   -pie, 13960 bytes, clusters 2900 a 2913) verifica en
+   anillo 3 base inicial 0, escritura y relectura por %fs:0
+   y %fs:-8 contra su propio bufer, ARCH_GET_FS, -EINVAL
+   exacto bajo y alto sin mover la base, -EFAULT con
+   puntero malo, -EINVAL en desconocido y ARCH_SET_GS,
+   write(1), limpieza a 0 y sale 93 por exit_group, 13
+   llamadas, cs puerta 0x0043; SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_TLS_OK, version 0x000C003D. Suite: 123
+   derivados, 122 exigibles, 1 exento ath9k, 987 ticks/s,
+   EFI 676352 bytes. Limites: mmap/futex aun sin ofrecer, el
+   runtime Go todavia no corre, un solo CPU de usuario; sin
+   WiFi real todavia. Evidencia
+   evidencia/prueba-qemu-m552-tls-2026-12-25.log.
+   Siguiente paso: mmap anonimo sobre la ventana de usuario
+   (extendiendo el tronco syscall a seis argumentos) o
+   futex minimo, una pieza verificable por corrida; WiFi
+   chip por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

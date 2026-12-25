@@ -2924,11 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003C (etapa 12, revision 54:
-//     M-549 entrada syscall estilo Linux (MSR STAR/LSTAR/
-//     SFMASK con EFER.SCE, write/exit/exit_group y -ENOSYS),
-//     sobre la pila de entrada Linux de M-548 y la forma del
-//     binario Go PIE de M-547).
+//   3 version: devuelve 0x000C003D (etapa 12, revision 55:
+//     M-552 TLS estilo Linux (arch_prctl ARCH_SET_FS/
+//     ARCH_GET_FS con base FS por proceso), sobre la entrada
+//     syscall de M-549, la pila Linux de M-548 y la forma
+//     del binario Go PIE de M-547).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3349,7 +3349,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003C;
+const SYSCALL_VERSION: u64 = 0x000C_003D;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3473,6 +3473,13 @@ static PROC_PRIO: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_S
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
 static PROC_CPU_TICKS: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Base FS (TLS) por proceso (M-552): la instala arch_prctl
+// ARCH_SET_FS en la capa Linux; el planificador la guarda
+// y restaura en cada cambio y al registrar/terminar un
+// proceso vuelve a 0, para que ningun programa herede el
+// bloque TLS de otro ni el nucleo corra con FS ajeno.
+static PROC_FS_BASE: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
@@ -3704,6 +3711,12 @@ unsafe fn sched_switch_to_ready(save_current: bool) -> bool {
     SCHED_EFF_PRIO[other].store(eff, Ordering::Relaxed);
     SCHED_WAIT[other].store(0, Ordering::Relaxed);
     PROC_STATE[proc_slot(other_pid)].store(1, Ordering::Relaxed);
+    // M-552: la base FS es del proceso, no de la CPU: se
+    // guarda la del que sale y se carga la del que entra
+    // (0 si nunca instalo TLS), en cesion, salida y
+    // preempcion por tick, que pasan todos por aqui.
+    PROC_FS_BASE[proc_slot(pid)].store(rdmsr(0xC000_0100), Ordering::Relaxed);
+    wrmsr(0xC000_0100, PROC_FS_BASE[proc_slot(other_pid)].load(Ordering::Relaxed));
     CURRENT_PID.store(other_pid, Ordering::Relaxed);
     chase_sched_save_rsp = if save_current {
         ptr::addr_of_mut!(SCHED_SAVED_RSP[cur]) as u64
@@ -3761,6 +3774,11 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_YIELDS[slot].store(0, Ordering::Relaxed);
     PROC_PRIO[slot].store(1, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
+    // M-552: proceso nuevo nace sin TLS y la CPU tambien:
+    // registrar solo ocurre desde el nucleo, sin programa
+    // corriendo, asi que limpiar el MSR aqui no pisa a nadie.
+    PROC_FS_BASE[slot].store(0, Ordering::Relaxed);
+    unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
 
@@ -3772,7 +3790,14 @@ fn proc_finish(exit_code: u64) {
         let slot = proc_slot(pid);
         PROC_EXIT[slot].store(exit_code, Ordering::Relaxed);
         PROC_STATE[slot].store(2, Ordering::Relaxed);
+        PROC_FS_BASE[slot].store(0, Ordering::Relaxed);
     }
+    // M-552: al cerrar, la base FS de la CPU vuelve a 0
+    // venga la salida de int 0x80, de exit_group Linux o de
+    // una excepcion recuperada. Con planificador y otro
+    // listo no se pasa por aqui (la ficha se cierra a mano
+    // tras cargar la FS del que entra), asi que no se pisa.
+    unsafe { wrmsr(0xC000_0100, 0) };
 }
 
 // (pid, estado, salida, llamadas) del hueco de ese pid, solo
@@ -5104,6 +5129,17 @@ extern "C" {
 //     programa cargado igual que la llamada 4 de int 0x80
 //     (con planificador cambia al siguiente listo; sin el,
 //     restaura la pila del lanzador y vuelve a el).
+//   158 arch_prctl (M-552): rdi = codigo, rsi = direccion.
+//     ARCH_SET_FS (0x1002) instala la base FS (TLS) solo si
+//     es 0 o cae entera en el rango de usuario registrado
+//     (fuera: -22 EINVAL sin mover la base); ARCH_GET_FS
+//     (0x1003) escribe la base en el puntero validado
+//     (fuera: -14 EFAULT). ARCH_SET_GS/ARCH_GET_GS y todo
+//     codigo desconocido devuelven -22: GS queda reservado
+//     al swapgs del tronco, declarado. La base es por
+//     proceso (PROC_FS_BASE): el planificador la guarda y
+//     restaura en cada cambio y al registrar/terminar un
+//     proceso vuelve a 0.
 //   otro numero: -38 ENOSYS, sin tumbar el programa.
 // Mecanismo: MSR STAR (nucleo 0x08/0x10, usuario base 0x30
 // para que sysret entregue SS 0x3B y CS 0x43 del par nuevo
@@ -5125,7 +5161,7 @@ extern "C" {
 // nucleo, nunca por sysret, que dejaria al nucleo en
 // anillo 3. Limites honestos: un solo CPU de usuario (los AP
 // no ejecutan programas ni tienen la entrada armada), sin
-// mmap/futex/TLS todavia y el runtime Go aun no corre.
+// mmap/futex todavia y el runtime Go aun no corre.
 #[repr(C)]
 struct LinuxPerCpu {
     kernel_rsp: u64, // gs:[0]: tope de pila de nucleo al entrar
@@ -5262,6 +5298,44 @@ extern "C" fn chase_linux_syscall_handler(
                 }
             }
             n
+        }
+        158 => {
+            // arch_prctl(codigo, direccion): TLS por FS.
+            match arg1 {
+                0x1002 => {
+                    // ARCH_SET_FS: 0 limpia; otra direccion
+                    // debe caer entera en el rango propio.
+                    if arg2 != 0 && !user_buffer_ok(arg2, 8) {
+                        return (-22i64) as u64; // -EINVAL
+                    }
+                    unsafe { wrmsr(0xC000_0100, arg2) };
+                    let pid = CURRENT_PID.load(Ordering::Relaxed);
+                    if pid != 0 {
+                        PROC_FS_BASE[proc_slot(pid)]
+                            .store(arg2, Ordering::Relaxed);
+                    }
+                    // Verificado releyendo el MSR: si no
+                    // quedo lo pedido, se declara, no se finge.
+                    if unsafe { rdmsr(0xC000_0100) } != arg2 {
+                        return (-22i64) as u64;
+                    }
+                    0
+                }
+                0x1003 => {
+                    // ARCH_GET_FS: puntero validado entero.
+                    if !user_buffer_ok(arg2, 8) {
+                        return (-14i64) as u64; // -EFAULT
+                    }
+                    let base = unsafe { rdmsr(0xC000_0100) };
+                    unsafe {
+                        ptr::write_volatile(arg2 as *mut u64, base);
+                    }
+                    0
+                }
+                // ARCH_SET_GS/GET_GS y desconocidos: GS es
+                // del swapgs del tronco; -EINVAL declarado.
+                _ => (-22i64) as u64,
+            }
         }
         60 | 231 => {
             // exit / exit_group(codigo): mismo cierre que la
@@ -6293,7 +6367,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003c",
+    "cmp rax, 0x000c003d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -15571,6 +15645,14 @@ unsafe fn report_loader() {
     // bufer fuera del rango (-14), numero desconocido 9999
     // (-38 exacto) y exit_group(92) solo si todo verifico.
     let syscall_elf = loader_run(b"SYSCALL.ELF");
+    // M-552: TLS.ELF (init-tls/tls.c, -pie) instala su
+    // bloque TLS con arch_prctl ARCH_SET_FS desde anillo 3,
+    // escribe y relee por %fs:0 y %fs:-8 contra su propio
+    // bufer, verifica ARCH_GET_FS, -EINVAL exacto fuera de
+    // rango sin mover la base, -EFAULT con puntero malo,
+    // -EINVAL en codigo desconocido y ARCH_SET_GS, limpia
+    // la base a 0 y sale 93 por exit_group.
+    let tls_elf = loader_run(b"TLS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15698,6 +15780,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SYSCALL_OK\n");
     } else {
         print("cargador: la verificacion syscall Linux no paso, sin OK\n");
+    }
+    // M-552: el marcador TLS solo sale si TLS.ELF salio 93
+    // (arch_prctl FS verificado en anillo 3) y el nucleo
+    // sigue vivo en la version nueva.
+    if tls_elf == Ok(93) && alive_version == SYSCALL_VERSION {
+        print("cargador: TLS Linux arch_prctl ARCH_SET_FS/ARCH_GET_FS verificado, base FS por proceso\n");
+        serial_write("CHASEOS_RUST_LINUX_TLS_OK\n");
+    } else {
+        print("cargador: la verificacion TLS Linux no paso, sin OK\n");
     }
 }
 

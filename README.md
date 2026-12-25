@@ -2768,3 +2768,43 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   (los AP no ejecutan programas); sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m549-syscall-2026-12-25.log`.
+
+- **TLS estilo Linux vía `arch_prctl`** (M-552, marcador
+  `CHASEOS_RUST_LINUX_TLS_OK`, versión de la ventanilla
+  `0x000C003D`): tercera pieza de la capa mínima de llamadas
+  Linux que el runtime Go espera, tras la pila de entrada de
+  M-548 y la entrada `syscall` de M-549. El runtime Go guarda
+  su bloque TLS por hilo en el segmento FS y lo instala con
+  `arch_prctl(ARCH_SET_FS, ptr)` (llamada Linux 158); el
+  kernel ahora la atiende: `ARCH_SET_FS` (`0x1002`) instala
+  la base FS solo si es 0 o cae entera en el rango de
+  usuario registrado (fuera: -22 EINVAL exacto sin mover la
+  base, verificado releyendo el MSR `IA32_FS_BASE`), y
+  `ARCH_GET_FS` (`0x1003`) escribe la base en el puntero
+  validado (fuera: -14 EFAULT exacto). `ARCH_SET_GS`,
+  `ARCH_GET_GS` y todo código desconocido devuelven -22:
+  GS queda reservado al `swapgs` del tronco `syscall`,
+  declarado. La base es por proceso (`PROC_FS_BASE`): el
+  planificador la guarda y restaura en cada cambio (cesión,
+  salida y preempción por tick pasan por el mismo camino) y
+  al registrar o terminar un proceso vuelve a 0, para que
+  ningún programa herede el bloque TLS de otro. La prueba es
+  `init-tls/tls.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: 13960 bytes,
+  clusters 2900 a 2913, código 1722, datos 288, entrada
+  4656; desde anillo 3 verifica que la base nace en 0,
+  instala su búfer, escribe y relee por `%fs:0` y `%fs:-8`
+  contra el mismo búfer, confirma `ARCH_GET_FS`, -EINVAL
+  exacto bajo y alto sin mover la base, -EFAULT con puntero
+  malo, -EINVAL en código desconocido y `ARCH_SET_GS`,
+  `write(1)` vivo, limpieza de la base a 0 y sale 93 por
+  `exit_group` con 13 llamadas y cs puerta `0x0043`, con
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos saliendo
+  92/91/85/86/90 en la misma corrida. Suite: 123 marcadores
+  derivados, 122 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 987 ticks/s, EFI 676352
+  bytes. Límites honestos: TLS del hilo principal; `mmap` y
+  `futex` siguen pendientes y el runtime Go todavía no corre
+  encima; un solo CPU de usuario; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m552-tls-2026-12-25.log`.
