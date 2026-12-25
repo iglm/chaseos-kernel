@@ -1369,6 +1369,36 @@ aplique, prueba en hardware real declarada como tal.
    contra estos techos; WiFi chip por chip sigue
    esperando hardware real.
 
+
+6bb. ✅ M-528 cargador ELF64 minimo (2026-12-25): ademas
+   del CHX1, el cargador acepta un ELF64 ET_EXEC x86-64
+   little-endian con exactamente un PT_LOAD RX (flags 5)
+   y uno RW (flags 6), sin W+X, filesz <= memsz con BSS
+   en cero, techos M-526 (codigo <= 32768, datos <=
+   32256, <= 16 paginas con 512 bytes de pila) y
+   validacion estricta previa (clase, datos, maquina,
+   tipo, program headers acotados, alineacion, solapes,
+   entrada dentro del RX) con rechazo limpio y motivo
+   exacto. Segmentos mapeados RX y despues RW en la
+   ventana de usuario: direccionamiento con rip, sin
+   relocalizaciones todavia. Version 0x000C0034. En QEMU
+   MALOELF.ELF (RW con W+X) rechazado limpio y
+   PROGELF.ELF (8320 bytes, clusters 130 a 138, RX
+   memsz 512, RW filesz 128/memsz 256) escribio desde
+   su RW, verifico version, magic y BSS en cero,
+   escribio/releyo en el BSS y salio 84. Marcador
+   CHASEOS_RUST_LOADER_ELF_OK. Suite: 114 derivados,
+   113 exigibles, 1 exento ath9k, 913 ticks/s, EFI
+   667136 bytes. Limites: sin relocalizaciones ni
+   enlazado dinamico, el Go completo aun pasa de los
+   techos y todavia no corre encima, sin hubs, sin
+   WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m528-cargador-elf64-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido como
+   ELF64 contra estos techos (o relocalizaciones si el
+   enlazador las exige); WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

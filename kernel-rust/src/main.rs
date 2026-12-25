@@ -2912,9 +2912,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0033 (etapa 12, revision 45:
-//     M-526 con cargador CHX multipagina: codigo y datos
-//     en varias paginas W^X para acercar el init compilado).
+//   3 version: devuelve 0x000C0034 (etapa 12, revision 46:
+//     M-528 con cargador ELF64 minimo ET_EXEC x86-64 de
+//     segmentos RX/RW y BSS en cero, ademas del CHX1).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3335,7 +3335,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0033;
+const SYSCALL_VERSION: u64 = 0x000C_0034;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5961,7 +5961,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0033",
+    "cmp rax, 0x000c0034",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7238,6 +7238,22 @@ unsafe fn prepare_user_pages_from(
     data: *const u8,
     data_len: usize,
 ) -> Option<(u64, bool, bool, bool, u64)> {
+    prepare_user_pages_inner(code, code_len, code_len, data, data_len, data_len)
+}
+
+// M-528: variante con longitudes de archivo y de memoria
+// separadas para el cargador ELF64: se copian code_copy_len /
+// data_copy_len bytes (filesz) y el resto hasta code_len /
+// data_len (memsz) queda en cero porque la ventana entera se
+// limpia antes de copiar: eso es el BSS, declarado y probado.
+unsafe fn prepare_user_pages_inner(
+    code: *const u8,
+    code_copy_len: usize,
+    code_len: usize,
+    data: *const u8,
+    data_copy_len: usize,
+    data_len: usize,
+) -> Option<(u64, bool, bool, bool, u64)> {
     // M-526: multipagina. Codigo 1..=32768 bytes (hasta 8
     // paginas RX) y datos 0..=32256 (hasta 8 paginas RW+NX),
     // con un maximo de 16 paginas de usuario en total y 512
@@ -7245,10 +7261,12 @@ unsafe fn prepare_user_pages_from(
     // compilado reducido ya no muere en la pagina unica de
     // 4 KiB, aunque el binario Go completo todavia no cabe
     // (sin ELF ni relocalizacion, limite declarado).
-    if code.is_null() || code_len == 0 || code_len > 32768 || data_len > 32256 {
+    if code.is_null() || code_len == 0 || code_len > 32768 || data_len > 32256
+        || code_copy_len > code_len || data_copy_len > data_len
+    {
         return None;
     }
-    if data_len > 0 && data.is_null() {
+    if data_copy_len > 0 && data.is_null() {
         return None;
     }
     let code_pages = code_len.div_ceil(4096);
@@ -7315,11 +7333,11 @@ unsafe fn prepare_user_pages_from(
     for i in 0..total_pages * 4096 {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
-    for i in 0..code_len {
+    for i in 0..code_copy_len {
         let byte = ptr::read_volatile(code.add(i));
         ptr::write_volatile((page as *mut u8).add(i), byte);
     }
-    for i in 0..data_len {
+    for i in 0..data_copy_len {
         let byte = ptr::read_volatile(data.add(i));
         ptr::write_volatile((page as *mut u8).add(code_pages * 4096 + i), byte);
     }
@@ -13942,7 +13960,19 @@ unsafe fn report_fat_write() {
 // Todo se valida antes de tocar paginas o de registrar el
 // proceso: un archivo malo se rechaza limpio con el motivo,
 // no se ejecuta ni un byte suyo y el nucleo sigue en la
-// terminal. Limites honestos: un programa cargado a la vez
+// terminal. M-528: el mismo cargador acepta ademas un ELF64
+// ET_EXEC x86-64 little-endian minimo: exactamente un
+// segmento PT_LOAD RX (flags 5) y uno RW (flags 6), sin W+X,
+// filesz <= memsz con el BSS (memsz - filesz) en cero,
+// techos M-526 (codigo <= 32768, datos <= 32256, <= 16
+// paginas con 512 bytes de pila) y entrada dentro del RX.
+// Los segmentos se mapean en la ventana de usuario en orden
+// RX y despues RW (la base de datos es la primera pagina
+// tras el codigo redondeado, igual que CHX1): el programa
+// debe direccionarse con rip, sin relocalizaciones todavia;
+// las vaddr ELF se usan para validar entrada, solapes y
+// alineacion, no como direccion de carga. Limites honestos:
+// un programa cargado a la vez
 // (reusa el par de paginas de usuario, no entra a la ronda
 // del planificador todavia), solo raiz 8.3 de FAT12/16 de
 // solo lectura sobre virtio-blk, y un programa que no sale
@@ -13953,7 +13983,10 @@ unsafe fn report_fat_write() {
 const LOADER_HEADER: usize = 32;
 const LOADER_MAX_CODE: usize = 32768;
 const LOADER_MAX_DATA: usize = 32256;
-const LOADER_BUF_SIZE: usize = LOADER_HEADER + LOADER_MAX_CODE + LOADER_MAX_DATA;
+// M-528: el bufer crece a 128 KiB para que un ELF64 con
+// cabeceras y segmentos alineados a pagina quepa junto a los
+// techos de codigo y datos sin recortar ninguno.
+const LOADER_BUF_SIZE: usize = 131072;
 // Argumentos del programa cargado (etapa 12v, M-443): los fija
 // loader_run antes de entrar a anillo 3 y los limpia al salir,
 // para que ningun programa herede los argumentos de otro. La
@@ -13965,8 +13998,13 @@ static mut LOADER_BUF: [u8; LOADER_BUF_SIZE] = [0; LOADER_BUF_SIZE];
 
 struct LoaderHeader {
     entry: usize,
+    code_off: usize,
+    code_file: usize,
     code_size: usize,
+    data_off: usize,
+    data_file: usize,
     data_size: usize,
+    es_elf: bool,
 }
 
 // Nombre 8.3 de la terminal ("PROG.CHX", "prog.chx") a los 11
@@ -14147,12 +14185,43 @@ unsafe fn loader_u32(off: usize) -> u32 {
     ])
 }
 
+unsafe fn loader_u16(off: usize) -> u16 {
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    u16::from_le_bytes([
+        ptr::read_volatile(base.add(off)),
+        ptr::read_volatile(base.add(off + 1)),
+    ])
+}
+
+unsafe fn loader_u64(off: usize) -> u64 {
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    let mut bytes = [0u8; 8];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = ptr::read_volatile(base.add(off + i));
+    }
+    u64::from_le_bytes(bytes)
+}
+
 // Validacion completa de la cabecera CHX1 sobre los bytes ya
 // leidos: ningun campo se cree sin comprobarlo contra el
 // tamano real del archivo y contra los limites de las
 // paginas. El orden importa para el diagnostico: primero el
 // magic, despues version y forma, despues tamanos y entrada.
 unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str> {
+    // M-528: magic ELF despacha a la validacion ELF64; todo
+    // lo demas sigue el camino CHX1 de siempre, intacto.
+    if file_size >= 4 {
+        let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+        let magic = [
+            ptr::read_volatile(base),
+            ptr::read_volatile(base.add(1)),
+            ptr::read_volatile(base.add(2)),
+            ptr::read_volatile(base.add(3)),
+        ];
+        if &magic == b"\x7fELF" {
+            return loader_validate_elf(file_size);
+        }
+    }
     if file_size < LOADER_HEADER {
         return Err("archivo mas corto que la cabecera CHX1");
     }
@@ -14193,10 +14262,173 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
     if LOADER_HEADER + code_size + data_size != file_size {
         return Err("tamano de archivo no coincide con la cabecera");
     }
-    Ok(LoaderHeader { entry, code_size, data_size })
+    Ok(LoaderHeader {
+        entry,
+        code_off: LOADER_HEADER,
+        code_file: code_size,
+        code_size,
+        data_off: LOADER_HEADER + code_size,
+        data_file: data_size,
+        data_size,
+        es_elf: false,
+    })
 }
 
-// Carga y ejecuta un CHX1 de la raiz FAT en anillo 3. En
+
+// Validacion completa ELF64 (M-528) sobre los bytes ya
+// leidos: ningun campo se cree sin comprobarlo contra el
+// tamano real del archivo y contra los techos M-526. Solo
+// ET_EXEC x86-64 little-endian con exactamente un PT_LOAD RX
+// (flags 5) y uno RW (flags 6): W+X, otros tipos de segmento,
+// duplicados, solapes en memoria o en archivo, filesz mayor
+// que memsz y entrada fuera del RX se rechazan limpios con
+// motivo exacto, sin tocar paginas ni registrar proceso.
+unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static str> {
+    if file_size < 64 {
+        return Err("archivo ELF mas corto que la cabecera ELF64");
+    }
+    let base = ptr::addr_of!(LOADER_BUF) as *const u8;
+    if ptr::read_volatile(base.add(4)) != 2 {
+        return Err("clase ELF no es ELF64");
+    }
+    if ptr::read_volatile(base.add(5)) != 1 {
+        return Err("datos ELF no son little-endian");
+    }
+    if ptr::read_volatile(base.add(6)) != 1 {
+        return Err("version de identificacion ELF no soportada");
+    }
+    if ptr::read_volatile(base.add(7)) != 0 {
+        return Err("OSABI ELF no soportado");
+    }
+    for i in 8..16usize {
+        if ptr::read_volatile(base.add(i)) != 0 {
+            return Err("relleno de identificacion ELF distinto de cero");
+        }
+    }
+    if loader_u16(16) != 2 {
+        return Err("tipo ELF no es ET_EXEC");
+    }
+    if loader_u16(18) != 62 {
+        return Err("maquina ELF no es x86-64");
+    }
+    if loader_u32(20) != 1 {
+        return Err("version ELF no soportada");
+    }
+    if loader_u32(48) != 0 {
+        return Err("flags ELF distintos de cero");
+    }
+    if loader_u16(52) != 64 {
+        return Err("tamano de cabecera ELF no es 64");
+    }
+    if loader_u16(54) != 56 {
+        return Err("tamano de program header ELF no es 56");
+    }
+    let phnum = loader_u16(56) as u64;
+    if phnum == 0 || phnum > 8 {
+        return Err("numero de program headers ELF fuera de rango");
+    }
+    let phoff = loader_u64(32);
+    let ph_end = match phnum
+        .checked_mul(56)
+        .and_then(|bytes| phoff.checked_add(bytes))
+    {
+        Some(v) => v,
+        None => return Err("program headers ELF fuera del archivo"),
+    };
+    if phoff < 64 || ph_end > file_size as u64 {
+        return Err("program headers ELF fuera del archivo");
+    }
+    // (offset, vaddr, filesz, memsz) de cada segmento.
+    let mut rx: Option<(u64, u64, u64, u64)> = None;
+    let mut rw: Option<(u64, u64, u64, u64)> = None;
+    for i in 0..phnum {
+        let off = (phoff + i * 56) as usize;
+        if loader_u32(off) != 1 {
+            return Err("segmento ELF no es PT_LOAD");
+        }
+        let flags = loader_u32(off + 4);
+        if flags & 0b011 == 0b011 {
+            return Err("segmento ELF W+X no permitido");
+        }
+        if flags != 5 && flags != 6 {
+            return Err("flags de segmento ELF no son RX ni RW");
+        }
+        let p_offset = loader_u64(off + 8);
+        let p_vaddr = loader_u64(off + 16);
+        let p_filesz = loader_u64(off + 32);
+        let p_memsz = loader_u64(off + 40);
+        let p_align = loader_u64(off + 48);
+        if p_align > 4096 || (p_align > 1 && !p_align.is_power_of_two()) {
+            return Err("alineacion de segmento ELF no soportada");
+        }
+        if p_align > 1 && p_vaddr % p_align != p_offset % p_align {
+            return Err("segmento ELF desalineado vaddr/offset");
+        }
+        if p_filesz > p_memsz {
+            return Err("filesz ELF mayor que memsz");
+        }
+        if p_memsz == 0 {
+            return Err("segmento ELF vacio");
+        }
+        match p_offset.checked_add(p_filesz) {
+            Some(end) if end <= file_size as u64 => {}
+            _ => return Err("segmento ELF fuera del archivo"),
+        }
+        if p_vaddr >> 47 != 0 || p_vaddr.checked_add(p_memsz).is_none() {
+            return Err("vaddr de segmento ELF fuera de rango");
+        }
+        let slot = if flags == 5 { &mut rx } else { &mut rw };
+        if slot.is_some() {
+            return Err("segmento ELF RX o RW duplicado");
+        }
+        *slot = Some((p_offset, p_vaddr, p_filesz, p_memsz));
+    }
+    let (rx_off, rx_vaddr, rx_filesz, rx_memsz) = match rx {
+        Some(v) => v,
+        None => return Err("ELF sin segmento RX"),
+    };
+    let (rw_off, rw_vaddr, rw_filesz, rw_memsz) = match rw {
+        Some(v) => v,
+        None => return Err("ELF sin segmento RW"),
+    };
+    if rx_memsz > LOADER_MAX_CODE as u64 {
+        return Err("codigo ELF fuera de rango");
+    }
+    if rw_memsz > LOADER_MAX_DATA as u64 {
+        return Err("datos ELF fuera de rango");
+    }
+    let code_pages = (rx_memsz as usize).div_ceil(4096);
+    let data_pages = ((rw_memsz as usize) + 512).div_ceil(4096).max(1);
+    if code_pages + data_pages > 16 {
+        return Err("codigo y datos pasan de 16 paginas de usuario");
+    }
+    if rx_vaddr < rw_vaddr + rw_memsz && rw_vaddr < rx_vaddr + rx_memsz {
+        return Err("segmentos ELF solapados en memoria");
+    }
+    if rx_filesz > 0
+        && rw_filesz > 0
+        && rx_off < rw_off + rw_filesz
+        && rw_off < rx_off + rx_filesz
+    {
+        return Err("segmentos ELF solapados en archivo");
+    }
+    let entry = loader_u64(24);
+    if entry < rx_vaddr || entry >= rx_vaddr + rx_filesz {
+        return Err("entrada ELF fuera del segmento RX");
+    }
+    Ok(LoaderHeader {
+        entry: (entry - rx_vaddr) as usize,
+        code_off: rx_off as usize,
+        code_file: rx_filesz as usize,
+        code_size: rx_memsz as usize,
+        data_off: rw_off as usize,
+        data_file: rw_filesz as usize,
+        data_size: rw_memsz as usize,
+        es_elf: true,
+    })
+}
+
+// Carga y ejecuta un CHX1 o ELF64 de la raiz FAT en anillo 3. En
 // rechazo imprime el motivo y devuelve Err sin haber tocado
 // paginas ni registrado proceso; en exito devuelve el codigo
 // de salida del programa, venga de la llamada 4 o de un
@@ -14254,10 +14486,12 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         }
     };
     let base = ptr::addr_of!(LOADER_BUF) as *const u8;
-    let (page, leaves_user, neighbor_supervisor, wx_ok, stack_top) = match prepare_user_pages_from(
-        base.add(LOADER_HEADER),
+    let (page, leaves_user, neighbor_supervisor, wx_ok, stack_top) = match prepare_user_pages_inner(
+        base.add(header.code_off),
+        header.code_file,
         header.code_size,
-        base.add(LOADER_HEADER + header.code_size),
+        base.add(header.data_off),
+        header.data_file,
         header.data_size,
     ) {
         Some(v) => v,
@@ -14280,6 +14514,11 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
     print_u64(header.data_size as u64);
     print(" entrada ");
     print_u64(header.entry as u64);
+    print(if header.es_elf {
+        " formato ELF64"
+    } else {
+        " formato CHX1"
+    });
     print(" pagina RX ");
     print_hex(page, 16);
     print("\n");
@@ -14354,6 +14593,14 @@ unsafe fn report_loader() {
     // escribio y releyo datos lejanos y su pila quedo tras
     // los datos sin pisarlos.
     let amplio = loader_run(b"AMPLIO.CHX");
+    // M-528: MALOELF.ELF trae su segmento RW con flags W+X y
+    // debe rechazarse limpio con motivo exacto; PROGELF.ELF es
+    // un ELF64 ET_EXEC de verdad (RX + RW con BSS) que escribe
+    // desde su segmento RW, verifica la version nueva, el
+    // magic de datos, que el BSS nacio en cero, escribe/relee
+    // en el BSS y sale 84. Entrada tras ud2, como siempre.
+    let maloelf = loader_run(b"MALOELF.ELF");
+    let progelf = loader_run(b"PROGELF.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -14397,6 +14644,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_MULTIPAGE_OK\n");
     } else {
         print("cargador: alguna verificacion no paso, sin OK\n");
+    }
+    // M-528: el marcador ELF solo sale si el ELF malo se
+    // rechazo limpio con su motivo exacto, el ELF bueno salio
+    // 84 y el nucleo sigue vivo en la version nueva.
+    if maloelf == Err("segmento ELF W+X no permitido")
+        && progelf == Ok(84)
+        && alive_version == SYSCALL_VERSION
+    {
+        serial_write("CHASEOS_RUST_LOADER_ELF_OK\n");
+    } else {
+        print("cargador: la verificacion ELF no paso, sin OK ELF\n");
     }
 }
 

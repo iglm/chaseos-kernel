@@ -2463,3 +2463,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m526-cargador-multipagina-2026-12-25.log`.
+
+- **Cargador ELF64 mínimo** (M-528, marcador
+  `CHASEOS_RUST_LOADER_ELF_OK`, versión de la ventanilla
+  `0x000C0034`): además del CHX1, el cargador acepta un
+  ELF64 `ET_EXEC` x86-64 little-endian con exactamente un
+  segmento `PT_LOAD` RX (flags 5) y uno RW (flags 6), sin
+  W+X, con `filesz <= memsz` y el BSS (`memsz - filesz`) en
+  cero, bajo los techos M-526 (código hasta 32768 bytes,
+  datos hasta 32256, máximo 16 páginas de usuario con 512
+  bytes de pila). La validación es estricta y previa a
+  tocar páginas o registrar proceso: clase, datos, máquina,
+  tipo, program headers acotados, alineación vaddr/offset,
+  solapes en memoria y en archivo, y entrada dentro del
+  segmento RX; cualquier campo malo se rechaza limpio con
+  motivo exacto. Los segmentos se mapean en la ventana de
+  usuario en orden RX y después RW, así que el programa se
+  direcciona con `rip` (sin relocalizaciones todavía; las
+  vaddr ELF validan entrada, solapes y alineación). En
+  QEMU, `MALOELF.ELF` (segmento RW con flags W+X) se
+  rechazó limpio y `PROGELF.ELF` (8320 bytes en clusters
+  130 a 138, RX memsz 512, RW filesz 128 y memsz 256)
+  escribió desde su segmento RW, verificó la versión
+  nueva, el magic de datos y que el BSS nació en cero,
+  escribió/releyó en el BSS y salió 84. Suite: 114
+  marcadores derivados, 113 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 913 ticks/s,
+  EFI 667136 bytes. Límites honestos: sin relocalizaciones
+  ni enlazado dinámico, el binario Go completo todavía no
+  corre encima (pasa de los techos), sin hubs, sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m528-cargador-elf64-2026-12-25.log`.
