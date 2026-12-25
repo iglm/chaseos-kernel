@@ -2065,6 +2065,56 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bv. ✅ M-575 descriptores de consola estilo Linux
+   (2026-12-25): decimocuarta pieza de la capa mínima
+   Linux para el runtime Go, tras la pila de M-548, la
+   entrada syscall de M-549, el TLS de M-552, el mmap
+   de M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573 y
+   madvise de M-574. close (3), dup (32), dup2 (33),
+   dup3 (292), fcntl (72) e ioctl (16) sobre tabla por
+   proceso honesta de 16 huecos (fd 0..15; NOFILE pasa
+   a 16) sobre la consola: nacimiento 0 solo lectura y
+   1/2 solo escritura sin FD_CLOEXEC ni O_NONBLOCK.
+   dup/F_DUPFD al menor libre limpiando FD_CLOEXEC,
+   dup3/F_DUPFD_CLOEXEC poniéndolo con O_CLOEXEC;
+   dup2 a sí mismo válido, dup3 old==new o banderas
+   malas -22 EINVAL; fd inválido/cerrado/fuera de
+   tabla -9 EBADF en todas sin crear destino; tabla
+   llena -24 EMFILE con dup2 sobre abierto vivo.
+   fcntl F_GETFD/F_SETFD por descriptor,
+   F_GETFL/F_SETFL con O_NONBLOCK compartido por la
+   descripción declarado sin efecto en la consola,
+   comando desconocido -22. ioctl TCGETS/TIOCGWINSZ/
+   desconocida -25 ENOTTY honesto sin tty todavía y
+   sin tocar el centinela. write respeta la tabla:
+   dup de stdout escribe, dup de stdin o cerrado -9.
+   FD.ELF (init-fd/fd.c, -pie, 13944 bytes, clusters
+   4000 a 4013, código 3921, datos 224, entrada 6679)
+   verifica todo eso en anillo 3, códigos de fallo
+   282 a 295 y sale 104 por exit_group, 103 llamadas,
+   cs puerta 0x0043; MADV/SEN/LIM/AFIN/IDENT/HILOS/
+   AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 103/102/101/100/99/98/97/
+   96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_FD_OK, versión 0x000C0048.
+   Suite: 134 derivados, 133 exigibles, 1 exento
+   ath9k, 966 ticks/s.
+   Límites: solo consola detrás de los descriptores,
+   sin archivos/tuberías/sockets ni read de consola
+   todavía, sin exec que haga valer FD_CLOEXEC; sin
+   clone ni hilos de verdad todavía; arena mmap
+   acotada tras la imagen, el runtime Go todavía no
+   corre por clone/hilos y arena mayor; sin WiFi real
+   todavía.
+   Evidencia evidencia/prueba-qemu-m575-fd-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

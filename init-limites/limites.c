@@ -14,8 +14,9 @@
  * la verdad de hoy y no se finge capacidad que no
  * existe: DATA (2), RSS (5) y AS (9) la ventana de
  * usuario de 511 paginas (2093056 bytes); STACK (3) la
- * pagina de pila inicial (4096); NOFILE (7) los tres
- * descriptores de consola (0/1/2); NPROC (6) los 8
+ * pagina de pila inicial (4096); NOFILE (7) la tabla
+ * de 16 descriptores de consola (fd 0..15, M-575);
+ * NPROC (6) los 8
  * huecos de proceso; cero en CORE (4), MEMLOCK (8),
  * LOCKS (10), SIGPENDING (11), MSGQUEUE (12), NICE
  * (13), RTPRIO (14) y RTTIME (15) porque esa capacidad
@@ -82,7 +83,7 @@ static const unsigned long nacimiento[16][2] = {
     {0, 0},             /* 4 CORE: sin volcados todavia */
     {VENTANA, VENTANA}, /* 5 RSS: la ventana entera */
     {8, 8},             /* 6 NPROC: ocho huecos */
-    {3, 3},             /* 7 NOFILE: consola 0/1/2 */
+    {16, 16},           /* 7 NOFILE: tabla fd 0..15 */
     {0, 0},             /* 8 MEMLOCK: sin bloqueo todavia */
     {VENTANA, VENTANA}, /* 9 AS: la ventana entera */
     {0, 0},             /* 10 LOCKS: sin bloqueos todavia */
@@ -269,8 +270,8 @@ __attribute__((used)) long verificar(void)
     if (linux_syscall6(97, 7, (long)&limite[0], 0, 0, 0, 0) != 0
         || limite[0] != INF || limite[1] != INF)
         return 237; /* infinito no se releyo exacto */
-    limite[0] = 3;
-    limite[1] = 3;
+    limite[0] = 16;
+    limite[1] = 16;
     if (linux_syscall6(160, 7, (long)&limite[0],
                        0, 0, 0, 0) != 0)
         return 238; /* vuelta NOFILE honesto no dio 0 */
@@ -282,8 +283,8 @@ __attribute__((used)) long verificar(void)
     limite[0] = 0xAAAAAAAAAAAAAAAAUL;
     limite[1] = 0xAAAAAAAAAAAAAAAAUL;
     if (linux_syscall6(97, 7, (long)&limite[0], 0, 0, 0, 0) != 0
-        || limite[0] != 3 || limite[1] != 3)
-        return 240; /* NOFILE de vuelta no es 3/3 */
+        || limite[0] != 16 || limite[1] != 16)
+        return 240; /* NOFILE de vuelta no es 16/16 */
 
     if (linux_syscall6(1, 1, (long)mensaje,
                        (long)sizeof(mensaje) - 1, 0, 0, 0)

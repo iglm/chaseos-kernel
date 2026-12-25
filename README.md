@@ -3371,3 +3371,86 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m574-madvise-2026-12-25.log`.
+
+- **descriptores de consola estilo Linux** (M-575,
+  marcador `CHASEOS_RUST_LINUX_FD_OK`, versión de la
+  ventanilla `0x000C0048`): decimocuarta pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573
+  y `madvise` de M-574. Son las llamadas con las que
+  glibc y el runtime Go manejan descriptores al
+  arrancar: `close` (3), `dup` (32), `dup2` (33),
+  `dup3` (292), `fcntl` (72) e `ioctl` (16), sobre
+  una tabla de descriptores por proceso honesta de 16
+  huecos (fd 0..15, y el `NOFILE` de M-572 pasa a
+  decir esa tabla real: 16) sobre las tres
+  descripciones de consola de nacimiento, fd 0 solo
+  lectura (`O_RDONLY`), fd 1 y 2 solo escritura
+  (`O_WRONLY`), sin `FD_CLOEXEC` ni `O_NONBLOCK`.
+  Semántica de Linux declarada, sin fingir: `dup` y
+  `F_DUPFD` asignan el menor fd libre (desde el
+  mínimo pedido en `F_DUPFD`) y limpian
+  `FD_CLOEXEC`; `dup3` y `F_DUPFD_CLOEXEC` lo ponen
+  si se pide `O_CLOEXEC`; `dup2`/`dup3` sobre un fd
+  abierto lo reemplazan, `dup2` a sí mismo devuelve
+  el fd si es válido y `dup3` con old==new da -22
+  EINVAL, igual que banderas de `dup3` distintas de
+  `O_CLOEXEC` (miradas antes que el origen, como
+  Linux); fd inválido, cerrado o fuera de la tabla
+  da -9 EBADF en todas, también como destino de
+  `dup2`/`dup3`, y un origen malo no crea ni toca el
+  destino; tabla llena da -24 EMFILE, pero `dup2`
+  sobre un abierto sigue funcionando con la tabla
+  llena. `fcntl` atiende `F_GETFD`/`F_SETFD`
+  (`FD_CLOEXEC` por descriptor), `F_GETFL`/`F_SETFL`
+  (modo de acceso honesto de la consola y
+  `O_NONBLOCK` guardado en la descripción
+  compartida: puesto por un duplicado se ve por el
+  original, como Linux, declarado sin efecto sobre
+  la consola, que nunca bloquea; el resto de
+  banderas de `F_SETFL` se ignora sin fingirlas en
+  `F_GETFL`), `F_DUPFD` y `F_DUPFD_CLOEXEC`; comando
+  desconocido da -22 y fd malo -9 primero. `ioctl`
+  sobre la consola da -25 ENOTTY honesto para
+  `TCGETS`, `TIOCGWINSZ` y cualquier petición:
+  todavía no es un tty con termios, declarado, sin
+  tocar el búfer. `write` respeta la tabla: un
+  duplicado de stdout/stderr escribe, un fd cerrado
+  o un duplicado de stdin da -9 EBADF como Linux, y
+  al cerrarse el último descriptor de una
+  descripción su `O_NONBLOCK` vuelve a 0. La prueba
+  es `init-fd/fd.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `FD.ELF` de
+  13944 bytes, clusters 4000 a 4013, código 3921,
+  datos 224, entrada 6679; desde anillo 3 verifica
+  todo lo anterior (nacimiento sin banderas, errores
+  exactos sin efectos, menor libre y reutilización
+  tras `close`, reemplazo de descripción con
+  `dup2`, `FD_CLOEXEC` por descriptor con `dup`
+  limpiándolo, `O_NONBLOCK` compartido, centinela
+  intacto tras `ioctl`, tabla llena -24, cerrar
+  stdout y recuperarlo como duplicado de stderr y
+  cerrar stdin para que el fd 0 escriba) y sale 104
+  por `exit_group` con 103 llamadas y cs puerta
+  `0x0043`, con MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 103/102/101/100/99/98/97/
+  96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 134 marcadores derivados, 133 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 966 ticks/s. Límites honestos: solo hay
+  consola detrás de los descriptores, sin archivos,
+  tuberías ni sockets todavía, sin `read` de consola
+  todavía (sigue -38 declarado), sin `exec` que haga
+  valer `FD_CLOEXEC` todavía; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m575-fd-2026-12-25.log`.

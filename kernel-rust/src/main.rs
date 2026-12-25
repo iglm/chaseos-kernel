@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0047 (etapa 12, revision 65:
-//     M-574 madvise estilo Linux sobre la arena mmap con
+//   3 version: devuelve 0x000C0048 (etapa 12, revision 66:
+//     M-575 descriptores de consola estilo Linux close/
+//     dup/dup2/dup3/fcntl/ioctl con tabla por proceso de
+//     16 huecos sobre la consola, sobre M-574 madvise
+//     estilo Linux sobre la arena mmap con
 //     DONTNEED/FREE volviendo a cero de verdad, sobre
 //     M-573 senales estilo Linux rt_sigaction/
 //     rt_sigprocmask/sigaltstack guardadas por proceso sin
@@ -3365,7 +3368,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0047;
+const SYSCALL_VERSION: u64 = 0x000C_0048;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3537,7 +3540,7 @@ static PROC_AFFINITY: [AtomicU64; PROC_SLOTS] =
 // freno en mmap/write/clone: se guardan y se releen
 // exactos, declarado, y los valores iniciales ya dicen
 // la verdad de la maquina (ventana de 511 paginas, pila
-// de una pagina, tres descriptores de consola, sin
+// de una pagina, 16 descriptores de consola (M-575), sin
 // volcados de nucleo ni memoria bloqueada).
 static PROC_RLIM_SOFT: [[AtomicU64; 16]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; 16] }; PROC_SLOTS];
@@ -3568,15 +3571,38 @@ static PROC_ALTSTACK_FLAGS: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(2) }; PROC_SLOTS];
 static PROC_ALTSTACK_SIZE: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Descriptores de consola por proceso de close/dup/dup2/
+// dup3/fcntl/ioctl (M-575): 16 huecos (fd 0..15, el
+// NOFILE honesto) sobre las tres descripciones de
+// consola de nacimiento, 1 stdin solo lectura, 2 stdout
+// y 3 stderr solo escritura. Cada hueco guarda 0 si esta
+// libre o la descripcion (bits 0..1) con FD_CLOEXEC en
+// el bit 8, que es por descriptor como en Linux;
+// O_NONBLOCK vive por descripcion compartida en
+// PROC_FD_NONBLOCK (indice descripcion - 1), asi que
+// ponerlo por un duplicado se ve por el original, como
+// Linux, declarado sin efecto sobre la consola, que
+// nunca bloquea. Nacen 0/1/2 abiertos sin banderas y el
+// resto libres en cada registro; nada se hereda del
+// hueco reciclado. Todavia no hay archivos, tuberias ni
+// sockets detras: solo consola, declarado.
+const FD_SLOTS: usize = 16;
+static PROC_FD: [[AtomicU64; FD_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; FD_SLOTS] }; PROC_SLOTS];
+static PROC_FD_NONBLOCK: [[AtomicU64; 3]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 3] }; PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
-// DATA/RSS/AS, pila inicial de una pagina (4096), tres
-// descriptores (0/1/2 de consola) para NOFILE, huecos de
+// DATA/RSS/AS, pila inicial de una pagina (4096), 16
+// descriptores (tabla fd 0..15 de consola) para NOFILE,
+// huecos de
 // proceso (8) para NPROC, cero donde la capacidad no
 // existe todavia (CORE, MEMLOCK, LOCKS, SIGPENDING,
 // MSGQUEUE, NICE, RTPRIO, RTTIME) e infinito declarado
-// en CPU y FSIZE, que nadie frena todavia.
+// en CPU y FSIZE, que nadie frena todavia. Desde M-575
+// NOFILE dice la tabla real de descriptores: 16 huecos
+// de consola por proceso.
 fn rlimit_default(recurso: usize) -> (u64, u64) {
     const VENTANA: u64 = 511 * 4096;
     match recurso {
@@ -3584,7 +3610,7 @@ fn rlimit_default(recurso: usize) -> (u64, u64) {
         2 | 5 | 9 => (VENTANA, VENTANA), // DATA, RSS, AS
         3 => (4096, 4096),             // STACK: una pagina
         6 => (PROC_SLOTS as u64, PROC_SLOTS as u64), // NPROC
-        7 => (3, 3),                   // NOFILE: consola 0/1/2
+        7 => (16, 16),                 // NOFILE: tabla fd 0..15 (M-575)
         _ => (0, 0),
     }
 }
@@ -3918,6 +3944,21 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_ALTSTACK_SP[slot].store(0, Ordering::Relaxed);
     PROC_ALTSTACK_FLAGS[slot].store(2, Ordering::Relaxed);
     PROC_ALTSTACK_SIZE[slot].store(0, Ordering::Relaxed);
+    // M-575: proceso nuevo nace con la consola en
+    // 0/1/2 (stdin solo lectura, stdout y stderr solo
+    // escritura, sin FD_CLOEXEC ni O_NONBLOCK) y el
+    // resto de la tabla libre; nada se hereda del hueco
+    // reciclado.
+    for fd in 0..FD_SLOTS {
+        PROC_FD[slot][fd].store(
+            if fd < 3 { (fd + 1) as u64 } else { 0 },
+            Ordering::Relaxed,
+        );
+    }
+    for descripcion in 0..3 {
+        PROC_FD_NONBLOCK[slot][descripcion]
+            .store(0, Ordering::Relaxed);
+    }
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
@@ -5313,8 +5354,11 @@ extern "C" {
 // -errno, rcx y r11 destruidos por la propia instruccion:
 // rcx trae la direccion de retorno y r11 las banderas).
 // Servicios de esta corrida, cero crates:
-//   1 write: rdi = fd (1 o 2, consola serial+GOP existente;
-//     otro fd devuelve -9 EBADF), rsi = bufer, rdx = cuenta.
+//   1 write: rdi = fd de la tabla por proceso (M-575:
+//     duplicados de stdout/stderr escriben en la consola
+//     serial+GOP existente; fd cerrado, invalido o de
+//     solo lectura devuelve -9 EBADF), rsi = bufer,
+//     rdx = cuenta.
 //     El bufer entero debe quedar en el rango de usuario
 //     registrado, igual que la llamada 1 de int 0x80: fuera
 //     devuelve -14 EFAULT sin leer un byte. Cuenta 0 devuelve
@@ -5819,6 +5863,266 @@ unsafe fn linux_madvise(addr: u64, len: u64, advice: u64) -> u64 {
     0
 }
 
+// ---------------- descriptores de consola (M-575) ----------------
+// Decimocuarta pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573 y madvise de M-574: close (3),
+// dup (32), dup2 (33), dup3 (292), fcntl (72) e ioctl
+// (16), con las que glibc y el runtime Go manejan
+// descriptores al arrancar. Tabla por proceso honesta de
+// 16 huecos (fd 0..15, el NOFILE de M-572 actualizado a
+// la tabla real) sobre las tres descripciones de consola
+// de nacimiento: 1 stdin solo lectura (O_RDONLY), 2
+// stdout y 3 stderr solo escritura (O_WRONLY), sin
+// FD_CLOEXEC ni O_NONBLOCK. Semantica de Linux
+// declarada, sin fingir:
+//   dup y F_DUPFD asignan el menor fd libre (desde el
+//     minimo pedido en F_DUPFD) y limpian FD_CLOEXEC;
+//     dup3/F_DUPFD_CLOEXEC lo ponen si se pide
+//     O_CLOEXEC; dup2/dup3 sobre un fd abierto lo
+//     reemplazan, dup2 a si mismo devuelve el fd si es
+//     valido y dup3 con old==new da -22 EINVAL, igual
+//     que banderas de dup3 distintas de O_CLOEXEC (se
+//     miran antes que el origen, como Linux); fd
+//     invalido, cerrado o fuera de la tabla da -9 EBADF
+//     en todas, tambien como destino de dup2/dup3, y un
+//     origen malo no crea ni toca el destino; tabla
+//     llena da -24 EMFILE, pero dup2 sobre un abierto
+//     sigue funcionando con la tabla llena.
+//   fcntl atiende F_GETFD/F_SETFD (FD_CLOEXEC por
+//     descriptor; el resto de bits de F_SETFD se ignora
+//     como Linux), F_GETFL/F_SETFL (modo de acceso
+//     honesto de la consola y O_NONBLOCK guardado en la
+//     descripcion compartida: puesto por un duplicado
+//     se ve por el original, como Linux, declarado sin
+//     efecto sobre la consola, que nunca bloquea; el
+//     resto de banderas de F_SETFL se ignora sin
+//     fingirlas en F_GETFL), F_DUPFD y F_DUPFD_CLOEXEC
+//     (minimo negativo o fuera de tabla -22); comando
+//     desconocido -22 y fd malo -9 primero, como Linux.
+//   ioctl sobre la consola da -25 ENOTTY honesto para
+//     TCGETS (0x5401), TIOCGWINSZ y cualquier peticion:
+//     todavia no es un tty con termios, declarado, sin
+//     tocar el bufer; fd malo -9.
+//   write respeta la tabla: duplicado de stdout/stderr
+//     escribe, cerrado o duplicado de stdin -9 EBADF.
+//   Al cerrarse el ultimo descriptor de una descripcion
+//     su O_NONBLOCK vuelve a 0, para que un duplicado
+//     futuro nazca limpio como una apertura nueva.
+// Limites honestos: solo consola detras de los
+// descriptores, sin archivos, tuberias ni sockets
+// todavia, sin read de consola todavia (sigue -38
+// declarado), sin exec que haga valer FD_CLOEXEC
+// todavia y el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor; sin WiFi
+// real todavia.
+fn fd_entry(slot: usize, fd: u64) -> Option<u64> {
+    if fd >= FD_SLOTS as u64 {
+        return None;
+    }
+    let entrada = PROC_FD[slot][fd as usize].load(Ordering::Relaxed);
+    if entrada == 0 {
+        None
+    } else {
+        Some(entrada)
+    }
+}
+
+// Si ya no queda ningun descriptor de esa descripcion,
+// su O_NONBLOCK vuelve a 0 declarado.
+fn fd_limpiar_nonblock_si_ultimo(slot: usize, descripcion: u64) {
+    let queda = (0..FD_SLOTS).any(|fd| {
+        PROC_FD[slot][fd].load(Ordering::Relaxed) & 0x3
+            == descripcion
+    });
+    if !queda {
+        PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize]
+            .store(0, Ordering::Relaxed);
+    }
+}
+
+// Menor fd libre desde el minimo: el fd o -24 EMFILE.
+fn fd_asignar(
+    slot: usize,
+    minimo: u64,
+    descripcion: u64,
+    cloexec: bool,
+) -> u64 {
+    for fd in minimo..FD_SLOTS as u64 {
+        if PROC_FD[slot][fd as usize].load(Ordering::Relaxed) == 0 {
+            PROC_FD[slot][fd as usize].store(
+                descripcion | if cloexec { 0x100 } else { 0 },
+                Ordering::Relaxed,
+            );
+            return fd;
+        }
+    }
+    (-24i64) as u64 // -EMFILE: tabla llena
+}
+
+fn linux_close(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    PROC_FD[slot][fd as usize].store(0, Ordering::Relaxed);
+    fd_limpiar_nonblock_si_ultimo(slot, entrada & 0x3);
+    0
+}
+
+fn linux_dup(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    // dup limpia FD_CLOEXEC, como Linux.
+    fd_asignar(slot, 0, entrada & 0x3, false)
+}
+
+// dup2 y dup3 comparten el reemplazo; dup3 ya valido
+// banderas y old==new antes de llegar aqui.
+fn linux_dup2_comun(viejo: u64, nuevo: u64, cloexec: bool) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, viejo) {
+        Some(v) => v,
+        // Origen malo: -EBADF sin crear ni tocar destino.
+        None => return (-9i64) as u64,
+    };
+    if nuevo >= FD_SLOTS as u64 {
+        return (-9i64) as u64; // -EBADF: destino fuera
+    }
+    if viejo == nuevo {
+        return nuevo; // dup2 a si mismo valido, como Linux
+    }
+    let reemplazada =
+        PROC_FD[slot][nuevo as usize].load(Ordering::Relaxed) & 0x3;
+    PROC_FD[slot][nuevo as usize].store(
+        (entrada & 0x3) | if cloexec { 0x100 } else { 0 },
+        Ordering::Relaxed,
+    );
+    if reemplazada != 0 && reemplazada != entrada & 0x3 {
+        fd_limpiar_nonblock_si_ultimo(slot, reemplazada);
+    }
+    nuevo
+}
+
+fn linux_dup3(viejo: u64, nuevo: u64, banderas: u64) -> u64 {
+    // Orden de Linux declarado: banderas y old==new se
+    // miran antes que la validez del origen.
+    if banderas & !0x8_0000 != 0 {
+        return (-22i64) as u64; // -EINVAL: solo O_CLOEXEC
+    }
+    if viejo == nuevo {
+        return (-22i64) as u64; // -EINVAL: old==new
+    }
+    linux_dup2_comun(viejo, nuevo, banderas & 0x8_0000 != 0)
+}
+
+fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // El fd malo manda primero, como Linux.
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let descripcion = entrada & 0x3;
+    match comando {
+        0 | 1030 => {
+            // F_DUPFD / F_DUPFD_CLOEXEC: arg es el minimo.
+            if arg >= FD_SLOTS as u64 {
+                // Negativo llega como u64 enorme: -EINVAL.
+                return (-22i64) as u64;
+            }
+            fd_asignar(slot, arg, descripcion, comando == 1030)
+        }
+        1 => {
+            // F_GETFD: solo FD_CLOEXEC.
+            if entrada & 0x100 != 0 {
+                1
+            } else {
+                0
+            }
+        }
+        2 => {
+            // F_SETFD: solo FD_CLOEXEC, resto ignorado.
+            PROC_FD[slot][fd as usize].store(
+                descripcion | if arg & 1 != 0 { 0x100 } else { 0 },
+                Ordering::Relaxed,
+            );
+            0
+        }
+        3 => {
+            // F_GETFL: modo honesto + O_NONBLOCK compartido.
+            let acceso = if descripcion == 1 { 0 } else { 1 };
+            let nonblock = PROC_FD_NONBLOCK[slot]
+                [(descripcion - 1) as usize]
+                .load(Ordering::Relaxed);
+            acceso | if nonblock != 0 { 0x800 } else { 0 }
+        }
+        4 => {
+            // F_SETFL: solo O_NONBLOCK, en la descripcion
+            // compartida y sin efecto en la consola
+            // declarado; el resto se ignora sin fingirlo.
+            PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize]
+                .store(
+                    if arg & 0x800 != 0 { 1 } else { 0 },
+                    Ordering::Relaxed,
+                );
+            0
+        }
+        _ => (-22i64) as u64, // -EINVAL: comando no atendido
+    }
+}
+
+fn linux_ioctl(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    if fd_entry(proc_slot(pid), fd).is_none() {
+        return (-9i64) as u64; // -EBADF
+    }
+    // La consola todavia no es un tty con termios:
+    // TCGETS, TIOCGWINSZ y cualquier peticion dan
+    // -ENOTTY honesto, sin tocar el bufer, declarado.
+    (-25i64) as u64
+}
+
+// write respeta la tabla (M-575): solo descripciones de
+// salida escriben; cerrado, invalido o stdin dan -EBADF.
+fn fd_escribible(fd: u64) -> bool {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return false;
+    }
+    match fd_entry(proc_slot(pid), fd) {
+        Some(entrada) => entrada & 0x3 != 1,
+        None => false,
+    }
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -6181,8 +6485,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 65,
-//     0x000C0047), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 66,
+//     0x000C0048), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6214,8 +6518,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.65",
-        b"#65 ChaseOS ABI 0x000C0047",
+        b"12.66",
+        b"#66 ChaseOS ABI 0x000C0048",
         b"x86_64",
         b"(none)",
     ];
@@ -6444,8 +6748,9 @@ unsafe fn linux_getcpu(cpu: u64, nodo: u64) -> u64 {
 //   los valores de nacimiento salen de rlimit_default y
 //     dicen la verdad de hoy: DATA/RSS/AS la ventana de
 //     511 paginas (2093056 bytes), STACK la pagina de
-//     pila inicial (4096), NOFILE los tres descriptores
-//     de consola (0/1/2), NPROC los 8 huecos de proceso,
+//     pila inicial (4096), NOFILE la tabla de 16
+//     descriptores de consola (fd 0..15, M-575), NPROC
+//     los 8 huecos de proceso,
 //     cero en CORE/MEMLOCK/LOCKS/SIGPENDING/MSGQUEUE/
 //     NICE/RTPRIO/RTTIME porque esa capacidad no existe
 //     todavia, e infinito (u64::MAX, RLIM_INFINITY) en
@@ -6824,8 +7129,11 @@ extern "C" fn chase_linux_syscall_handler(
     }
     match num {
         1 => {
-            // write(fd, bufer, cuenta)
-            if arg1 != 1 && arg1 != 2 {
+            // write(fd, bufer, cuenta): respeta la tabla
+            // de descriptores (M-575); duplicado de
+            // stdout/stderr escribe, cerrado o de solo
+            // lectura -EBADF como Linux.
+            if !fd_escribible(arg1) {
                 return (-9i64) as u64; // -EBADF
             }
             if arg3 == 0 {
@@ -6865,6 +7173,35 @@ extern "C" fn chase_linux_syscall_handler(
             // los de patron sin efecto declarado (M-574).
             linux_madvise(arg1, arg2, arg3)
         },
+        3 => {
+            // close(fd): libera el hueco de la tabla de
+            // consola por proceso (M-575).
+            linux_close(arg1)
+        }
+        32 => {
+            // dup(fd): menor libre, sin FD_CLOEXEC.
+            linux_dup(arg1)
+        }
+        33 => {
+            // dup2(viejo, nuevo): reemplaza el destino;
+            // a si mismo valido devuelve el fd.
+            linux_dup2_comun(arg1, arg2, false)
+        }
+        292 => {
+            // dup3(viejo, nuevo, banderas): solo
+            // O_CLOEXEC; old==new -EINVAL como Linux.
+            linux_dup3(arg1, arg2, arg3)
+        }
+        72 => {
+            // fcntl(fd, comando, arg): F_GETFD/F_SETFD,
+            // F_GETFL/F_SETFL, F_DUPFD/F_DUPFD_CLOEXEC.
+            linux_fcntl(arg1, arg2, arg3)
+        }
+        16 => {
+            // ioctl(fd, peticion, arg): la consola no es
+            // un tty todavia, -ENOTTY honesto declarado.
+            linux_ioctl(arg1)
+        }
         202 => unsafe {
             // futex(uaddr, op, val, plazo): WAIT/WAKE minimo
             // con despertar espurio legal declarado (M-557).
@@ -8081,7 +8418,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0047",
+    "cmp rax, 0x000c0048",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -17484,6 +17821,24 @@ unsafe fn report_loader() {
     // -22, DONTNEED sobre PROT_NONE y PROT_READ, y sale
     // 103 por exit_group.
     let madv_elf = loader_run(b"MADV.ELF");
+    // M-575: FD.ELF (init-fd/fd.c, -pie) verifica los
+    // descriptores de consola desde anillo 3: nacimiento
+    // 0 solo lectura y 1/2 solo escritura sin banderas,
+    // fd malo -9 en todas y write a stdin -9, dup al
+    // menor libre escribible y dup de stdin no, close
+    // libera y se reutiliza, dup2 a si mismo, origen
+    // malo sin crear destino, destino fuera -9 y
+    // reemplazo de descripcion, dup3 O_CLOEXEC y
+    // old==new/banderas malas -22, fcntl FD_CLOEXEC por
+    // descriptor con dup limpiandolo, F_DUPFD con minimo
+    // y F_DUPFD_CLOEXEC, O_NONBLOCK compartido por la
+    // descripcion, comando desconocido -22, ioctl
+    // TCGETS/TIOCGWINSZ/desconocida -25 ENOTTY sin tocar
+    // el centinela, tabla llena -24 EMFILE con dup2
+    // sobre abierto vivo, cerrar stdout y recuperarlo
+    // como dup de stderr y cerrar stdin para que el fd
+    // 0 escriba, y sale 104 por exit_group.
+    let fd_elf = loader_run(b"FD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -17719,6 +18074,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MADVISE_OK\n");
     } else {
         print("cargador: la verificacion madvise Linux no paso, sin OK\n");
+    }
+    // M-575: el marcador descriptores solo sale si
+    // FD.ELF salio 104 (close/dup/dup2/dup3/fcntl/ioctl
+    // verificados en anillo 3 sobre la tabla de consola
+    // por proceso) y el nucleo sigue vivo en la version
+    // nueva.
+    if fd_elf == Ok(104) && alive_version == SYSCALL_VERSION {
+        print("cargador: descriptores Linux verificados, tabla de consola por proceso sin tty todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_FD_OK\n");
+    } else {
+        print("cargador: la verificacion descriptores Linux no paso, sin OK\n");
     }
 }
 
