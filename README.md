@@ -2656,3 +2656,34 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m538-ventana-2mib-2026-12-25.log`.
+
+- **Cargador con la forma del binario Go PIE** (M-547,
+  marcador `CHASEOS_RUST_LOADER_GO_PIE_OK`, versión de la
+  ventanilla `0x000C003A`): medido compilando
+  `chase-init-go` con `go build -buildmode=pie` (1487169
+  bytes): trae `PT_INTERP` y `PT_PHDR`, `DT_HASH`, ningún
+  `DT_NEEDED` y 5140 relocalizaciones `R_X86_64_RELATIVE`,
+  tres cosas que el cargador rechazaba (intérprete, etiqueta
+  desconocida y tope de 64). Ahora `PT_INTERP` solo se
+  acepta en `ET_DYN` y sigue exigiendo que no haya
+  `DT_NEEDED` —sin dependencias no hay enlazado dinámico
+  que hacer: el kernel aplica él mismo las RELATIVE con la
+  dirección real de carga e ignora el intérprete, que no
+  existe en ChaseOS—, `DT_HASH` y `PT_PHDR` se aceptan como
+  metadatos de solo lectura y el tope sube a 8192
+  relocalizaciones guardadas en una tabla BSS del kernel
+  (128 KiB, no en la pila). La prueba es `init-gopie/gopie.c`
+  compilado en cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: 205456 bytes, clusters 2400 a 2600,
+  código+rodata 145263, datos 48280, 6000 punteros absolutos
+  en datos que verifica uno a uno contra la dirección `rip`
+  del mensaje en anillo 3, y salió 90. Suite: 120
+  marcadores derivados, 119 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 997 ticks/s, EFI
+  672768 bytes. Límites honestos: la forma ELF del binario
+  Go ya carga y se relocaliza, pero el runtime Go todavía
+  no corre encima porque pide llamadas Linux (`syscall`,
+  `mmap`, `futex`, TLS, auxv) que el kernel aún no ofrece;
+  sin WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m547-forma-go-pie-2026-12-25.log`.

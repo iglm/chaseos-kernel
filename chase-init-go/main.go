@@ -278,8 +278,11 @@
 // puede ser un CHX1, un ELF64 ET_EXEC x86-64 de
 // herramienta real o un ET_DYN estatico (-static-pie) con
 // PT_DYNAMIC validado sin DT_NEEDED ni DT_JMPREL y hasta
-// 64 relocalizaciones R_X86_64_RELATIVE aplicadas con la
-// direccion real de carga,
+// 8192 relocalizaciones R_X86_64_RELATIVE aplicadas con la
+// direccion real de carga (M-547: tambien la forma Go PIE
+// con PT_INTERP declarado sin DT_NEEDED y DT_HASH, que es
+// lo que emite go build -buildmode=pie, medido con 5140
+// RELATIVE en este mismo init),
 // con hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni
 // por pagina mezclada), segmentos GNU de solo lectura y
 // BSS en cero, hasta 1048576 bytes de codigo+rodata y
@@ -288,7 +291,7 @@
 // imagen conserva la distribucion relativa de sus
 // segmentos: el programa se direcciona con rip (-fpie),
 // sin enlazado dinamico todavia, y la version de la
-// ventanilla es 0x000C0039.
+// ventanilla es 0x000C003A.
 // Probado en QEMU con AMPLIO.CHX (salida 83,
 // CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
 // 84, CHASEOS_RUST_LOADER_ELF_OK), INITELF.ELF compilado
@@ -296,11 +299,16 @@
 // CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK), INITPIE.ELF
 // -static-pie desde init-pie/pie.c (salida 86,
 // CHASEOS_RUST_LOADER_ELF_PIE_OK), ANCHO.CHX (salida 87),
-// MEGA.CHX (salida 88) y GIGA.CHX codigo/datos de 700000
-// bytes (salida 89, CHASEOS_RUST_LOADER_2MIB_OK).
+// MEGA.CHX (salida 88), GIGA.CHX codigo/datos de 700000
+// bytes (salida 89, CHASEOS_RUST_LOADER_2MIB_OK) y
+// GOPIE.ELF forma Go PIE con 6000 RELATIVE (salida 90,
+// CHASEOS_RUST_LOADER_GO_PIE_OK).
 // El binario Go todavia no corre encima: su imagen
-// completa (~1,76 MiB) ya cabe en la ventana, falta
-// compilarlo para este espacio de usuario y su ABI.
+// completa (~1,76 MiB) ya cabe en la ventana y su forma
+// ELF ya carga, pero su runtime pide llamadas Linux
+// (syscall, mmap, futex, TLS, auxv) que el kernel aun no
+// ofrece; falta esa capa o un Go reducido contra la ABI
+// int 0x80.
 package main
 
 import (

@@ -1524,6 +1524,27 @@ aplique, prueba en hardware real declarada como tal.
    de usuario (o un reducido primero) y cargarlo entero;
    WiFi chip por chip sigue esperando hardware real.
 
+6bh. ✅ M-547 cargador con la forma del binario Go PIE
+   (2026-12-25): medido `go build -buildmode=pie` del init
+   (1487169 bytes): PT_INTERP y PT_PHDR, DT_HASH, sin
+   DT_NEEDED y 5140 RELATIVE. El cargador acepta PT_INTERP
+   solo en ET_DYN sin DT_NEEDED (aplica el mismo las
+   RELATIVE e ignora el interprete), DT_HASH y PT_PHDR
+   como metadatos, y hasta 8192 relocalizaciones en tabla
+   BSS. GOPIE.ELF (init-gopie/gopie.c, -pie
+   --hash-style=sysv, 205456 bytes, clusters 2400 a 2600,
+   6000 punteros verificados en anillo 3) salio 90.
+   Marcador CHASEOS_RUST_LOADER_GO_PIE_OK, version
+   0x000C003A. Suite: 120 derivados, 119 exigibles, 1
+   exento ath9k, 997 ticks/s, EFI 672768 bytes. Limites:
+   la forma ELF Go ya carga; el runtime Go aun pide
+   llamadas Linux (syscall, mmap, futex, TLS, auxv) sin
+   ofrecer; sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m547-forma-go-pie-2026-12-25.log`.
+   Siguiente paso: capa de llamadas Linux minima para el
+   runtime Go (o Go reducido contra int 0x80); WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

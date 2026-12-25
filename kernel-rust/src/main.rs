@@ -2912,10 +2912,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0039 (etapa 12, revision 51:
-//     M-538 ventana de usuario de 511 paginas, casi 2 MiB,
-//     con techos del cargador para la imagen Go completa,
-//     sobre la ventana de 1 MiB de M-537).
+//   3 version: devuelve 0x000C003A (etapa 12, revision 52:
+//     M-547 cargador con la forma del binario Go PIE
+//     (PT_INTERP sin DT_NEEDED, DT_HASH, hasta 8192
+//     relocalizaciones RELATIVE), sobre la ventana de casi
+//     2 MiB de M-538).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3336,7 +3337,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0039;
+const SYSCALL_VERSION: u64 = 0x000C_003A;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5985,7 +5986,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0039",
+    "cmp rax, 0x000c003a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -14068,8 +14069,9 @@ unsafe fn report_fat_write() {
 // las vaddr ELF no son su direccion de carga. M-534: tambien
 // un ELF64 ET_DYN estatico (-static-pie) con su PT_DYNAMIC
 // validado entero (sin DT_NEEDED ni DT_JMPREL: eso seria
-// enlazado dinamico) y hasta 64 relocalizaciones
-// R_X86_64_RELATIVE aplicadas con la direccion real de
+// enlazado dinamico) y hasta 8192 relocalizaciones
+// R_X86_64_RELATIVE (M-547, la forma Go PIE con PT_INTERP
+// sin DT_NEEDED y DT_HASH) aplicadas con la direccion real de
 // carga antes de fijar los permisos W^X. M-535: la ventana
 // de usuario paso de 16 a 32 paginas con techos doblados y
 // ANCHO.CHX lo probo en anillo 3. M-537: la ventana salta a
@@ -14106,6 +14108,15 @@ const LOADER_MAX_ARGS: usize = 128;
 static mut LOADER_ARGS: [u8; LOADER_MAX_ARGS] = [0; LOADER_MAX_ARGS];
 static LOADER_ARGS_LEN: AtomicU64 = AtomicU64::new(0);
 static mut LOADER_BUF: [u8; LOADER_BUF_SIZE] = [0; LOADER_BUF_SIZE];
+// M-547: relocalizaciones RELATIVE validadas del ELF en
+// curso (destino y valor, desplazamientos en la ventana).
+// Viven en BSS y no en LoaderHeader: el binario Go PIE trae
+// 5140 (medido) y 8192 pares en la pila del nucleo serian
+// 128 KiB de marco. Un solo programa cargado a la vez, como
+// el resto del cargador.
+const ELF_MAX_RELOCS: usize = 8192;
+static mut ELF_RELOCS: [(usize, usize); ELF_MAX_RELOCS] =
+    [(0, 0); ELF_MAX_RELOCS];
 
 struct LoaderHeader {
     entry: usize,
@@ -14123,11 +14134,9 @@ struct LoaderHeader {
     // CHX1 quedan vacios y manda el camino de siempre.
     elf_copies: [(usize, usize, usize); 8],
     elf_copy_count: usize,
-    // M-534: relocalizaciones R_X86_64_RELATIVE ya validadas
-    // (destino y valor, ambos desplazamientos en la ventana)
-    // y si el ELF es ET_DYN estatico. En CHX1 y ET_EXEC
-    // quedan vacias/falso.
-    elf_relocs: [(usize, usize); 64],
+    // M-534: cuantas relocalizaciones R_X86_64_RELATIVE ya
+    // validadas quedaron en ELF_RELOCS (M-547) y si el ELF
+    // es ET_DYN. En CHX1 y ET_EXEC quedan 0/falso.
     elf_reloc_count: usize,
     elf_es_dyn: bool,
     elf_page_kinds: [u8; USER_WINDOW_PAGES],
@@ -14402,7 +14411,6 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
         es_elf: false,
         elf_copies: [(0, 0, 0); 8],
         elf_copy_count: 0,
-        elf_relocs: [(0, 0); 64],
         elf_reloc_count: 0,
         elf_es_dyn: false,
         elf_page_kinds: [0; USER_WINDOW_PAGES],
@@ -14420,8 +14428,9 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
 // cabeceras, RX de codigo, R de rodata, RW con BSS -- mas
 // segmentos no cargables de solo lectura PT_NOTE,
 // PT_GNU_PROPERTY, PT_GNU_EH_FRAME, PT_GNU_RELRO y
-// PT_GNU_STACK sin X. PT_DYNAMIC, PT_INTERP y cualquier otro
-// tipo se rechazan limpios: sin enlazado dinamico todavia.
+// PT_GNU_STACK sin X. PT_DYNAMIC y PT_INTERP solo en ET_DYN
+// sin DT_NEEDED (M-534/M-547); cualquier otro tipo se
+// rechaza limpio: sin enlazado dinamico todavia.
 // La imagen se mapea conservando la distribucion relativa de
 // los PT_LOAD desde la vaddr menor alineada a pagina, con
 // clase por pagina (R/RX -> RX, RW -> RW+NX; una pagina que
@@ -14528,7 +14537,17 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             continue;
         }
         if p_type == 3 {
-            return Err("ELF con interprete PT_INTERP no soportado");
+            // M-547: PT_INTERP solo en ET_DYN y solo si el
+            // PT_DYNAMIC no trae DT_NEEDED (validado abajo):
+            // es la forma del binario Go -buildmode=pie, que
+            // declara interprete pero no depende de ninguna
+            // biblioteca; el kernel aplica el mismo las
+            // RELATIVE e ignora el interprete, que no existe
+            // en ChaseOS. Con DT_NEEDED sigue rechazado.
+            if e_type != 3 {
+                return Err("PT_INTERP en ELF que no es ET_DYN");
+            }
+            continue;
         }
         if p_type != 1 {
             // No cargables que una herramienta real emite y
@@ -14536,7 +14555,9 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             // GNU, eh_frame, relro y pila sin ejecutar. Todo
             // lo demas (dinamico, interprete) es otra etapa.
             match p_type {
-                4 | 0x6474_e550 | 0x6474_e552 | 0x6474_e553 => continue,
+                // 6 = PT_PHDR (la forma PIE lo trae, M-547):
+                // solo describe las cabeceras, no pide nada.
+                4 | 6 | 0x6474_e550 | 0x6474_e552 | 0x6474_e553 => continue,
                 0x6474_e551 => {
                     if flags & 1 != 0 {
                         return Err("pila ELF ejecutable no permitida");
@@ -14674,9 +14695,8 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     // eso ya seria enlazado dinamico de verdad. Las unicas
     // relocalizaciones son R_X86_64_RELATIVE (tipo 8, sin
     // simbolo) con destino alineado dentro de un PT_LOAD RW
-    // y valor dentro de la imagen; maximo 64, sin destinos
+    // y valor dentro de la imagen; maximo 8192 (M-547), sin destinos
     // repetidos. Todo se valida antes de tocar paginas.
-    let mut relocs = [(0usize, 0usize); 64];
     let mut reloc_count = 0usize;
     if e_type == 3 {
         let (d_offset, d_vaddr, d_filesz) = match dynamic {
@@ -14708,7 +14728,7 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
                 // STRTAB, SYMTAB, STRSZ, DEBUG, FLAGS,
                 // FLAGS_1, GNU_HASH: metadatos del propio
                 // binario, no piden nada al cargador.
-                5 | 6 | 10 | 21 | 30 | 0x6fff_fffb | 0x6fff_fef5 => {}
+                4 | 5 | 6 | 10 | 21 | 30 | 0x6fff_fffb | 0x6fff_fef5 => {}
                 11 => {
                     if valor != 24 {
                         return Err("SYMENT dinamico ELF no es 24");
@@ -14739,7 +14759,7 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             return Err("DT_RELASZ ELF no es multiplo de 24");
         }
         let total_rela = (rela_sz / 24) as usize;
-        if total_rela > 64 {
+        if total_rela > ELF_MAX_RELOCS {
             return Err("demasiadas relocalizaciones ELF");
         }
         if let Some(conteo) = rela_count_tag {
@@ -14789,10 +14809,16 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
                     return Err("destino de relocalizacion ELF fuera de un RW");
                 }
                 let destino = (r_offset - image_base) as usize;
-                if relocs[..reloc_count].iter().any(|&(d, _)| d == destino) {
+                // M-547: duplicados contra la tabla en BSS;
+                // con miles de RELATIVE (Go: 5140) el barrido
+                // es cuadratico pero acotado por ELF_MAX_RELOCS
+                // y ocurre una vez por carga, antes de tocar
+                // paginas.
+                let tabla = &*ptr::addr_of!(ELF_RELOCS);
+                if tabla[..reloc_count].iter().any(|&(d, _)| d == destino) {
                     return Err("destino de relocalizacion ELF repetido");
                 }
-                relocs[reloc_count] =
+                (*ptr::addr_of_mut!(ELF_RELOCS))[reloc_count] =
                     (destino, (r_addend as u64 - image_base) as usize);
                 reloc_count += 1;
             }
@@ -14809,7 +14835,6 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         es_elf: true,
         elf_copies: copies,
         elf_copy_count: load_count,
-        elf_relocs: relocs,
         elf_reloc_count: reloc_count,
         elf_es_dyn: e_type == 3,
         elf_page_kinds: page_kinds,
@@ -14888,7 +14913,10 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         }
         prepare_user_pages_plan(
             &copias[..header.elf_copy_count],
-            &header.elf_relocs[..header.elf_reloc_count],
+            core::slice::from_raw_parts(
+                ptr::addr_of!(ELF_RELOCS) as *const (usize, usize),
+                header.elf_reloc_count,
+            ),
             &header.elf_page_kinds,
             header.elf_total_pages,
         )
@@ -15050,6 +15078,14 @@ unsafe fn report_loader() {
     // 89 si la ventana de 511 paginas lo cargo entero: es el
     // sitio que la imagen Go completa necesita.
     let giga = loader_run(b"GIGA.CHX");
+    // M-547: GOPIE.ELF tiene la forma del binario Go PIE
+    // (init-gopie/gopie.c, -pie --hash-style=sysv): PT_INTERP
+    // declarado sin DT_NEEDED, DT_HASH y 6000
+    // relocalizaciones RELATIVE, mas que las 5140 medidas en
+    // el init Go -buildmode=pie y de largo sobre el tope
+    // viejo de 64. Solo sale 90 si los 6000 punteros quedaron
+    // relocalizados contra la direccion real de carga.
+    let gopie = loader_run(b"GOPIE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15146,6 +15182,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_2MIB_OK\n");
     } else {
         print("cargador: la verificacion de ventana 2 MiB no paso, sin OK\n");
+    }
+    // M-547: el marcador forma Go solo sale si GOPIE.ELF
+    // salio 90 (6000 RELATIVE aplicadas, PT_INTERP sin
+    // DT_NEEDED ignorado, DT_HASH aceptado) y el nucleo
+    // sigue vivo en la version nueva.
+    if gopie == Ok(90) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_GO_PIE_OK\n");
+    } else {
+        print("cargador: la verificacion forma Go PIE no paso, sin OK\n");
     }
 }
 
