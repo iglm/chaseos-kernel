@@ -41,6 +41,17 @@
 // -14, sin copiar nada. Asi el init relee su constancia sin
 // depender del comando de consola. Verificada desde anillo 3
 // con CHASEOS_RUST_INIT_LOG_READ_OK.
+// Contrato de red (M-499): encima del kernel propio la
+// llamada 18 red, de solo lectura, entrega con el selector 0
+// si hay tarjeta virtio-net legacy en PCI (1) o no (0), sin
+// inicializarla ni fingir enlace o IP; el selector 1 cuenta
+// las entradas guardadas en la cache DNS del nucleo, el 2
+// sus desalojos y el 3 su capacidad (8); otro selector
+// devuelve -22. Asi el init sabe si puede pedir red antes de
+// intentarlo; el DHCP de hoy vive dentro del comando `red` y
+// todavia no deja estado persistente, y WiFi real sigue chip
+// por chip esperando hardware. Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_NET_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

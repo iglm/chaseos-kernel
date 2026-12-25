@@ -1809,3 +1809,33 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   relocalización), sin hubs, sin WiFi real todavía.
   Evidencia
   `evidencia/prueba-qemu-m498-init-log-rotate-2026-12-24.log`.
+- **Llamada 18 red para el init** (M-499, marcador
+  `CHASEOS_RUST_INIT_NET_OK`, versión de la ventanilla
+  `0x000C001C`): primera ventanilla de red del init, de solo
+  lectura. El selector 0 dice si hay una tarjeta virtio-net
+  legacy en PCI (1) o no (0), buscada sin inicializarla ni
+  tocar sus registros; el 1 cuenta las entradas guardadas en
+  la caché DNS del núcleo, el 2 sus desalojos y el 3 su
+  capacidad (8); otro selector devuelve `-22`. Así el init
+  sabe si puede pedir red antes de intentarlo, sin que el
+  núcleo finja enlace ni IP: el DHCP de hoy vive dentro del
+  comando `red` y todavía no deja estado persistente que
+  entregar. En QEMU: `syscall red virtio-net presente 1
+  cache dns entradas 5 desalojos 1 capacidad 8 selector
+  invalido devolvio -22`, el programa de anillo 3 exigió lo
+  mismo (presencia 0/1, entradas dentro de la capacidad,
+  capacidad exacta 8, selector 99 en `-22`) antes de salir
+  42, y el núcleo releyó los selectores con la misma
+  coherencia (`usuario red virtio-net presente 1 cache dns
+  entradas 5 desalojos 1 capacidad 8`). `chase-init-go`
+  documenta el contrato (`go vet` y `go test` verdes).
+  Suite: 96 marcadores derivados, 95 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 994
+  ticks/s, EFI 624640 bytes. Límites honestos: solo
+  presencia y contadores (sin resolución DNS ni conexión
+  desde el init todavía, sin estado DHCP persistente), el
+  binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía (chip
+  por chip espera hardware; ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m499-init-net-2026-12-24.log`.

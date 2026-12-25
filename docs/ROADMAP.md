@@ -778,6 +778,32 @@ aplique, prueba en hardware real declarada como tal.
    o la ventanilla de red para el init; WiFi chip por chip
    sigue esperando hardware real.
 
+6ai. ✅ M-499 llamada 18 red para el init (2026-12-24):
+   primera ventanilla de red del init, de solo lectura:
+   selector 0 = 1 si hay virtio-net legacy en PCI o 0 si
+   no, buscada sin inicializarla ni tocar sus registros;
+   1 = entradas guardadas en la cache DNS, 2 = desalojos,
+   3 = capacidad (8); otro selector `-22`. Sin fingir
+   enlace ni IP: el DHCP de hoy vive dentro del comando
+   `red` y todavia no deja estado persistente. Version de
+   la ventanilla `0x000C001C`. En QEMU: presente 1, cache
+   dns entradas 5, desalojos 1, capacidad 8, selector
+   invalido `-22`, verificado tambien desde anillo 3 antes
+   de salir 42; `chase-init-go` documenta el contrato.
+   Marcador `CHASEOS_RUST_INIT_NET_OK`. Suite: 96
+   derivados, 95 exigibles, 1 exento ath9k, 994 ticks/s,
+   EFI 624640 bytes. Limites: solo presencia y contadores,
+   sin resolucion ni conexion desde el init todavia, el
+   binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m499-init-net-2026-12-24.log`.
+   Siguiente paso: resolucion DNS o estado DHCP persistente
+   para el init, compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado) o persistencia del registro en disco acotado;
+   WiFi chip por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

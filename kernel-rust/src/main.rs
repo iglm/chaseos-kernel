@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001B (etapa 12, revision 27:
-//     M-498 con rotacion del registro fechado del init).
+//   3 version: devuelve 0x000C001C (etapa 12, revision 28:
+//     M-499 con llamada 18 red para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3014,6 +3014,18 @@ unsafe fn idt_init() {
 //     sin copiar un solo byte en ninguno de los rechazos. Es
 //     como el init relee su constancia (y la del nucleo) sin
 //     depender del comando de consola `registro`.
+//  18 red (M-499): rdi = selector; 0 = 1 si hay una tarjeta
+//     virtio-net legacy en PCI (vendedor 0x1AF4, dispositivo
+//     0x1000) o 0 si no, buscada en solo lectura sin
+//     inicializarla ni tocar sus registros; 1 = entradas
+//     guardadas en la cache DNS, 2 = desalojos de esa cache,
+//     3 = capacidad de la cache (8); otro selector devuelve
+//     -22. Es la primera ventanilla de red del init: saber si
+//     hay tarjeta y como esta la cache antes de pedir una
+//     resolucion o una conexion, sin fingir enlace ni IP (el
+//     DHCP de hoy vive dentro del comando `red` y todavia no
+//     deja estado persistente que entregar; limite declarado).
+//     WiFi real sigue chip por chip esperando hardware.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3022,7 +3034,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001B;
+const SYSCALL_VERSION: u64 = 0x000C_001C;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3507,6 +3519,32 @@ unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
     Ok(n)
 }
 
+// Busqueda en solo lectura de la virtio-net legacy en PCI
+// (M-499, llamada 18 selector 0): mismo barrido que el comando
+// `red` (buses 0..=255, funciones de dispositivos multifuncion)
+// pero sin habilitar E/S ni bus mastering ni tocar la tarjeta:
+// solo lee el identificador de configuracion. Devuelve 1 si
+// esta y 0 si no; no afirma enlace, MAC ni IP.
+unsafe fn virtio_net_present() -> u64 {
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                if id & 0xFFFF == 0x1AF4 && (id >> 16) & 0xFFFF == 0x1000 {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3868,6 +3906,20 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 total as u64
             }
         }
+        // 18 red (M-499): ver la ABI arriba. Solo lectura:
+        // ningun selector inicializa la tarjeta ni resuelve
+        // nombres; la cache se cuenta tal como esta, sin
+        // desalojar vencidas al contar (eso lo hace la
+        // consulta del comando `red`).
+        18 => unsafe {
+            match arg1 {
+                0 => virtio_net_present(),
+                1 => dns_cache_occupancy(),
+                2 => DNS_CACHE_EVICTIONS,
+                3 => DNS_CACHE_SLOTS as u64,
+                _ => (-22i64) as u64,
+            }
+        },
         _ => (-38i64) as u64,
     }
 }
@@ -4111,6 +4163,25 @@ unsafe fn report_syscall() {
     print(" capacidad invalida devolvio ");
     print_i64(log_tail_bad as i64);
     print(" (llamada 17, cola final del registro del init)\n");
+    // M-499: llamada 18 red desde anillo 0: presencia de la
+    // virtio-net en PCI (0 o 1, sin inicializarla), entradas
+    // y capacidad de la cache DNS y selector inventado -22.
+    let net_present = syscall(18, 0, 0);
+    let net_dns_entries = syscall(18, 1, 0);
+    let net_dns_evictions = syscall(18, 2, 0);
+    let net_dns_capacity = syscall(18, 3, 0);
+    let net_bad = syscall(18, 99, 0);
+    print("syscall red virtio-net presente ");
+    print_u64(net_present);
+    print(" cache dns entradas ");
+    print_u64(net_dns_entries);
+    print(" desalojos ");
+    print_u64(net_dns_evictions);
+    print(" capacidad ");
+    print_u64(net_dns_capacity);
+    print(" selector invalido devolvio ");
+    print_i64(net_bad as i64);
+    print(" (llamada 18, red para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4157,7 +4228,11 @@ unsafe fn report_syscall() {
         && log_tail[0] == b'['
         && log_tail[log_copied - 1] == b'\n'
         && log_tail_bad as i64 == -22
-        && after == before + 32
+        && net_present <= 1
+        && net_dns_capacity == DNS_CACHE_SLOTS as u64
+        && net_dns_entries <= net_dns_capacity
+        && net_bad as i64 == -22
+        && after == before + 37
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4218,7 +4293,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001b",
+    "cmp rax, 0x000c001c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4529,6 +4604,31 @@ global_asm!(
     "mov rsi, 8",
     "int 0x80",
     "cmp rax, -14",
+    "jne 3f",
+    // M-499: llamada 18 red desde anillo 3, como la usara el
+    // init antes de pedir red: presencia virtio-net 0 o 1
+    // (en hardware sin esa tarjeta es 0 honesto, no fallo),
+    // entradas de la cache DNS no mayores que su capacidad,
+    // capacidad exacta 8 y selector inventado 99 en -22.
+    "mov rax, 18",
+    "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "mov rax, 18",
+    "mov rdi, 1",
+    "int 0x80",
+    "cmp rax, 8",
+    "ja 3f",
+    "mov rax, 18",
+    "mov rdi, 3",
+    "int 0x80",
+    "cmp rax, 8",
+    "jne 3f",
+    "mov rax, 18",
+    "mov rdi, 99",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -6425,6 +6525,36 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_ROTATE_OK\n");
     } else {
         print("usuario rotacion registro: no verifico, sin OK\n");
+    }
+    // M-499: el programa normal solo salio 42 si la llamada
+    // 18 le entrego presencia 0/1, entradas dentro de la
+    // capacidad, capacidad 8 y -22 al selector inventado;
+    // aqui el nucleo relee los mismos selectores y exige la
+    // misma coherencia (en QEMU la virtio-net esta presente,
+    // presente 1; en hardware sin ella seria 0 honesto)
+    // antes de emitir el marcador del init.
+    let net_present = syscall(18, 0, 0);
+    let net_dns_entries = syscall(18, 1, 0);
+    let net_dns_evictions = syscall(18, 2, 0);
+    let net_dns_capacity = syscall(18, 3, 0);
+    print("usuario red virtio-net presente ");
+    print_u64(net_present);
+    print(" cache dns entradas ");
+    print_u64(net_dns_entries);
+    print(" desalojos ");
+    print_u64(net_dns_evictions);
+    print(" capacidad ");
+    print_u64(net_dns_capacity);
+    print(" (llamada 18 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && net_present <= 1
+        && net_dns_capacity == DNS_CACHE_SLOTS as u64
+        && net_dns_entries <= net_dns_capacity
+        && syscall(18, 99, 0) as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_NET_OK\n");
+    } else {
+        print("usuario red: la llamada 18 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
