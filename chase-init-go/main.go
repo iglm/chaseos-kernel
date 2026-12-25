@@ -70,8 +70,8 @@
 // nunca una direccion inventada. Nombre invalido devuelve
 // -22 y un bufer fuera del rango del proceso -14; las
 // mayusculas se normalizan. Todavia no consulta la red desde
-// el init: eso exige iniciar la tarjeta desde usuario,
-// limite declarado. Verificada desde anillo 3 con
+// esta llamada: eso es la llamada 20. Verificada desde
+// anillo 3 con
 // CHASEOS_RUST_INIT_DNS_CACHE_OK.
 // Contrato de resolucion DNS por la red (M-502): la
 // llamada 20 recibe el mismo nombre de texto que la 19;
@@ -82,10 +82,10 @@
 // TTL. Devuelve la IPv4 A empaquetada, o 0 honesto si no
 // hay tarjeta persistente, no hay arriendo vigente o el
 // servidor no responde: nunca una direccion inventada.
-// Invalido -22 y bufer fuera de rango -14. La tarjeta se
-// inicia en el comando `red`, todavia no desde el init
-// (la renovacion del arriendo es la llamada 23, M-506),
-// limites declarados. Verificada desde anillo 3 con
+// Invalido -22 y bufer fuera de rango -14. La tarjeta la
+// inicia el propio init con la llamada 24 (M-507) y la
+// renovacion del arriendo es la llamada 23 (M-506).
+// Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_DNS_NET_OK.
 // Contrato de conexion TCP (M-503): la llamada 21 recibe la
 // IPv4 destino empaquetada (a<<24)|(b<<16)|(c<<8)|d y el
@@ -123,6 +123,20 @@
 // temporizador automatico: el init decide cuando renovar
 // mirando el selector 11 de la llamada 18. Verificada desde
 // anillo 3 con CHASEOS_RUST_INIT_DHCP_RENEW_OK.
+// Contrato de inicio de red (M-507): la llamada 24, sin
+// argumentos (otro valor devuelve -22 sin tocar la tarjeta),
+// busca la virtio-net legacy en PCI, la reinicia, negocia la
+// MAC, monta las colas, hace el DORA DHCP completo y aprende
+// la MAC de la puerta del arriendo con ARP verificado; la
+// tarjeta y el arriendo quedan persistentes para las llamadas
+// 18 a 23 y devuelve los segundos restantes. Sin tarjeta o
+// sin respuesta DHCP/ARP devuelve 0 honesto y la tarjeta no
+// queda viva. Asi el init levanta la red al arrancar sin el
+// comando de consola `red`; si ya estaba viva, la reinicia y
+// reemplaza el estado. Solo virtio-net legacy: WiFi real
+// sigue chip por chip esperando hardware. Verificada desde
+// anillo 3 con CHASEOS_RUST_INIT_NET_START_OK, con las
+// llamadas 20 a 23 corriendo sobre la tarjeta que ella dejo.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

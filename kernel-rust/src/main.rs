@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0022 (etapa 12, revision 34:
-//     M-506 con renovacion DHCP para el init).
+//   3 version: devuelve 0x000C0023 (etapa 12, revision 35:
+//     M-507 con inicio de la tarjeta desde el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3129,6 +3129,24 @@ unsafe fn idt_init() {
 //     temporizador automatico todavia: el init decide
 //     cuando renovar mirando el selector 11 de la llamada
 //     18 (limite declarado).
+//  24 iniciar red (M-507): sin argumentos (rdi y rsi deben
+//     ser 0; otro valor devuelve -22 sin tocar la tarjeta).
+//     Busca la virtio-net legacy en PCI, la reinicia, negocia
+//     la MAC, monta las colas RX/TX, hace el DORA DHCP
+//     completo (Discover/Offer/Request/Ack verificados como
+//     en `red`) y aprende la MAC de la puerta del arriendo
+//     con ARP verificado a esa puerta desde la IP arrendada:
+//     la tarjeta y el arriendo quedan persistentes para las
+//     llamadas 18 a 23 y devuelve los segundos restantes del
+//     arriendo. Es como el init levanta la red al arrancar
+//     sin depender del comando de consola `red`; si la
+//     tarjeta ya estaba viva, la reinicia y reemplaza el
+//     estado (las colas anteriores quedan en la arena sin
+//     reutilizar, declarado). Sin tarjeta, sin MAC negociada
+//     o sin respuesta DHCP/ARP devuelve 0 honesto y la
+//     tarjeta no queda viva: nunca se finge enlace ni IP.
+//     Solo virtio-net legacy por ahora; WiFi real sigue chip
+//     por chip esperando hardware (limite declarado).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3137,7 +3155,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0022;
+const SYSCALL_VERSION: u64 = 0x000C_0023;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -4381,6 +4399,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             unsafe { dhcp_renew_persistent() }
         }
+        // 24 iniciar red (M-507): ver la ABI arriba.
+        // Argumento distinto de cero devuelve -22 sin tocar
+        // la tarjeta.
+        24 => {
+            if arg1 != 0 || arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            unsafe { net_start_persistent() }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4787,6 +4814,24 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(dhcp_renew_bad as i64);
     print(" (llamada 23, renovar arriendo DHCP para el init)\n");
+    // M-507: llamada 24 iniciar la tarjeta desde anillo 0.
+    // Reinicia la virtio-net, repite el DORA y el ARP a la
+    // puerta y deja tarjeta y arriendo persistentes: con
+    // tarjeta presente debe devolver los segundos restantes
+    // y el arriendo debe seguir vigente con IP; sin tarjeta,
+    // 0 honesto. Argumento distinto de cero devuelve -22.
+    let net_start = syscall(24, 0, 0);
+    let net_start_bad = syscall(24, 1, 0);
+    let net_start_live = syscall(18, 4, 0);
+    let net_start_ip = syscall(18, 5, 0);
+    let net_start_remaining = syscall(18, 11, 0);
+    print("syscall red iniciar devolvio ");
+    print_u64(net_start);
+    print(" restante s ");
+    print_u64(net_start_remaining);
+    print(" argumento invalido devolvio ");
+    print_i64(net_start_bad as i64);
+    print(" (llamada 24, iniciar la tarjeta desde el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4876,7 +4921,15 @@ unsafe fn report_syscall() {
             && dhcp_remaining_after <= dhcp_lease)
             || (dhcp_live == 0 && dhcp_renew == 0 && dhcp_remaining_after == 0))
         && dhcp_renew_bad as i64 == -22
-        && after == before + 60
+        && ((net_present == 1
+            && net_start > 0
+            && net_start_live == 1
+            && net_start_ip != 0
+            && net_start_remaining > 0
+            && net_start <= net_start_remaining + 1)
+            || (net_present == 0 && net_start == 0))
+        && net_start_bad as i64 == -22
+        && after == before + 65
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4937,7 +4990,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0022",
+    "cmp rax, 0x000c0023",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5351,6 +5404,29 @@ global_asm!(
     "mov rsi, 8",
     "int 0x80",
     "cmp rax, -14",
+    "jne 3f",
+    // M-507: llamada 24 iniciar la tarjeta desde anillo
+    // 3, como la usara el init al arrancar antes de pedir
+    // DNS o TCP: reinicia la virtio-net, repite DORA y ARP
+    // a la puerta y devuelve los segundos restantes del
+    // arriendo, o 0 honesto sin tarjeta/respuesta; nunca
+    // un negativo. Argumento distinto de cero devuelve
+    // -22 sin tocar la tarjeta. Las llamadas 20 a 23 de
+    // abajo corren sobre la tarjeta que esta llamada dejo
+    // persistente, no sobre la del comando `red`.
+    "mov rax, 24",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "js 3f",
+    "9:",
+    "mov rax, 24",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     // M-502: llamada 20 resolver DNS por la red desde
     // anillo 3, como la usara el init antes de conectar:
@@ -7647,6 +7723,42 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DHCP_RENEW_OK\n");
     } else {
         print("usuario dhcp renovar: la llamada 23 no verifico, sin OK\n");
+    }
+    // M-507: el programa normal solo salio 42 si la
+    // llamada 24 le inicio la tarjeta (segundos restantes
+    // positivos) o le devolvio 0 honesto sin red, y -22 al
+    // argumento invalido, y las llamadas 20 a 23 corrieron
+    // sobre esa tarjeta; aqui el nucleo repite el inicio
+    // completo (reinicio, DORA y ARP a la puerta) y exige
+    // arriendo vigente con IP y restante positivo antes
+    // del marcador.
+    let net_start = syscall(24, 0, 0);
+    let net_start_bad = syscall(24, 1, 0);
+    let net_start_live = syscall(18, 4, 0);
+    let net_start_ip = syscall(18, 5, 0);
+    let net_start_total = syscall(18, 10, 0);
+    let net_start_remaining = syscall(18, 11, 0);
+    print("usuario red iniciar devolvio ");
+    print_u64(net_start);
+    print(" restante s ");
+    print_u64(net_start_remaining);
+    print(" argumento invalido devolvio ");
+    print_i64(net_start_bad as i64);
+    print(" (llamada 24 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1
+            && net_start > 0
+            && net_start <= net_start_total
+            && net_start_live == 1
+            && net_start_ip != 0
+            && net_start_remaining > 0
+            && net_start_remaining <= net_start_total)
+            || (dhcp_live == 0 && net_start == 0))
+        && net_start_bad as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_NET_START_OK\n");
+    } else {
+        print("usuario red iniciar: la llamada 24 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12768,6 +12880,282 @@ unsafe fn dhcp_renew_persistent() -> u64 {
     NET_RX_IDX = rx_idx;
     NET_TX_IDX = tx_idx;
     resultado
+}
+
+// M-507: inicio de la tarjeta desde el init (llamada 24).
+// Mismo criterio verificado del comando `red`, sin depender
+// de la consola: PCI virtio-net legacy, E/S + bus mastering,
+// reinicio del dispositivo, MAC negociada (sin
+// VIRTIO_NET_F_MAC no se inventa una), colas RX/TX nuevas,
+// DORA DHCP completo con xid distinto por llamada y ARP a
+// la puerta del arriendo desde la IP arrendada para aprender
+// su MAC (sin suponer la red 10.0.2.0/24 de la prueba: la
+// puerta sale del Ack). Solo con Ack y ARP verificados la
+// tarjeta y el arriendo quedan persistentes para las
+// llamadas 18 a 23, con los indices de anillo en la misma
+// convencion de M-502 (siguiente indice a republicar y
+// esperar), y devuelve los segundos restantes. Si algo no
+// verifica, el dispositivo se reinicia, las colas nuevas
+// vuelven a la arena, la tarjeta no queda viva y devuelve
+// 0 honesto. Si ya estaba viva, este inicio la reinicia y
+// reemplaza el estado; las colas anteriores quedan en la
+// arena sin reutilizar (decenas de KiB por inicio,
+// declarado, igual que cada corrida de `red`). La puerta
+// int 0x80 apago IF y las esperas duermen con hlt por
+// ticks: sti antes de esperar y cli antes de volver, igual
+// que las llamadas 20 a 23.
+unsafe fn net_start_persistent() -> u64 {
+    let mut found: Option<(u32, u32, u32)> = None;
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            let id0 = pci_read(bus, dev, 0, 0);
+            if id0 & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = (pci_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+            let funcs = if header & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = if func == 0 { id0 } else { pci_read(bus, dev, func, 0) };
+                if id & 0xFFFF == 0x1AF4 && (id >> 16) & 0xFFFF == 0x1000 {
+                    found = Some((bus, dev, func));
+                }
+            }
+        }
+    }
+    let (bus, dev, func) = match found {
+        Some(v) => v,
+        None => {
+            NET_LIVE = false;
+            return 0;
+        }
+    };
+    let cmd = pci_read(bus, dev, func, 0x04);
+    pci_write(bus, dev, func, 0x04, cmd | 0x0005); // E/S + bus mastering
+    let bar0 = pci_read(bus, dev, func, 0x10);
+    if bar0 & 0x1 == 0 {
+        NET_LIVE = false;
+        return 0;
+    }
+    let io = (bar0 & !0x3) as u16;
+    outb(io + 0x12, 0x00);
+    outb(io + 0x12, 0x01); // ACKNOWLEDGE
+    outb(io + 0x12, 0x03); // + DRIVER
+    let host_features = inl(io);
+    const F_MAC: u32 = 1 << 5;
+    if host_features & F_MAC == 0 {
+        outb(io + 0x12, 0x00);
+        NET_LIVE = false;
+        return 0;
+    }
+    outl(io + 0x04, F_MAC);
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = inb(io + 0x14 + i as u16);
+    }
+    let mark = arena_mark();
+    let rx = net_queue_setup(io, 0, true, true);
+    let tx = net_queue_setup(io, 1, false, false);
+    let (rx, tx) = match (rx, tx) {
+        (Some(r), Some(t)) => (r, t),
+        _ => {
+            outb(io + 0x12, 0x00);
+            arena_rewind(mark);
+            NET_LIVE = false;
+            return 0;
+        }
+    };
+    outb(io + 0x12, 0x07); // ACK | DRIVER | DRIVER_OK
+    outw(io + 0x10, 0); // avisar: hay buffer RX publicado
+    let seq_no = NET_DHCP_SEQ;
+    NET_DHCP_SEQ = NET_DHCP_SEQ.wrapping_add(1);
+    let xid: u32 = 0x4348_4900 | seq_no as u32; // "CHI" + secuencia
+    // Indices frescos: RX ya publicado por net_queue_setup
+    // (avail 1) y TX empieza en 1, como en el ARP de `red`.
+    let mut rx_idx: u16 = 1;
+    let mut tx_idx: u16 = 1;
+    asm!("sti", options(nomem, nostack));
+    let discover_tx = dhcp_send(&tx, io, tx_idx, &mac, xid, 1, None, None);
+    tx_idx += 1;
+    let mut offer: Option<DhcpReply> = None;
+    if discover_tx {
+        for _ in 0..4 {
+            match net_wait_used(&rx, rx_idx) {
+                Some(len) => {
+                    let parsed = dhcp_parse(rx.buffer.add(10), len, &mac, xid);
+                    rx_idx += 1;
+                    if let Some(rep) = parsed {
+                        if rep.msg == 2 {
+                            offer = Some(rep);
+                            break;
+                        }
+                    }
+                    net_repost(&rx, io, 0, rx_idx);
+                }
+                None => break,
+            }
+        }
+    }
+    let mut ack_ok: Option<DhcpReply> = None;
+    if let Some(off) = &offer {
+        net_repost(&rx, io, 0, rx_idx);
+        let request_tx = dhcp_send(
+            &tx,
+            io,
+            tx_idx,
+            &mac,
+            xid,
+            3,
+            Some(off.yiaddr),
+            Some(off.server),
+        );
+        tx_idx += 1;
+        if request_tx {
+            for _ in 0..4 {
+                match net_wait_used(&rx, rx_idx) {
+                    Some(len) => {
+                        let parsed = dhcp_parse(rx.buffer.add(10), len, &mac, xid);
+                        rx_idx += 1;
+                        if let Some(ack) = parsed {
+                            if ack.msg == 5
+                                && ack.yiaddr == off.yiaddr
+                                && ack.yiaddr != [0, 0, 0, 0]
+                                && ack.server == off.server
+                                && ack.server != [0, 0, 0, 0]
+                                && ack.mask != [0, 0, 0, 0]
+                                && ack.router != [0, 0, 0, 0]
+                                && ack.dns != [0, 0, 0, 0]
+                                && ack.lease > 0
+                            {
+                                ack_ok = Some(ack);
+                                break;
+                            }
+                        }
+                        net_repost(&rx, io, 0, rx_idx);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    // ARP a la puerta del arriendo, desde la IP arrendada,
+    // para aprender su MAC sin suponer ninguna red.
+    let mut gateway_mac = [0u8; 6];
+    let mut arp_ok = false;
+    if let Some(ack) = &ack_ok {
+        let f = tx.buffer.add(10);
+        for i in 0..60usize {
+            ptr::write_volatile(f.add(i), 0);
+        }
+        for i in 0..6 {
+            ptr::write_volatile(f.add(i), 0xFF);
+            ptr::write_volatile(f.add(6 + i), mac[i]);
+            ptr::write_volatile(f.add(22 + i), mac[i]);
+        }
+        ptr::write_volatile(f.add(12), 0x08);
+        ptr::write_volatile(f.add(13), 0x06); // ethertype ARP
+        ptr::write_volatile(f.add(15), 1); // htype Ethernet
+        ptr::write_volatile(f.add(16), 0x08); // ptype IPv4
+        ptr::write_volatile(f.add(18), 6); // hlen
+        ptr::write_volatile(f.add(19), 4); // plen
+        ptr::write_volatile(f.add(21), 1); // oper solicitud
+        for (i, b) in ack.yiaddr.iter().enumerate() {
+            ptr::write_volatile(f.add(28 + i), *b); // IP origen
+        }
+        for (i, b) in ack.router.iter().enumerate() {
+            ptr::write_volatile(f.add(38 + i), *b); // puerta buscada
+        }
+        ptr::write_volatile(tx.queue.add(8) as *mut u32, 10 + 60);
+        net_repost(&rx, io, 0, rx_idx);
+        net_repost(&tx, io, 1, tx_idx);
+        let arp_tx = net_wait_used(&tx, tx_idx);
+        tx_idx += 1;
+        if arp_tx.is_some() {
+            for _ in 0..4 {
+                match net_wait_used(&rx, rx_idx) {
+                    Some(len) => {
+                        let mut verificada = false;
+                        if len >= 10 + 42 {
+                            let r = rx.buffer.add(10);
+                            let mut rmac = [0u8; 6];
+                            let mut smac = [0u8; 6];
+                            let mut tmac = [0u8; 6];
+                            let mut sender = [0u8; 6];
+                            for i in 0..6 {
+                                rmac[i] = ptr::read_volatile(r.add(i));
+                                smac[i] = ptr::read_volatile(r.add(6 + i));
+                                sender[i] = ptr::read_volatile(r.add(22 + i));
+                                tmac[i] = ptr::read_volatile(r.add(32 + i));
+                            }
+                            let sip = [
+                                ptr::read_volatile(r.add(28)),
+                                ptr::read_volatile(r.add(29)),
+                                ptr::read_volatile(r.add(30)),
+                                ptr::read_volatile(r.add(31)),
+                            ];
+                            let tip = [
+                                ptr::read_volatile(r.add(38)),
+                                ptr::read_volatile(r.add(39)),
+                                ptr::read_volatile(r.add(40)),
+                                ptr::read_volatile(r.add(41)),
+                            ];
+                            verificada = rmac == mac
+                                && tmac == mac
+                                && sender == smac
+                                && ptr::read_volatile(r.add(12)) == 0x08
+                                && ptr::read_volatile(r.add(13)) == 0x06
+                                && ptr::read_volatile(r.add(21)) == 2
+                                && sip == ack.router
+                                && tip == ack.yiaddr;
+                            if verificada {
+                                gateway_mac = smac;
+                            }
+                        }
+                        rx_idx += 1;
+                        if verificada {
+                            arp_ok = true;
+                            break;
+                        }
+                        net_repost(&rx, io, 0, rx_idx);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    asm!("cli", options(nomem, nostack));
+    match ack_ok {
+        Some(ack) if arp_ok => {
+            DHCP_IP = ack.yiaddr;
+            DHCP_MASK = ack.mask;
+            DHCP_ROUTER = ack.router;
+            DHCP_DNS = ack.dns;
+            DHCP_SERVER = ack.server;
+            DHCP_LEASE_SECS = ack.lease;
+            DHCP_ACQUIRED_TICK = APIC_TICKS.load(Ordering::Relaxed);
+            DHCP_LEASE_VALID = true;
+            NET_LIVE = true;
+            NET_IO = io;
+            NET_RX_QUEUE = rx.queue as u64;
+            NET_RX_BUFFER = rx.buffer as u64;
+            NET_RX_USED_OFF = rx.used_off;
+            NET_RX_QSIZE = rx.qsize;
+            NET_TX_QUEUE = tx.queue as u64;
+            NET_TX_BUFFER = tx.buffer as u64;
+            NET_TX_USED_OFF = tx.used_off;
+            NET_TX_QSIZE = tx.qsize;
+            NET_MAC = mac;
+            NET_GATEWAY_MAC = gateway_mac;
+            NET_RX_IDX = rx_idx;
+            NET_TX_IDX = tx_idx;
+            dhcp_lease_remaining_secs()
+        }
+        _ => {
+            NET_LIVE = false;
+            outb(io + 0x12, 0x00);
+            arena_rewind(mark);
+            0
+        }
+    }
 }
 
 // Etapa 10d (M-410): cliente TCP/IPv4 propio minimo, cero

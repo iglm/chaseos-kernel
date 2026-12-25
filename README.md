@@ -2047,3 +2047,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   por chip espera hardware; ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m506-init-dhcp-renovar-2026-12-25.log`.
+- **Inicio de la tarjeta desde el init** (M-507, marcador
+  `CHASEOS_RUST_INIT_NET_START_OK`, versión de la ventanilla
+  `0x000C0023`): la llamada 24, sin argumentos (otro valor
+  devuelve -22 sin tocar la tarjeta), busca la virtio-net
+  legacy en PCI, la reinicia, negocia la MAC, monta las
+  colas RX/TX, hace el DORA DHCP completo (Discover/Offer/
+  Request/Ack verificados, xid distinto por llamada) y
+  aprende la MAC de la puerta del arriendo con ARP
+  verificado a esa puerta desde la IP arrendada, sin
+  suponer la red de la prueba. La tarjeta y el arriendo
+  quedan persistentes para las llamadas 18 a 23 y devuelve
+  los segundos restantes: así el init levanta la red al
+  arrancar sin depender del comando de consola `red`. Si ya
+  estaba viva, la reinicia y reemplaza el estado (las colas
+  anteriores quedan en la arena sin reutilizar, declarado).
+  Sin tarjeta, sin MAC negociada o sin respuesta DHCP/ARP
+  devuelve 0 honesto y la tarjeta no queda viva. En QEMU:
+  `syscall red iniciar devolvio 86400 restante s 86400` en
+  anillo 0 y el programa de anillo 3 inició la tarjeta antes
+  de pedir DNS, TCP y renovación, que corrieron sobre la
+  tarjeta que ella dejó, con la repetición del núcleo
+  devolviendo también 86400. `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 103
+  marcadores derivados, 102 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 978 ticks/s,
+  EFI 643584 bytes. Límites honestos: solo virtio-net legacy
+  (e1000 y WiFi chip por chip siguen esperando su turno y
+  hardware), sin temporizador automático de renovación, el
+  binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m507-init-red-iniciar-2026-12-25.log`.

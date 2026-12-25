@@ -987,6 +987,36 @@ aplique, prueba en hardware real declarada como tal.
    persistencia del registro en disco acotado; WiFi chip
    por chip sigue esperando hardware real.
 
+6ap. ✅ M-507 inicio de la tarjeta desde el init
+   (2026-12-25): la llamada 24, sin argumentos (otro valor
+   -22 sin tocar la tarjeta), busca la virtio-net legacy en
+   PCI, la reinicia, negocia la MAC, monta colas RX/TX,
+   hace el DORA DHCP completo verificado con xid distinto
+   por llamada y aprende la MAC de la puerta del arriendo
+   con ARP verificado a esa puerta desde la IP arrendada,
+   sin suponer la red de la prueba. Tarjeta y arriendo
+   quedan persistentes para las llamadas 18 a 23 y devuelve
+   los segundos restantes; si ya estaba viva la reinicia y
+   reemplaza el estado (colas anteriores en la arena sin
+   reutilizar, declarado). Sin tarjeta o sin respuesta
+   DHCP/ARP devuelve 0 honesto y la tarjeta no queda viva.
+   Version de la ventanilla `0x000C0023`. En QEMU: devolvio
+   86400 restante s 86400 en anillo 0, anillo 3 (con DNS,
+   TCP y renovacion corriendo sobre la tarjeta que ella
+   dejo) y repeticion del nucleo. Marcador
+   `CHASEOS_RUST_INIT_NET_START_OK`. Suite: 103 derivados,
+   102 exigibles, 1 exento ath9k, 978 ticks/s, EFI 643584
+   bytes. Limites: solo virtio-net legacy, sin temporizador
+   automatico de renovacion, el binario Go aun no corre
+   encima (sin ELF ni relocalizacion), sin hubs, sin WiFi
+   real todavia. Evidencia
+   `evidencia/prueba-qemu-m507-init-red-iniciar-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), persistencia del registro en disco acotado, o
+   temporizador de renovacion DHCP en el nucleo; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
