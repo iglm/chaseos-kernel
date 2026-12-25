@@ -3302,3 +3302,72 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m573-senales-2026-12-25.log`.
+
+
+- **madvise estilo Linux** (M-574, marcador
+  `CHASEOS_RUST_LINUX_MADVISE_OK`, versión de la
+  ventanilla `0x000C0047`): decimotercera pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572 y las señales de
+  M-573. Es la llamada con la que el runtime Go
+  devuelve memoria del montón al sistema: `madvise`
+  (28) con `MADV_DONTNEED` (4) y `MADV_FREE` (8).
+  Orden de validación de Linux declarado: dirección
+  no alineada a página da -22 EINVAL primero;
+  longitud que desborda al redondear a página o el
+  fin del rango da -22; longitud 0 devuelve 0 antes
+  de mirar el consejo, como Linux; consejo
+  desconocido da -22. La longitud se redondea hacia
+  arriba a páginas enteras, como Linux. Los consejos
+  de patrón `MADV_NORMAL` (0), `MADV_RANDOM` (1),
+  `MADV_SEQUENTIAL` (2) y `MADV_WILLNEED` (3) se
+  aceptan sin efecto declarado (no hay readahead que
+  ajustar) y el contenido queda intacto.
+  `MADV_DONTNEED` tiene efecto real: las páginas
+  vuelven a cero sin desmapear, como Linux, y siguen
+  escribibles si su protección lo permite.
+  `MADV_FREE` se comporta como `DONTNEED` inmediato
+  declarado: Linux permite que el contenido se
+  pierda y aquí se pierde de una vez, sin fingir
+  pereza que no existe. Solo sobre páginas asignadas
+  de la arena `mmap` propia: rango fuera de la arena
+  (código, datos o pila de la imagen incluidos), no
+  asignado o cruzando a páginas no asignadas da -12
+  ENOMEM como Linux ante un rango no mapeado,
+  validando el rango entero antes de tocar un byte,
+  sin efectos parciales y sin corromper la imagen,
+  declarado. Otros consejos de Linux dan -22
+  declarados, no implementados todavía. La prueba es
+  `init-madvise/madvise.c` compilado en cada corrida
+  con `cc -nostdlib -pie --hash-style=sysv`:
+  `MADV.ELF` de 13968 bytes, clusters 3900 a 3913,
+  código 2750, datos 224, entrada 5584; desde anillo
+  3 verifica todo lo anterior escribiendo patrones y
+  releyéndolos (patrón intacto tras consejos de
+  patrón y tras cada error, ceros tras
+  `DONTNEED`/`FREE` con la otra página intacta y la
+  página escribible, redondeo de longitud parcial,
+  `DONTNEED` sobre `PROT_NONE` y `FREE` sobre
+  `PROT_READ`), `write(1)` vivo y sale 103 por
+  `exit_group` con 33 llamadas y cs puerta `0x0043`,
+  con SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+  MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 102/101/100/99/98/97/96/95/94/
+  93/92/91/85/86/90 en la misma corrida. Suite: 133
+  marcadores derivados, 132 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  991 ticks/s. Límites honestos: solo la arena
+  `mmap` acepta `madvise` (la imagen se rechaza -12
+  declarado), consejos de patrón sin efecto y otros
+  consejos -22; la arena sigue acotada tras la
+  imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m574-madvise-2026-12-25.log`.

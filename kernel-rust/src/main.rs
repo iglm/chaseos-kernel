@@ -2924,7 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0046 (etapa 12, revision 64:
+//   3 version: devuelve 0x000C0047 (etapa 12, revision 65:
+//     M-574 madvise estilo Linux sobre la arena mmap con
+//     DONTNEED/FREE volviendo a cero de verdad, sobre
 //     M-573 senales estilo Linux rt_sigaction/
 //     rt_sigprocmask/sigaltstack guardadas por proceso sin
 //     entrega de senales todavia, sobre M-572 limites de
@@ -3363,7 +3365,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0046;
+const SYSCALL_VERSION: u64 = 0x000C_0047;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5716,6 +5718,107 @@ unsafe fn linux_munmap(addr: u64, len: u64) -> u64 {
     0
 }
 
+// ---------------- madvise estilo Linux (M-574) ----------------
+// Decimotercera pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572
+// y las senales de M-573: madvise (28), con el que el
+// runtime Go devuelve memoria del monton al sistema
+// (MADV_DONTNEED y MADV_FREE). Orden de validacion de
+// Linux declarado: direccion no alineada a pagina -22
+// EINVAL primero; longitud que desborda al redondear a
+// pagina -22; longitud 0 devuelve 0 antes de mirar el
+// consejo, como Linux; consejo desconocido -22. La
+// longitud se redondea hacia arriba a paginas enteras,
+// como Linux. Consejos aceptados: MADV_NORMAL (0),
+// MADV_RANDOM (1), MADV_SEQUENTIAL (2) y MADV_WILLNEED
+// (3) se aceptan sin efecto declarado (no hay readahead
+// ni precarga que ajustar, honesto, y el contenido no
+// se toca); MADV_DONTNEED (4) tiene efecto real: las
+// paginas vuelven a cero sin desmapear, como Linux, y
+// la proxima lectura da ceros con la pagina escribible
+// si su proteccion lo permite. MADV_FREE (8) se
+// comporta como DONTNEED inmediato declarado: Linux
+// permite que el contenido se pierda, y aqui se pierde
+// de una vez, sin fingir pereza que no existe. Solo
+// sobre paginas asignadas de la arena mmap propia: un
+// rango fuera de la arena (codigo, datos o pila de la
+// imagen incluidos), no asignado o que cruza a paginas
+// no asignadas devuelve -12 ENOMEM como Linux ante un
+// rango no mapeado, validando el rango entero antes de
+// tocar un byte, sin efectos parciales; sobre la
+// imagen no se finge exito ni se corrompe nada,
+// declarado. Otros consejos de Linux (MADV_REMOVE,
+// MADV_DONTDUMP y demas) devuelven -22 declarados, no
+// implementados todavia. Limites honestos: la arena
+// sigue acotada tras la imagen y el runtime Go aun no
+// corre: le faltan clone/hilos de verdad y una arena
+// mayor; sin WiFi real todavia.
+unsafe fn linux_madvise(addr: u64, len: u64, advice: u64) -> u64 {
+    if addr % 4096 != 0 {
+        return (-22i64) as u64; // -EINVAL: no alineada
+    }
+    // Redondeo a pagina con desborde cazado, como Linux.
+    let rounded = match len.checked_add(4095) {
+        Some(v) => v & !4095,
+        None => return (-22i64) as u64, // -EINVAL: desborda
+    };
+    if rounded == 0 {
+        // Longitud 0: exito antes de mirar el consejo,
+        // en el orden de validacion de Linux, declarado.
+        return 0;
+    }
+    if addr.checked_add(rounded).is_none() {
+        // El fin del rango desborda el espacio de
+        // direcciones: -EINVAL como Linux, declarado.
+        return (-22i64) as u64;
+    }
+    if !matches!(advice, 0 | 1 | 2 | 3 | 4 | 8) {
+        return (-22i64) as u64; // -EINVAL: consejo no aceptado
+    }
+    let (first, count) = match mmap_range(addr, rounded) {
+        Some(v) => v,
+        // Fuera de la arena (imagen incluida): -ENOMEM
+        // como Linux ante un rango no mapeado, declarado.
+        None => return (-12i64) as u64,
+    };
+    if (first..first + count)
+        .any(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        // Rango entero validado antes de tocar un byte:
+        // sin efectos parciales si cruza a no asignado.
+        return (-12i64) as u64; // -ENOMEM: no asignado
+    }
+    if advice == 4 || advice == 8 {
+        // DONTNEED y FREE inmediato declarado: ceros de
+        // verdad sin desmapear ni cambiar la proteccion.
+        let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+        for i in first..first + count {
+            let page = base + (i as u64) * 4096;
+            let state = mmap_page_state(i);
+            // Hoja supervisor escribible mientras se
+            // limpia (tambien si era PROT_READ: ni el
+            // nucleo debe depender de CR0.WP) y hoja
+            // original restaurada y releida despues.
+            if !mmap_set_leaf(page, 0x8) {
+                return (-12i64) as u64;
+            }
+            for j in 0..4096usize {
+                ptr::write_volatile((page as *mut u8).add(j), 0);
+            }
+            if !mmap_set_leaf(page, state) {
+                return (-12i64) as u64;
+            }
+        }
+    }
+    // Consejos de patron 0..3: aceptados sin efecto
+    // declarado, contenido intacto, sin fingir.
+    0
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -6078,8 +6181,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 64,
-//     0x000C0046), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 65,
+//     0x000C0047), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6111,8 +6214,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.64",
-        b"#64 ChaseOS ABI 0x000C0046",
+        b"12.65",
+        b"#65 ChaseOS ABI 0x000C0047",
         b"x86_64",
         b"(none)",
     ];
@@ -6755,6 +6858,12 @@ extern "C" fn chase_linux_syscall_handler(
         11 => unsafe {
             // munmap(addr, len) sobre la arena.
             linux_munmap(arg1, arg2)
+        },
+        28 => unsafe {
+            // madvise(addr, len, advice) sobre la arena:
+            // DONTNEED/FREE vuelven a cero de verdad y
+            // los de patron sin efecto declarado (M-574).
+            linux_madvise(arg1, arg2, arg3)
         },
         202 => unsafe {
             // futex(uaddr, op, val, plazo): WAIT/WAKE minimo
@@ -7972,7 +8081,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0046",
+    "cmp rax, 0x000c0047",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -17362,6 +17471,19 @@ unsafe fn report_loader() {
     // -14, deshabilitar, vuelta a SIG_DFL y mascara
     // vacia, y sale 102 por exit_group.
     let sen_elf = loader_run(b"SEN.ELF");
+    // M-574: MADV.ELF (init-madvise/madvise.c, -pie)
+    // verifica madvise desde anillo 3: consejos de
+    // patron 0..3 aceptados sin tocar el contenido,
+    // DONTNEED y FREE volviendo a cero de verdad sin
+    // desmapear y con la pagina escribible, redondeo de
+    // longitud a pagina, direccion desalineada y
+    // consejo malo -22, rango fuera de la arena, no
+    // asignado o cruzando a no asignado -12 sin efectos
+    // parciales, imagen rechazada -12 sin corromperla,
+    // longitud 0 exito en el orden de Linux, desborde
+    // -22, DONTNEED sobre PROT_NONE y PROT_READ, y sale
+    // 103 por exit_group.
+    let madv_elf = loader_run(b"MADV.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -17587,6 +17709,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SENALES_OK\n");
     } else {
         print("cargador: la verificacion senales Linux no paso, sin OK\n");
+    }
+    // M-574: el marcador madvise solo sale si MADV.ELF
+    // salio 103 (madvise verificado en anillo 3 con
+    // efecto real de DONTNEED/FREE) y el nucleo sigue
+    // vivo en la version nueva.
+    if madv_elf == Ok(103) && alive_version == SYSCALL_VERSION {
+        print("cargador: madvise Linux verificado, DONTNEED/FREE vuelven a cero sin desmapear\n");
+        serial_write("CHASEOS_RUST_LINUX_MADVISE_OK\n");
+    } else {
+        print("cargador: la verificacion madvise Linux no paso, sin OK\n");
     }
 }
 

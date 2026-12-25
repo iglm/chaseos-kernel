@@ -2014,6 +2014,57 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bu. ✅ M-574 madvise estilo Linux
+   (2026-12-25): decimotercera pieza de la capa mínima
+   Linux para el runtime Go, tras la pila de M-548, la
+   entrada syscall de M-549, el TLS de M-552, el mmap
+   de M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572 y las señales de M-573.
+   Es la llamada con la que el runtime Go devuelve
+   memoria del montón: madvise (28) con MADV_DONTNEED
+   (4) y MADV_FREE (8). Orden de validación de Linux
+   declarado: dirección desalineada -22 EINVAL
+   primero, desborde al redondear o del fin del rango
+   -22, longitud 0 devuelve 0 antes de mirar el
+   consejo como Linux, consejo desconocido -22;
+   longitud redondeada hacia arriba a páginas.
+   Consejos de patrón MADV_NORMAL/RANDOM/SEQUENTIAL/
+   WILLNEED (0..3) aceptados sin efecto declarado y
+   contenido intacto. MADV_DONTNEED con efecto real:
+   páginas a cero sin desmapear y escribibles.
+   MADV_FREE como DONTNEED inmediato declarado, sin
+   fingir pereza. Solo páginas asignadas de la arena
+   mmap: fuera de la arena (imagen incluida), no
+   asignado o cruzando a no asignado -12 ENOMEM sin
+   efectos parciales ni corromper la imagen,
+   declarado; otros consejos -22 declarados.
+   MADV.ELF (init-madvise/madvise.c, -pie, 13968
+   bytes, clusters 3900 a 3913, código 2750, datos
+   224, entrada 5584) verifica todo eso en anillo 3
+   con patrones releyéndolos, DONTNEED sobre
+   PROT_NONE y FREE sobre PROT_READ, códigos de
+   fallo 264 a 280 y sale 103 por exit_group, 33
+   llamadas, cs puerta 0x0043; SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_MADVISE_OK, versión 0x000C0047.
+   Suite: 133 derivados, 132 exigibles, 1 exento
+   ath9k, 991 ticks/s.
+   Límites: solo la arena acepta madvise, consejos de
+   patrón sin efecto, sin clone ni hilos de verdad
+   todavía; arena mmap acotada tras la imagen, el
+   runtime Go todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m574-madvise-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
