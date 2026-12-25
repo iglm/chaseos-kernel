@@ -804,6 +804,34 @@ aplique, prueba en hardware real declarada como tal.
    ampliado) o persistencia del registro en disco acotado;
    WiFi chip por chip sigue esperando hardware real.
 
+6aj. ✅ M-500 estado DHCP persistente para el init
+   (2026-12-24): el Ack DHCP confirmado guarda en el
+   nucleo el arriendo completo (ip, mascara, puerta, dns,
+   servidor, segundos) con el tick APIC de adquisicion, y
+   la llamada 18 lo entrega de solo lectura: 4 = vigente
+   1/0, 5..9 = ip/mascara/puerta/dns/servidor
+   empaquetados, 10 = arriendo total s, 11 = restante s
+   por ticks. Sin arriendo vigente todo 0: ni IP inventada
+   ni vencido como vivo. Version de la ventanilla
+   `0x000C001D`. En QEMU: arriendo guardado ip 10.0.2.15
+   puerta 10.0.2.2 dns 10.0.2.3 arriendo s 86400,
+   vigente 1 con restante 86400 verificado en anillo 0 y
+   anillo 3 antes de salir 42; `chase-init-go` documenta
+   el contrato. Marcador `CHASEOS_RUST_INIT_DHCP_OK`.
+   Suite: 97 derivados, 96 exigibles, 1 exento ath9k,
+   991 ticks/s, EFI 626688 bytes. Limites: sin renovacion
+   automatica todavia, sin resolucion ni conexion desde el
+   init todavia, el binario Go aun no corre encima (sin
+   ELF ni relocalizacion), sin hubs, sin WiFi real
+   todavia. Evidencia
+   `evidencia/prueba-qemu-m500-init-dhcp-2026-12-24.log`.
+   Siguiente paso: resolucion DNS para el init sobre el
+   arriendo guardado, renovacion del arriendo, compilar el
+   init Go reducido para este espacio de usuario
+   (ELF/relocalizacion o formato CHX ampliado) o
+   persistencia del registro en disco acotado; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

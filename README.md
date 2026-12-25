@@ -1839,3 +1839,38 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   por chip espera hardware; ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m499-init-net-2026-12-24.log`.
+- **Estado DHCP persistente para el init** (M-500,
+  marcador `CHASEOS_RUST_INIT_DHCP_OK`, versión de la
+  ventanilla `0x000C001D`): el Ack DHCP confirmado dentro
+  del comando `red` ya no se pierde al terminar el comando;
+  el núcleo guarda el arriendo completo (IP, máscara,
+  puerta, DNS, servidor y segundos de arriendo) con el tick
+  APIC de adquisición, y la misma llamada 18 lo entrega al
+  init de solo lectura: selector 4 = 1 si hay arriendo
+  vigente o 0 si no, 5 a 9 = IP, máscara, puerta, DNS y
+  servidor empaquetados `(a<<24)|(b<<16)|(c<<8)|d`, 10 =
+  arriendo total en segundos y 11 = segundos restantes
+  según los ticks desde la adquisición. Sin arriendo
+  vigente los selectores 5 a 11 devuelven 0: nunca se
+  inventa una IP ni se entrega un arriendo vencido como si
+  viviera. En QEMU: `dhcp arriendo guardado para el init:
+  ip 10.0.2.15 puerta 10.0.2.2 dns 10.0.2.3 arriendo s
+  86400`, `syscall dhcp arriendo vigente 1 ip 10.0.2.15
+  mascara 255.255.255.0 puerta 10.0.2.2 dns 10.0.2.3
+  servidor 10.0.2.2 arriendo s 86400 restante s 86400`, el
+  programa de anillo 3 exigió vigencia, IP no cero y
+  restante positivo sin pasar del total antes de salir 42,
+  y el núcleo releyó los selectores con la misma
+  coherencia (`usuario dhcp arriendo vigente 1 ip
+  10.0.2.15`). `chase-init-go` documenta el contrato
+  (`go vet` y `go test` verdes). Suite: 97 marcadores
+  derivados, 96 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 991 ticks/s, EFI 626688
+  bytes. Límites honestos: todavía no hay renovación
+  automática del arriendo (al vencer, el init debe pedir
+  red de nuevo), sin resolución DNS ni conexión desde el
+  init todavía, el binario Go todavía no corre encima (sin
+  ELF ni relocalización), sin hubs, sin WiFi real todavía
+  (chip por chip espera hardware; ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m500-init-dhcp-2026-12-24.log`.

@@ -48,10 +48,20 @@
 // las entradas guardadas en la cache DNS del nucleo, el 2
 // sus desalojos y el 3 su capacidad (8); otro selector
 // devuelve -22. Asi el init sabe si puede pedir red antes de
-// intentarlo; el DHCP de hoy vive dentro del comando `red` y
-// todavia no deja estado persistente, y WiFi real sigue chip
-// por chip esperando hardware. Verificada desde anillo 3 con
+// intentarlo; WiFi real sigue chip por chip esperando
+// hardware. Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_NET_OK.
+// Contrato de arriendo DHCP (M-500): el Ack confirmado deja
+// estado persistente en el nucleo y la misma llamada 18 lo
+// entrega de solo lectura: selector 4 = 1 si hay arriendo
+// vigente o 0 si no; 5 ip, 6 mascara, 7 puerta, 8 dns y 9
+// servidor empaquetados (a<<24)|(b<<16)|(c<<8)|d; 10
+// arriendo total en segundos y 11 segundos restantes segun
+// ticks desde la adquisicion. Sin arriendo vigente los
+// selectores 5 a 11 devuelven 0: nunca una IP inventada ni
+// un arriendo vencido como vivo; la renovacion automatica
+// todavia no existe. Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_DHCP_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

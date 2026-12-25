@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001C (etapa 12, revision 28:
-//     M-499 con llamada 18 red para el init).
+//   3 version: devuelve 0x000C001D (etapa 12, revision 29:
+//     M-500 con estado DHCP persistente para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3026,6 +3026,18 @@ unsafe fn idt_init() {
 //     DHCP de hoy vive dentro del comando `red` y todavia no
 //     deja estado persistente que entregar; limite declarado).
 //     WiFi real sigue chip por chip esperando hardware.
+//     M-500: el Ack DHCP confirmado ya deja estado persistente
+//     en el nucleo y la misma llamada 18 lo entrega de solo
+//     lectura: 4 = 1 si hay arriendo vigente (confirmado y
+//     sin vencer) o 0 si no; 5 = ip, 6 = mascara, 7 = puerta,
+//     8 = dns, 9 = servidor, cada una empaquetada como
+//     (a<<24)|(b<<16)|(c<<8)|d; 10 = arriendo total en
+//     segundos; 11 = segundos restantes segun ticks APIC
+//     desde la adquisicion. Sin arriendo vigente los
+//     selectores 5..11 devuelven 0: nunca se inventa una IP
+//     ni se entrega un arriendo vencido como si viviera. La
+//     renovacion automatica todavia no existe: al vencer,
+//     el init debe pedir red de nuevo (limite declarado).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3034,7 +3046,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001C;
+const SYSCALL_VERSION: u64 = 0x000C_001D;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3044,6 +3056,18 @@ static mut LOG_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 static mut LOG_LEN: usize = 0;
 static mut LOG_LINES: u64 = 0;
 static mut LOG_ROTATED: u64 = 0;
+// Estado DHCP persistente (M-500): el Ack confirmado dentro
+// del comando `red` guarda aqui el arriendo completo y el
+// tick APIC de adquisicion; la llamada 18 selectores 4..11
+// lo entrega al init de solo lectura con vencimiento honesto.
+static mut DHCP_LEASE_VALID: bool = false;
+static mut DHCP_IP: [u8; 4] = [0; 4];
+static mut DHCP_MASK: [u8; 4] = [0; 4];
+static mut DHCP_ROUTER: [u8; 4] = [0; 4];
+static mut DHCP_DNS: [u8; 4] = [0; 4];
+static mut DHCP_SERVER: [u8; 4] = [0; 4];
+static mut DHCP_LEASE_SECS: u32 = 0;
+static mut DHCP_ACQUIRED_TICK: u64 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3519,6 +3543,43 @@ unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
     Ok(n)
 }
 
+// Arriendo DHCP persistente (M-500): segundos restantes del
+// arriendo confirmado, o 0 si nunca hubo Ack o ya vencio
+// segun los ticks APIC (1000 Hz) desde la adquisicion. Un
+// arriendo vencido no se entrega como vivo.
+unsafe fn dhcp_lease_remaining_secs() -> u64 {
+    if !DHCP_LEASE_VALID || DHCP_LEASE_SECS == 0 {
+        return 0;
+    }
+    let elapsed = APIC_TICKS
+        .load(Ordering::Relaxed)
+        .saturating_sub(DHCP_ACQUIRED_TICK)
+        / 1000;
+    (DHCP_LEASE_SECS as u64).saturating_sub(elapsed)
+}
+
+unsafe fn dhcp_lease_live() -> bool {
+    dhcp_lease_remaining_secs() > 0
+}
+
+// IPv4 empaquetada para la llamada 18: (a<<24)|(b<<16)|
+// (c<<8)|d, el orden de red de siempre.
+fn pack_ip(ip: &[u8; 4]) -> u64 {
+    ((ip[0] as u64) << 24)
+        | ((ip[1] as u64) << 16)
+        | ((ip[2] as u64) << 8)
+        | ip[3] as u64
+}
+
+fn unpack_ip(packed: u64) -> [u8; 4] {
+    [
+        (packed >> 24) as u8,
+        (packed >> 16) as u8,
+        (packed >> 8) as u8,
+        packed as u8,
+    ]
+}
+
 // Busqueda en solo lectura de la virtio-net legacy en PCI
 // (M-499, llamada 18 selector 0): mismo barrido que el comando
 // `red` (buses 0..=255, funciones de dispositivos multifuncion)
@@ -3917,6 +3978,59 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 1 => dns_cache_occupancy(),
                 2 => DNS_CACHE_EVICTIONS,
                 3 => DNS_CACHE_SLOTS as u64,
+                // M-500: arriendo DHCP persistente. Sin
+                // arriendo vigente todo devuelve 0, nunca
+                // una IP inventada ni una vencida.
+                4 => {
+                    if dhcp_lease_live() {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                5 => {
+                    if dhcp_lease_live() {
+                        pack_ip(&DHCP_IP)
+                    } else {
+                        0
+                    }
+                }
+                6 => {
+                    if dhcp_lease_live() {
+                        pack_ip(&DHCP_MASK)
+                    } else {
+                        0
+                    }
+                }
+                7 => {
+                    if dhcp_lease_live() {
+                        pack_ip(&DHCP_ROUTER)
+                    } else {
+                        0
+                    }
+                }
+                8 => {
+                    if dhcp_lease_live() {
+                        pack_ip(&DHCP_DNS)
+                    } else {
+                        0
+                    }
+                }
+                9 => {
+                    if dhcp_lease_live() {
+                        pack_ip(&DHCP_SERVER)
+                    } else {
+                        0
+                    }
+                }
+                10 => {
+                    if dhcp_lease_live() {
+                        DHCP_LEASE_SECS as u64
+                    } else {
+                        0
+                    }
+                }
+                11 => dhcp_lease_remaining_secs(),
                 _ => (-22i64) as u64,
             }
         },
@@ -4182,6 +4296,36 @@ unsafe fn report_syscall() {
     print(" selector invalido devolvio ");
     print_i64(net_bad as i64);
     print(" (llamada 18, red para el init)\n");
+    // M-500: arriendo DHCP persistente desde anillo 0. En la
+    // regresion el comando `red` corre antes que `syscall`,
+    // asi que el Ack ya dejo arriendo vigente con su IP; sin
+    // red previa lo honesto es vigente 0 e ip 0.0.0.0, y la
+    // coherencia de abajo acepta ambos sin fingir.
+    let dhcp_live = syscall(18, 4, 0);
+    let dhcp_ip = syscall(18, 5, 0);
+    let dhcp_mask = syscall(18, 6, 0);
+    let dhcp_router = syscall(18, 7, 0);
+    let dhcp_dns = syscall(18, 8, 0);
+    let dhcp_server = syscall(18, 9, 0);
+    let dhcp_lease = syscall(18, 10, 0);
+    let dhcp_remaining = syscall(18, 11, 0);
+    print("syscall dhcp arriendo vigente ");
+    print_u64(dhcp_live);
+    print(" ip ");
+    print_ip(&unpack_ip(dhcp_ip));
+    print(" mascara ");
+    print_ip(&unpack_ip(dhcp_mask));
+    print(" puerta ");
+    print_ip(&unpack_ip(dhcp_router));
+    print(" dns ");
+    print_ip(&unpack_ip(dhcp_dns));
+    print(" servidor ");
+    print_ip(&unpack_ip(dhcp_server));
+    print(" arriendo s ");
+    print_u64(dhcp_lease);
+    print(" restante s ");
+    print_u64(dhcp_remaining);
+    print(" (llamada 18 selectores 4..11, estado DHCP persistente)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4232,7 +4376,25 @@ unsafe fn report_syscall() {
         && net_dns_capacity == DNS_CACHE_SLOTS as u64
         && net_dns_entries <= net_dns_capacity
         && net_bad as i64 == -22
-        && after == before + 37
+        && dhcp_live <= 1
+        && ((dhcp_live == 1
+            && dhcp_ip != 0
+            && dhcp_mask != 0
+            && dhcp_router != 0
+            && dhcp_dns != 0
+            && dhcp_server != 0
+            && dhcp_lease > 0
+            && dhcp_remaining > 0
+            && dhcp_remaining <= dhcp_lease)
+            || (dhcp_live == 0
+                && dhcp_ip == 0
+                && dhcp_mask == 0
+                && dhcp_router == 0
+                && dhcp_dns == 0
+                && dhcp_server == 0
+                && dhcp_lease == 0
+                && dhcp_remaining == 0))
+        && after == before + 45
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4293,7 +4455,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001c",
+    "cmp rax, 0x000c001d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4630,6 +4792,48 @@ global_asm!(
     "int 0x80",
     "cmp rax, -22",
     "jne 3f",
+    // M-500: arriendo DHCP persistente desde anillo 3, como
+    // lo leera el init antes de conectar: vigente 0 o 1; si
+    // hay arriendo, la ip empaquetada no es cero y el tiempo
+    // restante es positivo y no pasa del arriendo total; si
+    // no hay, ip y restante son cero honestos. r8 y r9
+    // sobreviven a int 0x80 porque el stub los guarda.
+    "mov rax, 18",
+    "mov rdi, 4",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "mov r8, rax",
+    "mov rax, 18",
+    "mov rdi, 5",
+    "int 0x80",
+    "test r8, r8",
+    "je 5f",
+    "test rax, rax",
+    "je 3f",
+    "jmp 6f",
+    "5:",
+    "test rax, rax",
+    "jne 3f",
+    "6:",
+    "mov rax, 18",
+    "mov rdi, 10",
+    "int 0x80",
+    "mov r9, rax",
+    "mov rax, 18",
+    "mov rdi, 11",
+    "int 0x80",
+    "test r8, r8",
+    "je 7f",
+    "test rax, rax",
+    "je 3f",
+    "cmp rax, r9",
+    "ja 3f",
+    "jmp 8f",
+    "7:",
+    "test rax, rax",
+    "jne 3f",
+    "8:",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -6555,6 +6759,59 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_NET_OK\n");
     } else {
         print("usuario red: la llamada 18 no verifico, sin OK\n");
+    }
+    // M-500: el programa normal solo salio 42 si el arriendo
+    // DHCP persistente le llego coherente desde anillo 3
+    // (vigente 0/1, ip y restante acordes); aqui el nucleo
+    // relee los selectores 4..11 y exige la misma coherencia
+    // completa antes de emitir el marcador. En QEMU el
+    // comando `red` ya confirmo el Ack, asi que vigente es
+    // 1 con la ip del arriendo; en hardware sin red previa
+    // seria 0 honesto con todo en cero.
+    let dhcp_live = syscall(18, 4, 0);
+    let dhcp_ip = syscall(18, 5, 0);
+    let dhcp_mask = syscall(18, 6, 0);
+    let dhcp_router = syscall(18, 7, 0);
+    let dhcp_dns = syscall(18, 8, 0);
+    let dhcp_server = syscall(18, 9, 0);
+    let dhcp_lease = syscall(18, 10, 0);
+    let dhcp_remaining = syscall(18, 11, 0);
+    print("usuario dhcp arriendo vigente ");
+    print_u64(dhcp_live);
+    print(" ip ");
+    print_ip(&unpack_ip(dhcp_ip));
+    print(" puerta ");
+    print_ip(&unpack_ip(dhcp_router));
+    print(" dns ");
+    print_ip(&unpack_ip(dhcp_dns));
+    print(" arriendo s ");
+    print_u64(dhcp_lease);
+    print(" restante s ");
+    print_u64(dhcp_remaining);
+    print(" (llamada 18 arriendo dhcp verificado en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && dhcp_live <= 1
+        && ((dhcp_live == 1
+            && dhcp_ip != 0
+            && dhcp_mask != 0
+            && dhcp_router != 0
+            && dhcp_dns != 0
+            && dhcp_server != 0
+            && dhcp_lease > 0
+            && dhcp_remaining > 0
+            && dhcp_remaining <= dhcp_lease)
+            || (dhcp_live == 0
+                && dhcp_ip == 0
+                && dhcp_mask == 0
+                && dhcp_router == 0
+                && dhcp_dns == 0
+                && dhcp_server == 0
+                && dhcp_lease == 0
+                && dhcp_remaining == 0))
+    {
+        serial_write("CHASEOS_RUST_INIT_DHCP_OK\n");
+    } else {
+        print("usuario dhcp: el arriendo persistente no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -13132,6 +13389,30 @@ unsafe fn report_net() {
                                         && ack.dns != [0, 0, 0, 0]
                                         && ack.lease > 0;
                                     if dhcp_ok {
+                                        // M-500: el Ack confirmado
+                                        // deja estado persistente
+                                        // para el init (llamada 18
+                                        // selectores 4..11), con el
+                                        // tick de adquisicion para
+                                        // el vencimiento honesto.
+                                        DHCP_IP = ack.yiaddr;
+                                        DHCP_MASK = ack.mask;
+                                        DHCP_ROUTER = ack.router;
+                                        DHCP_DNS = ack.dns;
+                                        DHCP_SERVER = ack.server;
+                                        DHCP_LEASE_SECS = ack.lease;
+                                        DHCP_ACQUIRED_TICK =
+                                            APIC_TICKS.load(Ordering::Relaxed);
+                                        DHCP_LEASE_VALID = true;
+                                        print("dhcp arriendo guardado para el init: ip ");
+                                        print_ip(&DHCP_IP);
+                                        print(" puerta ");
+                                        print_ip(&DHCP_ROUTER);
+                                        print(" dns ");
+                                        print_ip(&DHCP_DNS);
+                                        print(" arriendo s ");
+                                        print_u64(DHCP_LEASE_SECS as u64);
+                                        print(" (llamada 18 selectores 4..11)\n");
                                         // Etapa 10d (M-410): cliente
                                         // TCP propio con la IP del
                                         // arriendo, por la MAC del
