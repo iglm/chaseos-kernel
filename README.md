@@ -3454,3 +3454,83 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m575-fd-2026-12-25.log`.
+
+- **tuberías en memoria estilo Linux** (M-576,
+  marcador `CHASEOS_RUST_LINUX_TUBERIA_OK`, versión de
+  la ventanilla `0x000C0049`): decimoquinta pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574 y los descriptores de M-575. Son
+  `pipe` (22), `pipe2` (293), `read` (0) y `write` (1)
+  sobre tuberías reales en memoria por proceso: 4 por
+  proceso con búfer circular de 4096 bytes declarado,
+  extremos de solo lectura y solo escritura en la
+  tabla de descriptores de M-575, duplicables y
+  cerrables como cualquier fd. Semántica de Linux
+  declarada, sin fingir: `pipe2` acepta solo
+  `O_CLOEXEC` y `O_NONBLOCK` (otra bandera -22 EINVAL
+  sin crear nada), puntero malo -14 EFAULT sin crear
+  nada y menos de dos huecos libres o sin tubería
+  libre -24 EMFILE sin crear nada; los extremos salen
+  como los menores fd libres y `O_NONBLOCK` nace
+  puesto en ambos, compartido por descripción vía
+  `fcntl` como en Linux. `write` copia de verdad al
+  búfer y devuelve lo copiado, con parcial legal si
+  no cabe todo; sin ningún extremo de lectura abierto
+  da -32 EPIPE declarado, sin entrega de SIGPIPE
+  todavía porque las señales se guardan sin entregarse
+  (M-573); búfer lleno da -11 EAGAIN con `O_NONBLOCK`
+  y también sin él si no copió nada, porque corre un
+  solo programa y nadie drenaría el búfer: bloquear
+  sería colgarlo. `read` devuelve los bytes en orden
+  y los consume; vacía con escritores abiertos da -11
+  EAGAIN declarado por la misma razón y vacía sin
+  escritores da 0, el EOF de Linux; leer del extremo
+  de escritura o escribir al de lectura da -9 EBADF y
+  count 0 da 0 tras validar el fd. El EOF y el EPIPE
+  salen de contar descriptores de cada extremo en la
+  tabla, duplicados incluidos, y al cerrarse ambos
+  extremos la tubería se libera y una nueva nace
+  vacía. `ioctl` `FIONREAD` dice los bytes listos de
+  verdad y `F_GETPIPE_SZ`/`F_SETPIPE_SZ` declaran la
+  capacidad fija de 4096 sin fingir agrandarla. La
+  prueba es `init-tuberia/tuberia.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `TUBO.ELF` de 14088 bytes, clusters 4100 a 4113,
+  código 3819, datos 12576, entrada 6593; desde
+  anillo 3 verifica todo lo anterior (errores de
+  creación sin crear nada, extremos cruzados -9,
+  `read` de consola -38 declarado, orden y consumo,
+  `FIONREAD` y capacidad honesta, `O_CLOEXEC` y
+  `O_NONBLOCK` de nacimiento con `dup` limpiando el
+  primero y compartiendo el segundo, llenado completo
+  de 4096 con -11 llena, parcial de 100 y envoltura
+  circular verificada byte a byte, `dup` del escritor
+  manteniendo vivo el EOF y EOF 0 al cerrar el último
+  escritor, -32 EPIPE sin lectores, reutilización
+  naciendo vacía y tabla llena -24 sin crear) y sale
+  105 por `exit_group` con 81 llamadas y cs puerta
+  `0x0043`, con FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 135 marcadores derivados, 134 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 993 ticks/s. Límites honestos: `read` de
+  consola sigue -38 ENOSYS declarado sin entrada de
+  consola todavía, sin archivos ni sockets detrás de
+  los descriptores, sin SIGPIPE entregada, sin bloqueo
+  real hasta que haya hilos o procesos que compartan
+  la tubería, capacidad fija de 4096; la arena `mmap`
+  sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m576-tuberia-2026-12-25.log`.

@@ -2115,6 +2115,64 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bw. ✅ M-576 tuberías en memoria estilo Linux
+   (2026-12-25): decimoquinta pieza de la capa mínima
+   Linux para el runtime Go, tras la pila de M-548, la
+   entrada syscall de M-549, el TLS de M-552, el mmap
+   de M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574 y los descriptores de M-575. pipe
+   (22), pipe2 (293), read (0) y write (1) sobre 4
+   tuberías por proceso con búfer circular de 4096
+   bytes declarado, extremos de solo lectura/escritura
+   en la tabla de M-575 duplicables y cerrables.
+   pipe2 solo O_CLOEXEC/O_NONBLOCK (otra bandera -22
+   sin crear), puntero malo -14 sin crear, menos de
+   dos huecos o sin tubería libre -24 EMFILE sin
+   crear; extremos como menores libres y O_NONBLOCK
+   de nacimiento en ambos, compartido por descripción.
+   write copia de verdad con parcial legal; sin
+   lectores -32 EPIPE declarado sin SIGPIPE entregada
+   todavía; llena -11 EAGAIN declarado sin bloqueo
+   real (un solo programa). read en orden consumiendo;
+   vacía con escritores -11 declarado, sin escritores
+   EOF 0; extremo cruzado -9, count 0 da 0. EOF/EPIPE
+   contando descriptores de cada extremo, duplicados
+   incluidos; liberada al cerrar ambos, la nueva nace
+   vacía. ioctl FIONREAD real y F_GETPIPE_SZ/
+   F_SETPIPE_SZ con capacidad fija honesta de 4096.
+   TUBO.ELF (init-tuberia/tuberia.c, -pie, 14088
+   bytes, clusters 4100 a 4113, código 3819, datos
+   12576, entrada 6593) verifica todo eso en anillo 3,
+   códigos de fallo 297 a 307 y sale 105 por
+   exit_group, 81 llamadas, cs puerta 0x0043; FD/MADV/
+   SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador CHASEOS_RUST_LINUX_TUBERIA_OK,
+   versión 0x000C0049.
+   Suite: 135 derivados, 134 exigibles, 1 exento
+   ath9k, 993 ticks/s.
+   Límites: read de consola sigue -38 ENOSYS declarado
+   sin entrada todavía, sin archivos/sockets detrás
+   de los descriptores, sin SIGPIPE entregada, sin
+   bloqueo real hasta hilos/procesos que compartan la
+   tubería, capacidad fija 4096; sin clone ni hilos de
+   verdad todavía; arena mmap acotada tras la imagen,
+   el runtime Go todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m576-tuberia-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -256,7 +256,7 @@ use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 mod ath9k;
 mod iwlwifi;
@@ -2924,7 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0048 (etapa 12, revision 66:
+//   3 version: devuelve 0x000C0049 (etapa 12, revision 67:
+//     M-576 tuberias estilo Linux pipe/pipe2 con read/write
+//     reales sobre bufer en memoria por proceso, sobre
 //     M-575 descriptores de consola estilo Linux close/
 //     dup/dup2/dup3/fcntl/ioctl con tabla por proceso de
 //     16 huecos sobre la consola, sobre M-574 madvise
@@ -3368,7 +3370,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0048;
+const SYSCALL_VERSION: u64 = 0x000C_0049;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3584,13 +3586,29 @@ static PROC_ALTSTACK_SIZE: [AtomicU64; PROC_SLOTS] =
 // Linux, declarado sin efecto sobre la consola, que
 // nunca bloquea. Nacen 0/1/2 abiertos sin banderas y el
 // resto libres en cada registro; nada se hereda del
-// hueco reciclado. Todavia no hay archivos, tuberias ni
-// sockets detras: solo consola, declarado.
+// hueco reciclado. Desde M-576 detras de la tabla
+// tambien hay tuberias en memoria por proceso (pipe 22,
+// pipe2 293, read 0 y write 1 reales): descripciones
+// 16+2i extremo de solo lectura y 17+2i extremo de solo
+// escritura de la tuberia i (4 por proceso, bufer
+// circular de 4096 bytes declarado), con el mismo
+// O_NONBLOCK por descripcion compartida. Todavia no hay
+// archivos ni sockets detras: consola y tuberias,
+// declarado.
 const FD_SLOTS: usize = 16;
 static PROC_FD: [[AtomicU64; FD_SLOTS]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; FD_SLOTS] }; PROC_SLOTS];
-static PROC_FD_NONBLOCK: [[AtomicU64; 3]; PROC_SLOTS] =
-    [const { [const { AtomicU64::new(0) }; 3] }; PROC_SLOTS];
+static PROC_FD_NONBLOCK: [[AtomicU64; 32]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 32] }; PROC_SLOTS];
+const PIPE_SLOTS: usize = 4;
+const PIPE_CAP: usize = 4096;
+static PROC_PIPE_HEAD: [[AtomicU64; PIPE_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; PIPE_SLOTS] }; PROC_SLOTS];
+static PROC_PIPE_LEN: [[AtomicU64; PIPE_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; PIPE_SLOTS] }; PROC_SLOTS];
+static PROC_PIPE_DATA: [[[AtomicU8; PIPE_CAP]; PIPE_SLOTS]; PROC_SLOTS] =
+    [const { [const { [const { AtomicU8::new(0) }; PIPE_CAP] }; PIPE_SLOTS] };
+        PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -3955,9 +3973,15 @@ fn proc_register_state(state: u64) -> u64 {
             Ordering::Relaxed,
         );
     }
-    for descripcion in 0..3 {
+    for descripcion in 0..32 {
         PROC_FD_NONBLOCK[slot][descripcion]
             .store(0, Ordering::Relaxed);
+    }
+    // M-576: proceso nuevo nace sin tuberias; nada se
+    // hereda del hueco reciclado.
+    for tuberia in 0..PIPE_SLOTS {
+        PROC_PIPE_HEAD[slot][tuberia].store(0, Ordering::Relaxed);
+        PROC_PIPE_LEN[slot][tuberia].store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
@@ -5936,7 +5960,7 @@ fn fd_entry(slot: usize, fd: u64) -> Option<u64> {
 // su O_NONBLOCK vuelve a 0 declarado.
 fn fd_limpiar_nonblock_si_ultimo(slot: usize, descripcion: u64) {
     let queda = (0..FD_SLOTS).any(|fd| {
-        PROC_FD[slot][fd].load(Ordering::Relaxed) & 0x3
+        PROC_FD[slot][fd].load(Ordering::Relaxed) & 0xff
             == descripcion
     });
     if !queda {
@@ -5975,7 +5999,7 @@ fn linux_close(fd: u64) -> u64 {
         None => return (-9i64) as u64, // -EBADF
     };
     PROC_FD[slot][fd as usize].store(0, Ordering::Relaxed);
-    fd_limpiar_nonblock_si_ultimo(slot, entrada & 0x3);
+    fd_limpiar_nonblock_si_ultimo(slot, entrada & 0xff);
     0
 }
 
@@ -5990,7 +6014,7 @@ fn linux_dup(fd: u64) -> u64 {
         None => return (-9i64) as u64, // -EBADF
     };
     // dup limpia FD_CLOEXEC, como Linux.
-    fd_asignar(slot, 0, entrada & 0x3, false)
+    fd_asignar(slot, 0, entrada & 0xff, false)
 }
 
 // dup2 y dup3 comparten el reemplazo; dup3 ya valido
@@ -6013,12 +6037,12 @@ fn linux_dup2_comun(viejo: u64, nuevo: u64, cloexec: bool) -> u64 {
         return nuevo; // dup2 a si mismo valido, como Linux
     }
     let reemplazada =
-        PROC_FD[slot][nuevo as usize].load(Ordering::Relaxed) & 0x3;
+        PROC_FD[slot][nuevo as usize].load(Ordering::Relaxed) & 0xff;
     PROC_FD[slot][nuevo as usize].store(
-        (entrada & 0x3) | if cloexec { 0x100 } else { 0 },
+        (entrada & 0xff) | if cloexec { 0x100 } else { 0 },
         Ordering::Relaxed,
     );
-    if reemplazada != 0 && reemplazada != entrada & 0x3 {
+    if reemplazada != 0 && reemplazada != entrada & 0xff {
         fd_limpiar_nonblock_si_ultimo(slot, reemplazada);
     }
     nuevo
@@ -6047,7 +6071,7 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
         Some(v) => v,
         None => return (-9i64) as u64, // -EBADF
     };
-    let descripcion = entrada & 0x3;
+    let descripcion = entrada & 0xff;
     match comando {
         0 | 1030 => {
             // F_DUPFD / F_DUPFD_CLOEXEC: arg es el minimo.
@@ -6075,7 +6099,11 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
         }
         3 => {
             // F_GETFL: modo honesto + O_NONBLOCK compartido.
-            let acceso = if descripcion == 1 { 0 } else { 1 };
+            let acceso = if fd_desc_lectura(descripcion) {
+                0
+            } else {
+                1
+            };
             let nonblock = PROC_FD_NONBLOCK[slot]
                 [(descripcion - 1) as usize]
                 .load(Ordering::Relaxed);
@@ -6092,20 +6120,58 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
                 );
             0
         }
+        1032 => {
+            // F_GETPIPE_SZ: capacidad honesta declarada.
+            if fd_desc_tuberia(descripcion).is_some() {
+                PIPE_CAP as u64
+            } else {
+                (-22i64) as u64 // -EINVAL: no es tuberia
+            }
+        }
+        1031 => {
+            // F_SETPIPE_SZ: capacidad fija declarada de
+            // 4096; pedir menos es -EINVAL como Linux y
+            // pedir mas devuelve la real sin fingirla.
+            if fd_desc_tuberia(descripcion).is_none()
+                || arg < PIPE_CAP as u64
+            {
+                (-22i64) as u64
+            } else {
+                PIPE_CAP as u64
+            }
+        }
         _ => (-22i64) as u64, // -EINVAL: comando no atendido
     }
 }
 
-fn linux_ioctl(fd: u64) -> u64 {
+fn linux_ioctl(fd: u64, peticion: u64, arg: u64) -> u64 {
     let pid = CURRENT_PID.load(Ordering::Relaxed);
     if pid == 0 {
         return (-9i64) as u64; // -EBADF: sin proceso
     }
-    if fd_entry(proc_slot(pid), fd).is_none() {
-        return (-9i64) as u64; // -EBADF
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    // M-576: FIONREAD (0x541b) sobre una tuberia devuelve
+    // los bytes listos para leer, de verdad; puntero
+    // malo -14 sin escribir parcial.
+    if peticion == 0x541b {
+        if let Some(tuberia) = fd_desc_tuberia(entrada & 0xff) {
+            if !user_buffer_ok(arg, 4) {
+                return (-14i64) as u64; // -EFAULT
+            }
+            let listos = PROC_PIPE_LEN[slot][tuberia]
+                .load(Ordering::Relaxed) as u32;
+            unsafe {
+                ptr::write_volatile(arg as *mut u32, listos);
+            }
+            return 0;
+        }
     }
     // La consola todavia no es un tty con termios:
-    // TCGETS, TIOCGWINSZ y cualquier peticion dan
+    // TCGETS, TIOCGWINSZ y cualquier otra peticion dan
     // -ENOTTY honesto, sin tocar el bufer, declarado.
     (-25i64) as u64
 }
@@ -6118,9 +6184,255 @@ fn fd_escribible(fd: u64) -> bool {
         return false;
     }
     match fd_entry(proc_slot(pid), fd) {
-        Some(entrada) => entrada & 0x3 != 1,
+        Some(entrada) => fd_desc_escritura(entrada & 0xff),
         None => false,
     }
+}
+
+// ---------------- tuberias en memoria (M-576) ----------------
+// Decimoquinta pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574 y los
+// descriptores de M-575: pipe (22), pipe2 (293), read
+// (0) y write (1) sobre tuberias reales en memoria por
+// proceso, las que el runtime Go usa para despertar su
+// epoll y glibc para sus tuberias internas. Cuatro
+// tuberias por proceso con bufer circular de 4096 bytes
+// declarado (F_GETPIPE_SZ lo dice, F_SETPIPE_SZ no lo
+// agranda y lo declara devolviendo la real), extremos
+// de solo lectura y solo escritura en la tabla de
+// M-575, duplicables y cerrables como cualquier fd.
+// Semantica de Linux declarada, sin fingir:
+//   pipe2 acepta solo O_CLOEXEC y O_NONBLOCK (otra
+//     bandera -22 EINVAL sin crear nada), puntero malo
+//     -14 EFAULT sin crear nada, menos de dos huecos
+//     libres o sin tuberia libre -24 EMFILE sin crear
+//     nada; los dos fd salen como los menores libres y
+//     O_NONBLOCK nace puesto en ambos extremos, como
+//     Linux, compartido por descripcion via fcntl.
+//   write a una tuberia copia de verdad al bufer y
+//     devuelve lo copiado (parcial legal si no cabe
+//     todo); sin ningun extremo de lectura abierto da
+//     -32 EPIPE declarado, sin entrega de SIGPIPE
+//     todavia porque las senales se guardan sin
+//     entregarse (M-573); bufer lleno con O_NONBLOCK da
+//     -11 EAGAIN y sin el tambien -11 declarado si no
+//     copio nada, porque corre un solo programa y nadie
+//     drenaria el bufer: bloquear seria colgarlo.
+//   read de una tuberia devuelve los bytes en orden y
+//     los consume; vacia con escritores abiertos da -11
+//     EAGAIN con O_NONBLOCK y tambien sin el, declarado
+//     por la misma razon de un solo programa; vacia sin
+//     escritores da 0, el EOF de Linux; leer del extremo
+//     de escritura o escribir al de lectura da -9
+//     EBADF, y count 0 da 0 tras validar el fd.
+//   Al cerrarse el ultimo descriptor de ambos extremos
+//     la tuberia se libera y una nueva nace vacia; el
+//     EOF y el EPIPE salen de contar descriptores de
+//     cada extremo en la tabla, duplicados incluidos.
+//   ioctl FIONREAD sobre la tuberia dice los bytes
+//     listos de verdad; el resto sigue -25 ENOTTY.
+// Limites honestos: read de consola sigue -38 ENOSYS
+// declarado (sin entrada de consola todavia), sin
+// archivos ni sockets detras de los descriptores, sin
+// SIGPIPE entregada, sin bloqueo real hasta que haya
+// hilos o procesos que compartan la tuberia, capacidad
+// fija de 4096 y el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor; sin WiFi
+// real todavia.
+fn fd_desc_lectura(descripcion: u64) -> bool {
+    descripcion == 1
+        || ((16..16 + 2 * PIPE_SLOTS as u64).contains(&descripcion)
+            && descripcion % 2 == 0)
+}
+
+fn fd_desc_escritura(descripcion: u64) -> bool {
+    descripcion == 2
+        || descripcion == 3
+        || ((16..16 + 2 * PIPE_SLOTS as u64).contains(&descripcion)
+            && descripcion % 2 == 1)
+}
+
+fn fd_desc_tuberia(descripcion: u64) -> Option<usize> {
+    if (16..16 + 2 * PIPE_SLOTS as u64).contains(&descripcion) {
+        Some(((descripcion - 16) / 2) as usize)
+    } else {
+        None
+    }
+}
+
+// Cuantos descriptores de esa descripcion quedan en la
+// tabla: de ahi salen EOF, EPIPE y la liberacion.
+fn fd_descripcion_refs(slot: usize, descripcion: u64) -> u64 {
+    (0..FD_SLOTS)
+        .filter(|&fd| {
+            PROC_FD[slot][fd].load(Ordering::Relaxed) & 0xff
+                == descripcion
+        })
+        .count() as u64
+}
+
+fn linux_pipe2(destino: u64, banderas: u64) -> u64 {
+    if banderas & !(0x8_0000 | 0x800) != 0 {
+        return (-22i64) as u64; // -EINVAL: solo CLOEXEC/NONBLOCK
+    }
+    if !user_buffer_ok(destino, 8) {
+        return (-14i64) as u64; // -EFAULT: sin crear nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-24i64) as u64; // -EMFILE: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let libres = (0..FD_SLOTS)
+        .filter(|&fd| {
+            PROC_FD[slot][fd].load(Ordering::Relaxed) == 0
+        })
+        .count();
+    if libres < 2 {
+        return (-24i64) as u64; // -EMFILE: sin crear nada
+    }
+    // Tuberia libre: ningun descriptor de ninguno de sus
+    // dos extremos; nace vacia y limpia.
+    let mut elegida = None;
+    for tuberia in 0..PIPE_SLOTS {
+        let lectura = 16 + 2 * tuberia as u64;
+        if fd_descripcion_refs(slot, lectura) == 0
+            && fd_descripcion_refs(slot, lectura + 1) == 0
+        {
+            elegida = Some(tuberia);
+            break;
+        }
+    }
+    let tuberia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    PROC_PIPE_HEAD[slot][tuberia].store(0, Ordering::Relaxed);
+    PROC_PIPE_LEN[slot][tuberia].store(0, Ordering::Relaxed);
+    let cloexec = banderas & 0x8_0000 != 0;
+    let nonblock = if banderas & 0x800 != 0 { 1 } else { 0 };
+    let lectura = 16 + 2 * tuberia as u64;
+    PROC_FD_NONBLOCK[slot][(lectura - 1) as usize]
+        .store(nonblock, Ordering::Relaxed);
+    PROC_FD_NONBLOCK[slot][lectura as usize]
+        .store(nonblock, Ordering::Relaxed);
+    let fd_lectura = fd_asignar(slot, 0, lectura, cloexec);
+    let fd_escritura = fd_asignar(slot, 0, lectura + 1, cloexec);
+    unsafe {
+        ptr::write_volatile(destino as *mut i32, fd_lectura as i32);
+        ptr::write_volatile(
+            (destino + 4) as *mut i32,
+            fd_escritura as i32,
+        );
+    }
+    0
+}
+
+unsafe fn linux_read(fd: u64, bufer: u64, cuenta: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let descripcion = entrada & 0xff;
+    if !fd_desc_lectura(descripcion) {
+        return (-9i64) as u64; // -EBADF: extremo de escritura
+    }
+    if cuenta == 0 {
+        return 0;
+    }
+    let tuberia = match fd_desc_tuberia(descripcion) {
+        Some(v) => v,
+        // Consola: sin entrada todavia, -ENOSYS declarado.
+        None => return (-38i64) as u64,
+    };
+    let len = PROC_PIPE_LEN[slot][tuberia].load(Ordering::Relaxed);
+    if len == 0 {
+        if fd_descripcion_refs(slot, descripcion + 1) == 0 {
+            return 0; // EOF: sin escritores, como Linux
+        }
+        // Vacia con escritores: -EAGAIN con O_NONBLOCK y
+        // tambien sin el, declarado (un solo programa).
+        return (-11i64) as u64;
+    }
+    let n = cuenta.min(len).min(PIPE_CAP as u64);
+    if !user_buffer_ok(bufer, n) {
+        return (-14i64) as u64; // -EFAULT: sin consumir nada
+    }
+    let head = PROC_PIPE_HEAD[slot][tuberia].load(Ordering::Relaxed)
+        as usize;
+    for i in 0..n as usize {
+        let byte = PROC_PIPE_DATA[slot][tuberia]
+            [(head + i) % PIPE_CAP]
+            .load(Ordering::Relaxed);
+        ptr::write_volatile((bufer + i as u64) as *mut u8, byte);
+    }
+    PROC_PIPE_HEAD[slot][tuberia].store(
+        ((head + n as usize) % PIPE_CAP) as u64,
+        Ordering::Relaxed,
+    );
+    PROC_PIPE_LEN[slot][tuberia]
+        .store(len - n, Ordering::Relaxed);
+    n
+}
+
+// Escritura a tuberia: Some(resultado) si el fd es un
+// extremo de escritura de tuberia, None si es consola.
+unsafe fn linux_write_tuberia(
+    fd: u64,
+    bufer: u64,
+    cuenta: u64,
+) -> Option<u64> {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return None;
+    }
+    let slot = proc_slot(pid);
+    let entrada = fd_entry(slot, fd)?;
+    let descripcion = entrada & 0xff;
+    let tuberia = fd_desc_tuberia(descripcion)?;
+    if !fd_desc_escritura(descripcion) {
+        return Some((-9i64) as u64); // -EBADF: extremo lectura
+    }
+    if fd_descripcion_refs(slot, descripcion - 1) == 0 {
+        // Sin lectores: -EPIPE declarado, sin SIGPIPE
+        // entregada todavia (senales guardadas, M-573).
+        return Some((-32i64) as u64);
+    }
+    if cuenta == 0 {
+        return Some(0);
+    }
+    let len = PROC_PIPE_LEN[slot][tuberia].load(Ordering::Relaxed);
+    let sitio = PIPE_CAP as u64 - len;
+    if sitio == 0 {
+        // Llena: -EAGAIN con O_NONBLOCK y tambien sin el
+        // si no copio nada, declarado (un solo programa).
+        return Some((-11i64) as u64);
+    }
+    let n = cuenta.min(sitio);
+    if !user_buffer_ok(bufer, n) {
+        return Some((-14i64) as u64); // -EFAULT: sin copiar
+    }
+    let head = PROC_PIPE_HEAD[slot][tuberia].load(Ordering::Relaxed)
+        as usize;
+    let cola = (head + len as usize) % PIPE_CAP;
+    for i in 0..n as usize {
+        let byte = ptr::read_volatile((bufer + i as u64) as *const u8);
+        PROC_PIPE_DATA[slot][tuberia][(cola + i) % PIPE_CAP]
+            .store(byte, Ordering::Relaxed);
+    }
+    PROC_PIPE_LEN[slot][tuberia]
+        .store(len + n, Ordering::Relaxed);
+    Some(n)
 }
 
 // ---------------- futex minimo estilo Linux (M-557) ----------------
@@ -6485,8 +6797,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 66,
-//     0x000C0048), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 67,
+//     0x000C0049), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6518,8 +6830,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.66",
-        b"#66 ChaseOS ABI 0x000C0048",
+        b"12.67",
+        b"#67 ChaseOS ABI 0x000C0049",
         b"x86_64",
         b"(none)",
     ];
@@ -7128,11 +7440,32 @@ extern "C" fn chase_linux_syscall_handler(
         PROC_CALLS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed);
     }
     match num {
+        0 => unsafe {
+            // read(fd, bufer, cuenta): tuberia real en
+            // memoria (M-576); consola sigue -ENOSYS
+            // declarado, extremo de escritura -EBADF.
+            linux_read(arg1, arg2, arg3)
+        },
+        22 => {
+            // pipe(pipefd): pipe2 sin banderas (M-576).
+            linux_pipe2(arg1, 0)
+        }
+        293 => {
+            // pipe2(pipefd, banderas): solo O_CLOEXEC y
+            // O_NONBLOCK, extremos en la tabla (M-576).
+            linux_pipe2(arg1, arg2)
+        }
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
             // stdout/stderr escribe, cerrado o de solo
-            // lectura -EBADF como Linux.
+            // lectura -EBADF como Linux. A una tuberia
+            // copia de verdad a su bufer (M-576).
+            if let Some(resultado) =
+                unsafe { linux_write_tuberia(arg1, arg2, arg3) }
+            {
+                return resultado;
+            }
             if !fd_escribible(arg1) {
                 return (-9i64) as u64; // -EBADF
             }
@@ -7198,9 +7531,10 @@ extern "C" fn chase_linux_syscall_handler(
             linux_fcntl(arg1, arg2, arg3)
         }
         16 => {
-            // ioctl(fd, peticion, arg): la consola no es
-            // un tty todavia, -ENOTTY honesto declarado.
-            linux_ioctl(arg1)
+            // ioctl(fd, peticion, arg): FIONREAD real
+            // sobre tuberia (M-576); la consola no es un
+            // tty todavia, -ENOTTY honesto declarado.
+            linux_ioctl(arg1, arg2, arg3)
         }
         202 => unsafe {
             // futex(uaddr, op, val, plazo): WAIT/WAKE minimo
@@ -8418,7 +8752,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0048",
+    "cmp rax, 0x000c0049",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -17839,6 +18173,21 @@ unsafe fn report_loader() {
     // como dup de stderr y cerrar stdin para que el fd
     // 0 escriba, y sale 104 por exit_group.
     let fd_elf = loader_run(b"FD.ELF");
+    // M-576: TUBO.ELF (init-tuberia/tuberia.c, -pie)
+    // verifica las tuberias desde anillo 3: pipe y
+    // pipe2 con O_CLOEXEC/O_NONBLOCK y errores exactos
+    // sin crear nada, extremos de solo lectura/escritura
+    // con -9 cruzado, write/read en orden consumiendo,
+    // FIONREAD y F_GETPIPE_SZ/F_SETPIPE_SZ honestos,
+    // O_NONBLOCK compartido por descripcion, vacia con
+    // escritores -11, llenado completo de 4096 con
+    // parcial y -11 llena, envoltura circular del bufer,
+    // dup del extremo de escritura manteniendo vivo el
+    // EOF, EOF 0 al cerrar los escritores drenando lo
+    // que queda, -32 EPIPE sin lectores, tabla llena
+    // -24 sin crear y reutilizacion de la tuberia
+    // liberada naciendo vacia, y sale 105 por exit_group.
+    let tubo_elf = loader_run(b"TUBO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -18085,6 +18434,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_FD_OK\n");
     } else {
         print("cargador: la verificacion descriptores Linux no paso, sin OK\n");
+    }
+    // M-576: el marcador tuberias solo sale si TUBO.ELF
+    // salio 105 (pipe/pipe2/read/write verificados en
+    // anillo 3 sobre el bufer en memoria por proceso) y
+    // el nucleo sigue vivo en la version nueva.
+    if tubo_elf == Ok(105) && alive_version == SYSCALL_VERSION {
+        print("cargador: tuberias Linux pipe/pipe2/read/write verificadas, bufer en memoria sin SIGPIPE todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_TUBERIA_OK\n");
+    } else {
+        print("cargador: la verificacion tuberias Linux no paso, sin OK\n");
     }
 }
 
