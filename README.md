@@ -2958,3 +2958,51 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   de verdad; un solo CPU de usuario; sin WiFi real
   todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia `evidencia/prueba-qemu-m562-reloj-2026-12-25.log`.
+
+- **getrandom estilo Linux** (M-567, marcador
+  `CHASEOS_RUST_LINUX_ALEATORIO_OK`, versión de la
+  ventanilla `0x000C0041`): séptima pieza de la capa mínima
+  de llamadas Linux que el runtime Go espera, tras la pila
+  de M-548, la entrada `syscall` de M-549, el TLS de M-552,
+  el `mmap` anónimo de M-555, el `futex` de M-557 y las
+  llamadas chicas de arranque de M-562. El kernel atiende
+  `getrandom` (318) con el servicio de entropía que ya
+  tenía (el mismo de la llamada 12 de int 0x80): cada
+  entrega re-siembra mezclando virtio-rng si el dispositivo
+  responde, RDSEED y RDRAND si la CPU los ofrece, y siempre
+  la mezcla débil declarada de ticks APIC, TSC y RTC crudo.
+  Longitud 0 devuelve 0 sin escribir; las banderas
+  `GRND_NONBLOCK`, `GRND_RANDOM` y `GRND_INSECURE` se
+  toleran declaradas porque el servicio no distingue pozos
+  ni bloquea por entropía insuficiente, y cualquier otro
+  bit devuelve -22 EINVAL sin escribir; el búfer que se va
+  a escribir se valida entero y fuera del rango propio
+  devuelve -14 EFAULT sin escribir un byte; el tope es de
+  256 bytes por llamada, heredado del servicio, y pedir más
+  devuelve 256 escritos de verdad como lectura parcial
+  legal estilo Linux, declarada, nunca fingiendo el resto.
+  La prueba es `init-aleatorio/aleatorio.c` compilado en
+  cada corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `AZAR.ELF` de 14032 bytes, clusters 3300 a 3313, código
+  1659, datos 800, entrada 4601; desde anillo 3 verifica 32
+  bytes devueltos y no todo ceros, una segunda lectura de
+  32 distinta de la primera, las banderas conocidas
+  toleradas, pedir 512 devuelve el tope 256 sin tocar del
+  byte 256 en adelante, longitud 0 devuelve 0, puntero
+  fuera de rango -14, bandera desconocida -22 y sale 97
+  por `exit_group` con 10 llamadas y cs puerta `0x0043`,
+  con RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 96/95/94/93/92/91/85/86/90 en la
+  misma corrida. Suite: 127 marcadores derivados, 126
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1030 ticks/s. Límites honestos: la
+  calidad es la de las fuentes reales presentes y en QEMU
+  sin virtio-rng ni RDRAND/RDSEED queda solo la mezcla
+  débil declarada, sin promesa de criptografía; tope de
+  256 bytes por llamada y sin pozos separados ni bloqueo;
+  la arena `mmap` sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; un solo CPU
+  de usuario; sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m567-aleatorio-2026-12-25.log`.

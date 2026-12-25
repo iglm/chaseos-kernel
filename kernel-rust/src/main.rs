@@ -2924,10 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0040 (etapa 12, revision 58:
-//     M-562 llamadas chicas de arranque estilo Linux
-//     (clock_gettime 228, nanosleep 35, sched_yield 24,
-//     getpid 39 y gettid 186), sobre el futex minimo de
+//   3 version: devuelve 0x000C0041 (etapa 12, revision 59:
+//     M-567 getrandom 318 estilo Linux sobre el servicio de
+//     entropia existente, sobre las llamadas chicas de
+//     arranque de M-562, el futex minimo de
 //     M-557, el mmap anonimo de M-555, el TLS de M-552, la
 //     entrada syscall de M-549 y la pila Linux de M-548).
 //   4 salir: rdi = codigo de salida (etapa 12b).
@@ -3350,7 +3350,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0040;
+const SYSCALL_VERSION: u64 = 0x000C_0041;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5746,6 +5746,51 @@ unsafe fn linux_nanosleep(plazo: u64, resto: u64) -> u64 {
     0
 }
 
+// ---------------- getrandom estilo Linux (M-567) ----------------
+// Septima pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el TLS
+// de M-552, el mmap de M-555, el futex de M-557 y las
+// llamadas chicas de M-562: getrandom (318), que el runtime
+// pide al arrancar para sembrar su generador. Se atiende con
+// el servicio de entropia que el kernel ya tenia (el mismo
+// de la llamada 12 de int 0x80, rng_fill): cada entrega
+// re-siembra mezclando virtio-rng si el dispositivo
+// responde, RDSEED y RDRAND si la CPU los ofrece, y siempre
+// la mezcla debil declarada de ticks APIC, TSC y RTC crudo.
+// Semantica honesta, sin fingir:
+//   longitud 0 devuelve 0 sin escribir, como Linux;
+//   banderas conocidas GRND_NONBLOCK (1), GRND_RANDOM (2) y
+//     GRND_INSECURE (4) se toleran declaradas: el servicio
+//     no distingue pozos ni bloquea por entropia
+//     insuficiente, re-siembra en cada entrega; cualquier
+//     otro bit devuelve -22 EINVAL sin escribir;
+//   tope de 256 bytes por llamada heredado del servicio
+//     (RNG_SYSCALL_MAX, el mismo de la llamada 12): pedir
+//     mas devuelve 256 escritos de verdad, lectura parcial
+//     legal estilo Linux, nunca se finge el resto;
+//   el bufer que se va a escribir se valida entero con
+//     user_buffer_ok y fuera del rango propio devuelve -14
+//     EFAULT sin escribir un byte.
+// Limites honestos: la calidad es la de las fuentes reales
+// presentes (en QEMU sin virtio-rng ni RDRAND/RDSEED queda
+// solo la mezcla debil declarada; no se promete
+// criptografia), sin pozos separados ni bloqueo. El runtime
+// Go aun no corre: le faltan clone/hilos y arena mayor.
+unsafe fn linux_getrandom(buf: u64, len: u64, flags: u64) -> u64 {
+    if flags & !0x7 != 0 {
+        return (-22i64) as u64; // -EINVAL: bandera desconocida
+    }
+    if len == 0 {
+        return 0;
+    }
+    let n = len.min(RNG_SYSCALL_MAX);
+    if !user_buffer_ok(buf, n) {
+        return (-14i64) as u64; // -EFAULT: fuera del rango propio
+    }
+    rng_fill(buf as *mut u8, n as usize);
+    n
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -5846,6 +5891,11 @@ extern "C" fn chase_linux_syscall_handler(
             }
             0
         }
+        318 => unsafe {
+            // getrandom(buf, len, banderas): servicio de
+            // entropia existente, tope 256 declarado (M-567).
+            linux_getrandom(arg1, arg2, arg3)
+        },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
             // haya hilos (declarado, M-562).
@@ -6928,7 +6978,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0040",
+    "cmp rax, 0x000c0041",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16249,6 +16299,13 @@ unsafe fn report_loader() {
     // medido con el propio monotonico y sale 96 por
     // exit_group.
     let reloj_elf = loader_run(b"RELOJ.ELF");
+    // M-567: AZAR.ELF (init-aleatorio/aleatorio.c, -pie)
+    // verifica getrandom (318) desde anillo 3: 32 bytes no
+    // cero, dos lecturas que difieren, banderas conocidas
+    // toleradas, lectura parcial de 256 al pedir 512 sin
+    // tocar el resto, longitud 0, -EFAULT/-EINVAL exactos y
+    // sale 97 por exit_group.
+    let aleatorio_elf = loader_run(b"AZAR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16415,6 +16472,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_RELOJ_OK\n");
     } else {
         print("cargador: la verificacion reloj Linux no paso, sin OK\n");
+    }
+    // M-567: el marcador aleatorio solo sale si AZAR.ELF
+    // salio 97 (getrandom verificado en anillo 3) y el nucleo
+    // sigue vivo en la version nueva.
+    if aleatorio_elf == Ok(97) && alive_version == SYSCALL_VERSION {
+        print("cargador: getrandom Linux verificado, servicio de entropia con tope 256 declarado\n");
+        serial_write("CHASEOS_RUST_LINUX_ALEATORIO_OK\n");
+    } else {
+        print("cargador: la verificacion getrandom Linux no paso, sin OK\n");
     }
 }
 
