@@ -137,6 +137,18 @@
 // sigue chip por chip esperando hardware. Verificada desde
 // anillo 3 con CHASEOS_RUST_INIT_NET_START_OK, con las
 // llamadas 20 a 23 corriendo sobre la tarjeta que ella dejo.
+// Contrato de detencion de red (M-508): la llamada 25, sin
+// argumentos (otro valor devuelve -22 sin tocar la tarjeta),
+// reinicia el dispositivo virtio-net y limpia todo el estado
+// persistente (tarjeta, colas, MAC e indices y el arriendo
+// DHCP guardado), de modo que las llamadas 18 a 23 vuelven a
+// responder 0 honesto hasta un nuevo inicio con la llamada
+// 24. Devuelve 1 si la tarjeta estaba viva y quedo detenida,
+// o 0 si ya estaba detenida. Asi el init apaga o recarga la
+// red sin reiniciar el sistema; no se manda DHCP Release (el
+// arriendo vence solo en el servidor, limite declarado).
+// Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_NET_STOP_OK, deteniendo y reiniciando.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

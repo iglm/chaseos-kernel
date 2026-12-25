@@ -2079,3 +2079,33 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   relocalización), sin hubs, sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m507-init-red-iniciar-2026-12-25.log`.
+- **Detención de la tarjeta desde el init** (M-508, marcador
+  `CHASEOS_RUST_INIT_NET_STOP_OK`, versión de la ventanilla
+  `0x000C0024`): la llamada 25, sin argumentos (otro valor
+  devuelve -22 sin tocar la tarjeta), reinicia el dispositivo
+  virtio-net (estado 0) y limpia todo el estado persistente
+  —tarjeta, colas, MAC propia y de la puerta, índices y el
+  arriendo DHCP guardado—, de modo que las llamadas 18 a 23
+  vuelven a responder 0 honesto hasta un nuevo inicio con la
+  llamada 24. Devuelve 1 si la tarjeta estaba viva y quedó
+  detenida, o 0 si ya estaba detenida: nunca se finge una
+  detención que no ocurrió. Es el cierre del ciclo de vida
+  del controlador bajo demanda (iniciar/detener) que el init
+  necesita para apagar o recargar la red sin reiniciar el
+  sistema. En QEMU: `syscall red detener devolvio 1 segunda
+  devolvio 0 arriendo tras detener 0 reinicio devolvio
+  86400` en anillo 0, y el programa de anillo 3 detuvo,
+  comprobó el estado limpio y reinició igual antes de salir
+  42, con la repetición del núcleo en los mismos valores.
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 104 marcadores derivados, 103
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 990 ticks/s, EFI 645632 bytes. Límites
+  honestos: no manda DHCP Release (el arriendo vence solo en
+  el servidor), las colas quedan en la arena sin reutilizar
+  en cada ciclo iniciar/detener, solo virtio-net legacy, sin
+  temporizador automático de renovación, el binario Go
+  todavía no corre encima (sin ELF ni relocalización), sin
+  hubs, sin WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m508-init-red-detener-2026-12-25.log`.

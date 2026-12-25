@@ -1017,6 +1017,36 @@ aplique, prueba en hardware real declarada como tal.
    temporizador de renovacion DHCP en el nucleo; WiFi chip
    por chip sigue esperando hardware real.
 
+6aq. ✅ M-508 detencion de la tarjeta desde el init
+   (2026-12-25): la llamada 25, sin argumentos (otro valor
+   -22 sin tocar la tarjeta), reinicia el dispositivo
+   virtio-net (estado 0) y limpia todo el estado
+   persistente (tarjeta, colas, MAC propia y de la puerta,
+   indices y arriendo DHCP guardado); las llamadas 18 a 23
+   vuelven a responder 0 honesto hasta un nuevo inicio con
+   la llamada 24. Devuelve 1 si estaba viva y quedo
+   detenida, o 0 si ya estaba detenida. Cierre del ciclo
+   de vida del controlador bajo demanda (iniciar/detener).
+   Version de la ventanilla `0x000C0024` (actualizados
+   kernel, programa de anillo 3 y programa CHX de la
+   prueba). En QEMU: devolvio 1, segunda 0, arriendo tras
+   detener 0 y reinicio 86400 en anillo 0, anillo 3 y
+   repeticion del nucleo. Marcador
+   `CHASEOS_RUST_INIT_NET_STOP_OK`. Suite: 104 derivados,
+   103 exigibles, 1 exento ath9k, 990 ticks/s, EFI
+   645632 bytes. Limites: sin DHCP Release (el arriendo
+   vence solo en el servidor), colas en la arena sin
+   reutilizar por ciclo, solo virtio-net legacy, sin
+   temporizador automatico de renovacion, el binario Go
+   aun no corre encima (sin ELF ni relocalizacion), sin
+   hubs, sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m508-init-red-detener-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), persistencia del registro en disco acotado, o
+   temporizador de renovacion DHCP en el nucleo; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

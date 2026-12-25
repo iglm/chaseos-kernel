@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0023 (etapa 12, revision 35:
-//     M-507 con inicio de la tarjeta desde el init).
+//   3 version: devuelve 0x000C0024 (etapa 12, revision 36:
+//     M-508 con detencion de la tarjeta desde el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3147,6 +3147,22 @@ unsafe fn idt_init() {
 //     tarjeta no queda viva: nunca se finge enlace ni IP.
 //     Solo virtio-net legacy por ahora; WiFi real sigue chip
 //     por chip esperando hardware (limite declarado).
+//  25 detener red (M-508): sin argumentos (rdi y rsi deben
+//     ser 0; otro valor devuelve -22 sin tocar la tarjeta).
+//     Reinicia el dispositivo virtio-net (estado 0) y limpia
+//     todo el estado persistente: tarjeta, colas, MAC propia
+//     y de la puerta e indices, y el arriendo DHCP guardado,
+//     de modo que las llamadas 18 a 23 vuelven a responder 0
+//     honesto hasta un nuevo inicio con la llamada 24.
+//     Devuelve 1 si la tarjeta estaba viva y quedo detenida,
+//     o 0 si ya estaba detenida: nunca se finge una detencion
+//     que no ocurrio. Es el cierre del ciclo de vida del
+//     controlador bajo demanda (iniciar/detener) que el init
+//     necesita para apagar la red o recargarla sin reiniciar
+//     el sistema. Limites declarados: no manda DHCP Release
+//     (el arriendo vence solo en el servidor) y las colas
+//     quedan en la arena sin reutilizar, igual que al
+//     reiniciar con la llamada 24.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3155,7 +3171,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0023;
+const SYSCALL_VERSION: u64 = 0x000C_0024;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -4408,6 +4424,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             unsafe { net_start_persistent() }
         }
+        // 25 detener red (M-508): ver la ABI arriba.
+        // Argumento distinto de cero devuelve -22 sin tocar
+        // la tarjeta.
+        25 => {
+            if arg1 != 0 || arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            unsafe { net_stop_persistent() }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4832,6 +4857,34 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(net_start_bad as i64);
     print(" (llamada 24, iniciar la tarjeta desde el init)\n");
+    // M-508: llamada 25 detener la tarjeta desde anillo 0.
+    // Argumento invalido devuelve -22 sin detenerla; luego
+    // detener devuelve 1 si estaba viva, la segunda vez 0,
+    // el arriendo deja de entregarse (selectores 4/5/11 en
+    // 0) y renovar devuelve 0 honesto; al final se reinicia
+    // con la llamada 24 para dejar la red viva al comando
+    // `usuario`, como la usaria el init al recargar el
+    // controlador.
+    let net_stop_bad = syscall(25, 1, 0);
+    let net_stop = syscall(25, 0, 0);
+    let net_stop_again = syscall(25, 0, 0);
+    let net_stop_live = syscall(18, 4, 0);
+    let net_stop_ip = syscall(18, 5, 0);
+    let net_stop_remaining = syscall(18, 11, 0);
+    let net_stop_renew = syscall(23, 0, 0);
+    let net_restart = syscall(24, 0, 0);
+    let net_restart_remaining = syscall(18, 11, 0);
+    print("syscall red detener devolvio ");
+    print_u64(net_stop);
+    print(" segunda devolvio ");
+    print_u64(net_stop_again);
+    print(" arriendo tras detener ");
+    print_u64(net_stop_live);
+    print(" reinicio devolvio ");
+    print_u64(net_restart);
+    print(" argumento invalido devolvio ");
+    print_i64(net_stop_bad as i64);
+    print(" (llamada 25, detener la tarjeta desde el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4929,7 +4982,19 @@ unsafe fn report_syscall() {
             && net_start <= net_start_remaining + 1)
             || (net_present == 0 && net_start == 0))
         && net_start_bad as i64 == -22
-        && after == before + 65
+        && net_stop_bad as i64 == -22
+        && net_stop_again == 0
+        && net_stop_live == 0
+        && net_stop_ip == 0
+        && net_stop_remaining == 0
+        && net_stop_renew == 0
+        && ((net_present == 1
+            && net_stop == 1
+            && net_restart > 0
+            && net_restart_remaining > 0
+            && net_restart <= net_restart_remaining + 1)
+            || (net_present == 0 && net_stop == 0 && net_restart == 0))
+        && after == before + 74
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4990,7 +5055,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0023",
+    "cmp rax, 0x000c0024",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5554,6 +5619,58 @@ global_asm!(
     "cmp rax, -14",
     "jne 8f",
     "add rsp, 536",
+    // M-508: llamada 25 detener la tarjeta desde anillo 3,
+    // como la usara el init para apagar o recargar la red:
+    // argumento invalido devuelve -22 sin detenerla,
+    // detener devuelve 1 si estaba viva o 0 si no habia,
+    // la segunda vez 0, el arriendo deja de entregarse
+    // (selectores 4 y 11 en 0), renovar devuelve 0 honesto
+    // y reiniciar con la llamada 24 devuelve los segundos
+    // restantes o 0 honesto sin tarjeta; nunca un negativo.
+    "mov rax, 25",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 25",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "mov rax, 25",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 18",
+    "mov rdi, 4",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 18",
+    "mov rdi, 11",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 23",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 24",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "js 3f",
+    "9:",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -7759,6 +7876,55 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_NET_START_OK\n");
     } else {
         print("usuario red iniciar: la llamada 24 no verifico, sin OK\n");
+    }
+    // M-508: el programa normal solo salio 42 si la
+    // llamada 25 le detuvo la tarjeta (1 si estaba viva o
+    // 0 honesto sin red), la segunda vez 0, el arriendo
+    // dejo de entregarse, renovar devolvio 0 y reiniciar
+    // con la llamada 24 le devolvio el arriendo; aqui el
+    // nucleo repite el ciclo detener/reiniciar completo y
+    // exige estado limpio tras detener y arriendo vigente
+    // tras reiniciar, antes del marcador.
+    let net_stop_bad = syscall(25, 1, 0);
+    let net_stop = syscall(25, 0, 0);
+    let net_stop_again = syscall(25, 0, 0);
+    let net_stop_live = syscall(18, 4, 0);
+    let net_stop_ip = syscall(18, 5, 0);
+    let net_stop_remaining = syscall(18, 11, 0);
+    let net_stop_renew = syscall(23, 0, 0);
+    let net_restart = syscall(24, 0, 0);
+    let net_restart_live = syscall(18, 4, 0);
+    let net_restart_ip = syscall(18, 5, 0);
+    let net_restart_remaining = syscall(18, 11, 0);
+    print("usuario red detener devolvio ");
+    print_u64(net_stop);
+    print(" segunda devolvio ");
+    print_u64(net_stop_again);
+    print(" arriendo tras detener ");
+    print_u64(net_stop_live);
+    print(" reinicio devolvio ");
+    print_u64(net_restart);
+    print(" argumento invalido devolvio ");
+    print_i64(net_stop_bad as i64);
+    print(" (llamada 25 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && net_stop_bad as i64 == -22
+        && net_stop_again == 0
+        && net_stop_live == 0
+        && net_stop_ip == 0
+        && net_stop_remaining == 0
+        && net_stop_renew == 0
+        && ((dhcp_live == 1
+            && net_stop == 1
+            && net_restart > 0
+            && net_restart_live == 1
+            && net_restart_ip != 0
+            && net_restart_remaining > 0)
+            || (dhcp_live == 0 && net_stop == 0 && net_restart == 0))
+    {
+        serial_write("CHASEOS_RUST_INIT_NET_STOP_OK\n");
+    } else {
+        print("usuario red detener: la llamada 25 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -13155,6 +13321,53 @@ unsafe fn net_start_persistent() -> u64 {
             arena_rewind(mark);
             0
         }
+    }
+}
+
+// M-508: detencion de la tarjeta desde el init (llamada
+// 25). Reinicia el dispositivo virtio-net escribiendo 0 en
+// su registro de estado (io + 0x12, el mismo reinicio que
+// hace el inicio) y limpia todo el estado persistente de
+// M-500/M-502: tarjeta, colas, MAC propia y de la puerta,
+// indices y arriendo DHCP guardado. Devuelve 1 si la
+// tarjeta estaba viva y quedo detenida, o 0 si ya estaba
+// detenida. No manda DHCP Release: el arriendo vence solo
+// en el servidor, limite declarado; y las colas quedan en
+// la arena sin reutilizar (decenas de KiB por ciclo
+// iniciar/detener, declarado, igual que cada reinicio de
+// la llamada 24). Tras detener, las llamadas 18 a 23
+// responden 0 honesto hasta un nuevo inicio.
+unsafe fn net_stop_persistent() -> u64 {
+    let estaba_viva = NET_LIVE;
+    if estaba_viva && NET_IO != 0 {
+        outb(NET_IO + 0x12, 0x00);
+    }
+    NET_LIVE = false;
+    NET_IO = 0;
+    NET_RX_QUEUE = 0;
+    NET_RX_BUFFER = 0;
+    NET_RX_USED_OFF = 0;
+    NET_RX_QSIZE = 0;
+    NET_TX_QUEUE = 0;
+    NET_TX_BUFFER = 0;
+    NET_TX_USED_OFF = 0;
+    NET_TX_QSIZE = 0;
+    NET_MAC = [0; 6];
+    NET_GATEWAY_MAC = [0; 6];
+    NET_RX_IDX = 0;
+    NET_TX_IDX = 0;
+    DHCP_LEASE_VALID = false;
+    DHCP_IP = [0; 4];
+    DHCP_MASK = [0; 4];
+    DHCP_ROUTER = [0; 4];
+    DHCP_DNS = [0; 4];
+    DHCP_SERVER = [0; 4];
+    DHCP_LEASE_SECS = 0;
+    DHCP_ACQUIRED_TICK = 0;
+    if estaba_viva {
+        1
+    } else {
+        0
     }
 }
 
