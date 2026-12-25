@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001E (etapa 12, revision 30:
-//     M-501 con resolucion DNS desde cache para el init).
+//   3 version: devuelve 0x000C001F (etapa 12, revision 31:
+//     M-502 con resolucion DNS por la red para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3052,6 +3052,24 @@ unsafe fn idt_init() {
 //     cache; desde anillo 3 un bufer fuera de su rango
 //     devuelve -14 sin leer un byte. Las mayusculas se
 //     normalizan a minusculas, como manda DNS.
+//  20 resolver DNS por la red (M-502): mismo nombre de
+//     texto y misma validacion que la llamada 19. Primero
+//     mira la cache (acierto vigente sin trama); si no
+//     esta, consulta por UDP al servidor DNS del arriendo
+//     DHCP guardado (M-500) sobre la tarjeta virtio-net
+//     que el comando `red` deja persistente (colas, MAC,
+//     MAC de la puerta e indices vivos en el nucleo), con
+//     la verificacion entera, la cadena CNAME y el
+//     reintento acotado de siempre, y guarda la respuesta
+//     en la cache con su TTL. Devuelve la IPv4 A
+//     empaquetada, o 0 honesto si no hay tarjeta
+//     persistente, no hay arriendo vigente o el servidor
+//     no responde: nunca una direccion inventada.
+//     Invalido -22 y bufer fuera de rango anillo 3 -14,
+//     igual que la 19. Sin candado todavia: un solo
+//     llamante a la vez, como la cache; la tarjeta se
+//     inicia en el comando `red`, todavia no desde el
+//     init (limite declarado).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3060,7 +3078,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001E;
+const SYSCALL_VERSION: u64 = 0x000C_001F;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3082,6 +3100,30 @@ static mut DHCP_DNS: [u8; 4] = [0; 4];
 static mut DHCP_SERVER: [u8; 4] = [0; 4];
 static mut DHCP_LEASE_SECS: u32 = 0;
 static mut DHCP_ACQUIRED_TICK: u64 = 0;
+// Tarjeta virtio-net persistente (M-502): el comando `red`,
+// cuando ARP verifica, ya no reinicia el dispositivo ni
+// devuelve las colas a la arena; guarda aqui io, colas
+// RX/TX (punteros como u64), MAC propia y de la puerta e
+// indices de anillo para que la llamada 20 consulte DNS
+// por la red desde el init sobre el arriendo guardado.
+// Cada corrida de `red` reinicia la tarjeta y reemplaza
+// este estado; las colas anteriores quedan en la arena
+// sin reutilizar (decenas de KiB por corrida, declarado).
+static mut NET_LIVE: bool = false;
+static mut NET_IO: u16 = 0;
+static mut NET_RX_QUEUE: u64 = 0;
+static mut NET_RX_BUFFER: u64 = 0;
+static mut NET_RX_USED_OFF: u64 = 0;
+static mut NET_RX_QSIZE: u64 = 0;
+static mut NET_TX_QUEUE: u64 = 0;
+static mut NET_TX_BUFFER: u64 = 0;
+static mut NET_TX_USED_OFF: u64 = 0;
+static mut NET_TX_QSIZE: u64 = 0;
+static mut NET_MAC: [u8; 6] = [0; 6];
+static mut NET_GATEWAY_MAC: [u8; 6] = [0; 6];
+static mut NET_RX_IDX: u16 = 0;
+static mut NET_TX_IDX: u16 = 0;
+static mut NET_DNS_SEQ: u16 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3620,6 +3662,66 @@ unsafe fn virtio_net_present() -> u64 {
     0
 }
 
+// Nombre de texto del init a formato de cable DNS
+// (M-501/M-502, llamadas 19 y 20): valida entero antes de
+// tocar cache o red. Err devuelve el codigo ya listo para
+// retornar: -22 invalido, -14 bufer fuera del rango de
+// anillo 3 sin leer un byte.
+fn dns_name_to_wire(
+    arg1: u64,
+    arg2: u64,
+    caller_cs: u64,
+) -> Result<([u8; DNS_CACHE_NAME_MAX], usize), u64> {
+    if arg1 == 0 || arg2 == 0 || arg2 > 62 {
+        return Err((-22i64) as u64);
+    }
+    if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+        return Err((-14i64) as u64);
+    }
+    // Byte de longitud por etiqueta y cero final, igual que
+    // guarda la cache. `pos` es el siguiente hueco libre; el
+    // hueco de longitud de la etiqueta corriente se reserva
+    // al empezarla y se rellena al cerrarla.
+    let mut wire = [0u8; DNS_CACHE_NAME_MAX];
+    let mut pos = 1usize;
+    let mut label_start = 0usize;
+    let mut label_len = 0usize;
+    for i in 0..arg2 {
+        let byte = unsafe { ptr::read_volatile((arg1 + i) as *const u8) };
+        if byte == b'.' {
+            if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
+                return Err((-22i64) as u64);
+            }
+            wire[label_start] = label_len as u8;
+            label_start = pos;
+            pos += 1;
+            label_len = 0;
+        } else if byte.is_ascii_alphanumeric() || byte == b'-' {
+            if label_len == 0 && byte == b'-' {
+                return Err((-22i64) as u64);
+            }
+            if pos + 1 >= DNS_CACHE_NAME_MAX {
+                return Err((-22i64) as u64);
+            }
+            wire[pos] = byte.to_ascii_lowercase();
+            pos += 1;
+            label_len += 1;
+        } else {
+            return Err((-22i64) as u64);
+        }
+    }
+    if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
+        return Err((-22i64) as u64);
+    }
+    wire[label_start] = label_len as u8;
+    wire[pos] = 0;
+    let wire_len = pos + 1;
+    if wire_len > DNS_CACHE_NAME_MAX {
+        return Err((-22i64) as u64);
+    }
+    Ok((wire, wire_len))
+}
+
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -4048,65 +4150,91 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         },
-        // 19 resolver DNS desde cache (M-501): ver la ABI
-        // arriba. El nombre se valida entero y se convierte
-        // a formato de cable antes de tocar la cache; un
-        // rechazo no cuenta acierto ni desaloja nada.
-        19 => {
-            if arg1 == 0 || arg2 == 0 || arg2 > 62 {
-                return (-22i64) as u64;
-            }
-            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
-                return (-14i64) as u64;
-            }
-            // Conversion a formato de cable: byte de longitud
-            // por etiqueta y cero final, igual que guarda la
-            // cache. `pos` es el siguiente hueco libre; el
-            // hueco de longitud de la etiqueta corriente se
-            // reserva al empezarla y se rellena al cerrarla.
-            let mut wire = [0u8; DNS_CACHE_NAME_MAX];
-            let mut pos = 1usize;
-            let mut label_start = 0usize;
-            let mut label_len = 0usize;
-            for i in 0..arg2 {
-                let byte = unsafe { ptr::read_volatile((arg1 + i) as *const u8) };
-                if byte == b'.' {
-                    if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
-                        return (-22i64) as u64;
-                    }
-                    wire[label_start] = label_len as u8;
-                    label_start = pos;
-                    pos += 1;
-                    label_len = 0;
-                } else if byte.is_ascii_alphanumeric() || byte == b'-' {
-                    if label_len == 0 && byte == b'-' {
-                        return (-22i64) as u64;
-                    }
-                    if pos + 1 >= DNS_CACHE_NAME_MAX {
-                        return (-22i64) as u64;
-                    }
-                    wire[pos] = byte.to_ascii_lowercase();
-                    pos += 1;
-                    label_len += 1;
-                } else {
-                    return (-22i64) as u64;
-                }
-            }
-            if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
-                return (-22i64) as u64;
-            }
-            wire[label_start] = label_len as u8;
-            wire[pos] = 0;
-            let wire_len = pos + 1;
-            if wire_len > DNS_CACHE_NAME_MAX {
-                return (-22i64) as u64;
-            }
+        // 19 resolver DNS desde cache (M-501) y 20 por la
+        // red (M-502): ver la ABI arriba. El nombre se
+        // valida entero y se convierte a formato de cable
+        // antes de tocar la cache o la red; un rechazo no
+        // cuenta acierto ni desaloja nada.
+        19 | 20 => {
+            let (wire, wire_len) = match dns_name_to_wire(arg1, arg2, caller_cs) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
             let now = APIC_TICKS.load(Ordering::Relaxed);
-            match unsafe { dns_cache_lookup(&wire[..wire_len], 1, now) } {
-                Some((addr, addr_len, _, _, _)) if addr_len == 4 => {
-                    pack_ip(&[addr[0], addr[1], addr[2], addr[3]])
+            if let Some((addr, addr_len, _, _, _)) =
+                unsafe { dns_cache_lookup(&wire[..wire_len], 1, now) }
+            {
+                if addr_len == 4 {
+                    return pack_ip(&[addr[0], addr[1], addr[2], addr[3]]);
                 }
-                _ => 0,
+                return 0;
+            }
+            if num == 19 {
+                return 0; // solo cache: no esta o vencio
+            }
+            // M-502: consulta por la red sobre la tarjeta
+            // persistente y el arriendo guardado. Sin
+            // tarjeta viva o sin arriendo vigente, 0
+            // honesto sin enviar una trama.
+            unsafe {
+                if !NET_LIVE || !dhcp_lease_live() {
+                    return 0;
+                }
+                let rx = NetQueue {
+                    queue: NET_RX_QUEUE as *mut u8,
+                    buffer: NET_RX_BUFFER as *mut u8,
+                    used_off: NET_RX_USED_OFF,
+                    qsize: NET_RX_QSIZE,
+                };
+                let tx = NetQueue {
+                    queue: NET_TX_QUEUE as *mut u8,
+                    buffer: NET_TX_BUFFER as *mut u8,
+                    used_off: NET_TX_USED_OFF,
+                    qsize: NET_TX_QSIZE,
+                };
+                let mut rx_idx = NET_RX_IDX;
+                let mut tx_idx = NET_TX_IDX;
+                let id = 0x4400u16.wrapping_add(NET_DNS_SEQ);
+                NET_DNS_SEQ = NET_DNS_SEQ.wrapping_add(1);
+                // La puerta int 0x80 apago IF y la espera de
+                // red duerme con hlt por ticks APIC: sin sti
+                // el tick nunca llegaria y la consulta
+                // colgaria (medido en la primera regresion
+                // M-502). Igual que dormir/esperar: sti antes
+                // de consultar y cli antes de volver; el
+                // iretq restaura las banderas del que llamo.
+                asm!("sti", options(nomem, nostack));
+                let (_tx_ok, parsed) = dns_query_network(
+                    &tx,
+                    &rx,
+                    NET_IO,
+                    &mut rx_idx,
+                    &mut tx_idx,
+                    &NET_MAC,
+                    &NET_GATEWAY_MAC,
+                    &DHCP_IP,
+                    &DHCP_DNS,
+                    &wire[..wire_len],
+                    1,
+                    id,
+                );
+                asm!("cli", options(nomem, nostack));
+                NET_RX_IDX = rx_idx;
+                NET_TX_IDX = tx_idx;
+                match parsed {
+                    Some((addr, addr_len, ttl, _, _, _, _, _, _)) if addr_len == 4 => {
+                        dns_cache_store(
+                            &wire[..wire_len],
+                            1,
+                            &addr,
+                            addr_len,
+                            ttl,
+                            APIC_TICKS.load(Ordering::Relaxed),
+                        );
+                        pack_ip(&[addr[0], addr[1], addr[2], addr[3]])
+                    }
+                    _ => 0,
+                }
             }
         }
         _ => (-38i64) as u64,
@@ -4424,6 +4552,29 @@ unsafe fn report_syscall() {
     print(" nombre invalido devolvio ");
     print_i64(dns_bad as i64);
     print(" (llamada 19, resolver DNS desde cache para el init)\n");
+    // M-502: llamada 20 resolver DNS por la red desde
+    // anillo 0. init.example.com nunca se consulto en el
+    // comando `red`, asi que con arriendo vigente la
+    // primera llamada sale por UDP sobre la tarjeta
+    // persistente y la segunda sale de la cache que la
+    // primera dejo (el conteo de tramas de la prueba lo
+    // exige: una sola consulta A-INIT). Sin arriendo
+    // vigente ambas devuelven 0 honesto.
+    let dns_net_name = b"init.example.com";
+    let dns_net = syscall(20, dns_net_name.as_ptr() as u64, dns_net_name.len() as u64);
+    let dns_net_again = syscall(
+        20,
+        dns_net_name.as_ptr() as u64,
+        dns_net_name.len() as u64,
+    );
+    let dns_net_bad = syscall(20, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
+    print("syscall dns red init.example.com -> ");
+    print_ip(&unpack_ip(dns_net));
+    print(" segunda -> ");
+    print_ip(&unpack_ip(dns_net_again));
+    print(" nombre invalido devolvio ");
+    print_i64(dns_net_bad as i64);
+    print(" (llamada 20, resolver DNS por la red para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4495,7 +4646,11 @@ unsafe fn report_syscall() {
         && (dns_alias == 0 || dns_alias == pack_ip(&[93, 184, 215, 14]))
         && dns_missing == 0
         && dns_bad as i64 == -22
-        && after == before + 48
+        && dns_net == dns_net_again
+        && ((dhcp_live == 1 && dns_net == pack_ip(&[93, 184, 215, 17]))
+            || (dhcp_live == 0 && dns_net == 0))
+        && dns_net_bad as i64 == -22
+        && after == before + 51
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4556,7 +4711,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001e",
+    "cmp rax, 0x000c001f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4971,6 +5126,36 @@ global_asm!(
     "int 0x80",
     "cmp rax, -14",
     "jne 3f",
+    // M-502: llamada 20 resolver DNS por la red desde
+    // anillo 3, como la usara el init antes de conectar:
+    // init3.example.com nunca se consulto, asi que con
+    // tarjeta persistente y arriendo vigente sale por UDP
+    // y devuelve su IPv4; sin red devuelve 0 honesto
+    // (nunca otra direccion), invalido -22 y puntero al
+    // nucleo -14 sin que el nucleo lea nada.
+    "mov rax, 20",
+    "lea rdi, [rip + chase_user_dns_net]",
+    "lea rsi, [rip + chase_user_dns_net_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "cmp rax, 0x5db8d712",
+    "jne 3f",
+    "9:",
+    "mov rax, 20",
+    "lea rdi, [rip + chase_user_dns_bad]",
+    "lea rsi, [rip + chase_user_dns_bad_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 20",
+    "mov rdi, 0x1000",
+    "mov rsi, 8",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -4994,6 +5179,9 @@ global_asm!(
     "chase_user_dns_bad:",
     ".ascii \"no..valido\"",
     "chase_user_dns_bad_end:",
+    "chase_user_dns_net:",
+    ".ascii \"init3.example.com\"",
+    "chase_user_dns_net_end:",
     "chase_user_program_end:",
 );
 
@@ -5460,7 +5648,12 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
         )
     };
     let len = (end - start) as usize;
-    if len == 0 || len > 2048 {
+    // Tope = la pagina de codigo RX de 4 KiB entera
+    // (prepare_user_pages_from ya lo exige); el programa
+    // normal paso de 2048 bytes al sumar las verificaciones
+    // de las llamadas 19 y 20 (M-502) y el tope viejo lo
+    // rechazaba como si faltara paginacion.
+    if len == 0 || len > 4096 {
         return None;
     }
     prepare_user_pages_from(start as *const u8, len, ptr::null(), 0)
@@ -6990,6 +7183,41 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DNS_CACHE_OK\n");
     } else {
         print("usuario dns cache: la llamada 19 no verifico, sin OK\n");
+    }
+    // M-502: el programa normal solo salio 42 si la llamada
+    // 20 le entrego la IPv4 de init3.example.com consultada
+    // por la red (o 0 honesto sin red), -22 al invalido y
+    // -14 al puntero del nucleo; aqui el nucleo relee por
+    // la llamada 19 lo que la consulta de anillo 3 dejo en
+    // la cache y lo que la de anillo 0 dejo de
+    // init.example.com, y exige la misma coherencia antes
+    // de emitir el marcador. Que de verdad salio una trama
+    // por nombre lo exige el conteo DNS de la prueba.
+    let dns_net3_name = b"init3.example.com";
+    let dns_net3 = syscall(19, dns_net3_name.as_ptr() as u64, dns_net3_name.len() as u64);
+    let dns_net_name = b"init.example.com";
+    let dns_net = syscall(19, dns_net_name.as_ptr() as u64, dns_net_name.len() as u64);
+    let dns_net_bad_name = b"no..valido";
+    let dns_net_bad = syscall(
+        20,
+        dns_net_bad_name.as_ptr() as u64,
+        dns_net_bad_name.len() as u64,
+    );
+    print("usuario dns red init3.example.com -> ");
+    print_ip(&unpack_ip(dns_net3));
+    print(" init.example.com -> ");
+    print_ip(&unpack_ip(dns_net));
+    print(" nombre invalido devolvio ");
+    print_i64(dns_net_bad as i64);
+    print(" (llamada 20 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && (dns_net3 == 0 || dns_net3 == pack_ip(&[93, 184, 215, 18]))
+        && (dns_net == 0 || dns_net == pack_ip(&[93, 184, 215, 17]))
+        && dns_net_bad as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_DNS_NET_OK\n");
+    } else {
+        print("usuario dns red: la llamada 20 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -13478,6 +13706,10 @@ unsafe fn report_net() {
     // Los anillos van en el indice 2 tras ARP (1) e ICMP (2);
     // Discover/Offer usan el 3 y Request/Ack el 4, con hasta 4
     // tramas ajenas toleradas por fase republicando el RX.
+    // M-502: indices finales de anillo para dejar la
+    // tarjeta persistente al servicio de la llamada 20.
+    let mut persist_rx_idx: u16 = 0;
+    let mut persist_tx_idx: u16 = 0;
     let mut dhcp_ok = false;
     let mut tcp_ok = false;
     let mut dns_ok = false;
@@ -14456,16 +14688,48 @@ unsafe fn report_net() {
                 }
             }
         }
-        let _ = tx_idx;
+        persist_rx_idx = rx_idx;
+        persist_tx_idx = tx_idx;
         if !dhcp_ok {
             print("red virtio-net: el DORA DHCP no verifico, sin OK de etapa 10d\n");
         }
     }
-    // Reiniciar el dispositivo antes de devolver la memoria de
-    // las colas a la arena: ningun DMA debe apuntar a memoria
-    // que el siguiente comando reutilice.
-    outb(io + 0x12, 0x00);
-    arena_rewind(mark);
+    if ok {
+        // M-502: ARP verifico y la MAC de la puerta es
+        // real, asi que la tarjeta queda persistente para
+        // la llamada 20: no se reinicia el dispositivo ni
+        // se devuelve la memoria de las colas a la arena
+        // (ningun DMA debe apuntar a memoria reutilizable
+        // y estas colas siguen vivas). Sin DHCP confirmado
+        // la llamada 20 devuelve 0 honesto por arriendo.
+        NET_LIVE = true;
+        NET_IO = io;
+        NET_RX_QUEUE = rx.queue as u64;
+        NET_RX_BUFFER = rx.buffer as u64;
+        NET_RX_USED_OFF = rx.used_off;
+        NET_RX_QSIZE = rx.qsize;
+        NET_TX_QUEUE = tx.queue as u64;
+        NET_TX_BUFFER = tx.buffer as u64;
+        NET_TX_USED_OFF = tx.used_off;
+        NET_TX_QSIZE = tx.qsize;
+        NET_MAC = mac;
+        NET_GATEWAY_MAC = gateway_mac;
+        NET_RX_IDX = persist_rx_idx;
+        NET_TX_IDX = persist_tx_idx;
+        print("red virtio-net persistente para el init: colas vivas rx indice ");
+        print_u64(persist_rx_idx as u64);
+        print(" tx indice ");
+        print_u64(persist_tx_idx as u64);
+        print(" (llamada 20 resolver DNS por la red)\n");
+    } else {
+        // Sin ARP verificado no hay tarjeta que dejar: se
+        // reinicia el dispositivo antes de devolver la
+        // memoria de las colas a la arena, para que ningun
+        // DMA apunte a memoria que otro comando reutilice.
+        NET_LIVE = false;
+        outb(io + 0x12, 0x00);
+        arena_rewind(mark);
+    }
     if ok {
         serial_write("CHASEOS_RUST_VIRTIO_NET_OK\n");
     }

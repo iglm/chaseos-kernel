@@ -860,6 +860,37 @@ aplique, prueba en hardware real declarada como tal.
    persistencia del registro en disco acotado; WiFi chip
    por chip sigue esperando hardware real.
 
+6al. ✅ M-502 resolucion DNS por la red para el init
+   (2026-12-25): el comando `red`, con ARP verificado,
+   deja la tarjeta virtio-net persistente (io, colas,
+   MAC propia y de la puerta, indices) y la llamada 20
+   resuelve el nombre de texto mirando primero la cache
+   y, si no esta, consultando por UDP al DNS del
+   arriendo guardado con verificacion entera, CNAME y
+   reintento acotado, guardando la respuesta con su TTL.
+   Cero honesto sin tarjeta/arriendo/respuesta, invalido
+   -22, bufer fuera de rango anillo 3 -14. Version de la
+   ventanilla `0x000C001F`. En QEMU: init.example.com ->
+   93.184.215.17 en anillo 0 (segunda desde cache) e
+   init3.example.com -> 93.184.215.18 en anillo 3 antes
+   de salir 42, con exactamente una trama por nombre en
+   el conteo DNS de la prueba; `chase-init-go` documenta
+   el contrato. Marcador `CHASEOS_RUST_INIT_DNS_NET_OK`.
+   Suite: 99 derivados, 98 exigibles, 1 exento ath9k,
+   999 ticks/s, EFI 630784 bytes. Limites: la tarjeta se
+   inicia en el comando `red`, no desde el init todavia;
+   sin renovacion DHCP automatica, sin conexion TCP
+   desde el init, el binario Go aun no corre encima (sin
+   ELF ni relocalizacion), sin hubs, sin WiFi real
+   todavia. Evidencia
+   `evidencia/prueba-qemu-m502-init-dns-red-2026-12-25.log`.
+   Siguiente paso: conexion TCP desde el init sobre la
+   tarjeta persistente (o renovacion del arriendo),
+   compilar el init Go reducido para este espacio de
+   usuario (ELF/relocalizacion o formato CHX ampliado) o
+   persistencia del registro en disco acotado; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

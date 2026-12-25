@@ -1907,3 +1907,38 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   hardware; ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m501-init-dns-cache-2026-12-25.log`.
+- **Resolución DNS por la red para el init** (M-502,
+  marcador `CHASEOS_RUST_INIT_DNS_NET_OK`, versión de la
+  ventanilla `0x000C001F`): el comando `red`, cuando ARP
+  verifica, ya no reinicia la tarjeta virtio-net ni
+  devuelve sus colas a la arena: deja persistentes en el
+  núcleo io, colas RX/TX, MAC propia y de la puerta e
+  índices de anillo. La llamada 20 recibe el mismo nombre
+  de texto que la 19; primero mira la caché y si no está
+  consulta por UDP al servidor DNS del arriendo DHCP
+  guardado (M-500), con la verificación entera, la cadena
+  CNAME y el reintento acotado de siempre, guardando la
+  respuesta en la caché con su TTL. Devuelve la IPv4 A
+  empaquetada, o 0 honesto si no hay tarjeta persistente,
+  no hay arriendo vigente o el servidor no responde:
+  nunca una dirección inventada. Inválido -22 y búfer
+  fuera de rango en anillo 3 -14. En QEMU:
+  `syscall dns red init.example.com -> 93.184.215.17
+  segunda -> 93.184.215.17` (la segunda desde caché) y el
+  programa de anillo 3 resolvió `init3.example.com ->
+  93.184.215.18` por la red antes de salir 42; el conteo
+  del servidor DNS de prueba exigió exactamente una
+  trama A-INIT y una A-INIT3, así que los aciertos de
+  caché no salieron a la red. `chase-init-go` documenta
+  el contrato (`go vet` y `go test` verdes). Suite: 99
+  marcadores derivados, 98 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 999 ticks/s,
+  EFI 630784 bytes. Límites honestos: la tarjeta se
+  inicia en el comando `red`, todavía no desde el init;
+  sin renovación automática del arriendo DHCP, sin
+  conexión TCP desde el init todavía, el binario Go
+  todavía no corre encima (sin ELF ni relocalización),
+  sin hubs, sin WiFi real todavía (chip por chip espera
+  hardware; ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m502-init-dns-red-2026-12-25.log`.

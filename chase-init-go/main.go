@@ -73,6 +73,20 @@
 // el init: eso exige iniciar la tarjeta desde usuario,
 // limite declarado. Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_DNS_CACHE_OK.
+// Contrato de resolucion DNS por la red (M-502): la
+// llamada 20 recibe el mismo nombre de texto que la 19;
+// primero mira la cache y si no esta consulta por UDP al
+// servidor DNS del arriendo DHCP guardado, sobre la
+// tarjeta virtio-net que el comando `red` deja persistente
+// en el nucleo, guardando la respuesta en la cache con su
+// TTL. Devuelve la IPv4 A empaquetada, o 0 honesto si no
+// hay tarjeta persistente, no hay arriendo vigente o el
+// servidor no responde: nunca una direccion inventada.
+// Invalido -22 y bufer fuera de rango -14. La tarjeta se
+// inicia en el comando `red`, todavia no desde el init, y
+// sin renovacion automatica del arriendo todavia, limites
+// declarados. Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_DNS_NET_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main
