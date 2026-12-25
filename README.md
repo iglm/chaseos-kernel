@@ -1874,3 +1874,36 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   (chip por chip espera hardware; ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m500-init-dhcp-2026-12-24.log`.
+- **Resolución DNS desde caché para el init** (M-501,
+  marcador `CHASEOS_RUST_INIT_DNS_CACHE_OK`, versión de la
+  ventanilla `0x000C001E`): la llamada 19 recibe el nombre
+  de texto (1 a 62 bytes, sin punto final), lo valida
+  entero (etiquetas de 1 a 63, sin guion al borde, solo
+  letras, dígitos, guion y punto), normaliza mayúsculas y
+  lo convierte a formato de cable antes de tocar la caché
+  DNS del núcleo. Devuelve la IPv4 del registro A
+  empaquetada `(a<<24)|(b<<16)|(c<<8)|d` si está cacheada y
+  su TTL sigue vigente, o 0 si no está o ya venció: nunca
+  una dirección inventada. Nombre inválido devuelve -22 y
+  desde anillo 3 un búfer fuera de su rango -14, sin leer
+  un byte. Todavía no consulta la red desde el init: eso
+  exige iniciar la tarjeta desde usuario, límite declarado.
+  En QEMU: `syscall dns cache alias.example.com ->
+  93.184.215.14 noexiste.example.com -> 0.0.0.0 nombre
+  invalido devolvio -22`, el programa de anillo 3 exigió la
+  misma coherencia (alias cacheado o 0 honesto si vencía,
+  desconocido 0, inválido -22, puntero al núcleo -14) antes
+  de salir 42, y el núcleo releyó los mismos nombres
+  (`usuario dns cache alias.example.com -> 93.184.215.14`).
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 98 marcadores derivados, 97
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1001 ticks/s, EFI 628224 bytes. Límites
+  honestos: sin consulta DNS por la red desde el init
+  todavía (solo caché), sin renovación automática del
+  arriendo DHCP, sin conexión desde el init, el binario Go
+  todavía no corre encima (sin ELF ni relocalización), sin
+  hubs, sin WiFi real todavía (chip por chip espera
+  hardware; ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m501-init-dns-cache-2026-12-25.log`.

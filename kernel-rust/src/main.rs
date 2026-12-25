@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001D (etapa 12, revision 29:
-//     M-500 con estado DHCP persistente para el init).
+//   3 version: devuelve 0x000C001E (etapa 12, revision 30:
+//     M-501 con resolucion DNS desde cache para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3038,6 +3038,20 @@ unsafe fn idt_init() {
 //     ni se entrega un arriendo vencido como si viviera. La
 //     renovacion automatica todavia no existe: al vencer,
 //     el init debe pedir red de nuevo (limite declarado).
+//  19 resolver DNS desde cache (M-501): rdi = puntero al
+//     nombre de texto (p. ej. alias.example.com, sin punto
+//     final), rsi = longitud (1..=62). Devuelve la IPv4 del
+//     registro A empaquetada (a<<24)|(b<<16)|(c<<8)|d si el
+//     nombre esta en la cache DNS del nucleo y su TTL sigue
+//     vigente, o 0 si no esta o ya vencio: nunca se inventa
+//     una direccion y todavia NO se consulta la red desde
+//     esta llamada (eso exige iniciar la tarjeta desde el
+//     init, limite declarado). Nombre invalido (etiqueta
+//     vacia o mayor que 63, guion al borde, byte fuera de
+//     letras/digitos/guion/punto) devuelve -22 sin tocar la
+//     cache; desde anillo 3 un bufer fuera de su rango
+//     devuelve -14 sin leer un byte. Las mayusculas se
+//     normalizan a minusculas, como manda DNS.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3046,7 +3060,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001D;
+const SYSCALL_VERSION: u64 = 0x000C_001E;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -4034,6 +4048,67 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         },
+        // 19 resolver DNS desde cache (M-501): ver la ABI
+        // arriba. El nombre se valida entero y se convierte
+        // a formato de cable antes de tocar la cache; un
+        // rechazo no cuenta acierto ni desaloja nada.
+        19 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > 62 {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            // Conversion a formato de cable: byte de longitud
+            // por etiqueta y cero final, igual que guarda la
+            // cache. `pos` es el siguiente hueco libre; el
+            // hueco de longitud de la etiqueta corriente se
+            // reserva al empezarla y se rellena al cerrarla.
+            let mut wire = [0u8; DNS_CACHE_NAME_MAX];
+            let mut pos = 1usize;
+            let mut label_start = 0usize;
+            let mut label_len = 0usize;
+            for i in 0..arg2 {
+                let byte = unsafe { ptr::read_volatile((arg1 + i) as *const u8) };
+                if byte == b'.' {
+                    if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
+                        return (-22i64) as u64;
+                    }
+                    wire[label_start] = label_len as u8;
+                    label_start = pos;
+                    pos += 1;
+                    label_len = 0;
+                } else if byte.is_ascii_alphanumeric() || byte == b'-' {
+                    if label_len == 0 && byte == b'-' {
+                        return (-22i64) as u64;
+                    }
+                    if pos + 1 >= DNS_CACHE_NAME_MAX {
+                        return (-22i64) as u64;
+                    }
+                    wire[pos] = byte.to_ascii_lowercase();
+                    pos += 1;
+                    label_len += 1;
+                } else {
+                    return (-22i64) as u64;
+                }
+            }
+            if label_len == 0 || label_len > 63 || wire[pos - 1] == b'-' {
+                return (-22i64) as u64;
+            }
+            wire[label_start] = label_len as u8;
+            wire[pos] = 0;
+            let wire_len = pos + 1;
+            if wire_len > DNS_CACHE_NAME_MAX {
+                return (-22i64) as u64;
+            }
+            let now = APIC_TICKS.load(Ordering::Relaxed);
+            match unsafe { dns_cache_lookup(&wire[..wire_len], 1, now) } {
+                Some((addr, addr_len, _, _, _)) if addr_len == 4 => {
+                    pack_ip(&[addr[0], addr[1], addr[2], addr[3]])
+                }
+                _ => 0,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4326,6 +4401,29 @@ unsafe fn report_syscall() {
     print(" restante s ");
     print_u64(dhcp_remaining);
     print(" (llamada 18 selectores 4..11, estado DHCP persistente)\n");
+    // M-501: llamada 19 resolver DNS desde cache desde
+    // anillo 0. En la regresion el comando `red` ya cacheo
+    // alias.example.com (TTL efectivo 120 s): si sigue
+    // vigente devuelve 93.184.215.14 empaquetada y si ya
+    // vencio devuelve 0 honesto; un nombre nunca consultado
+    // devuelve 0 y uno invalido -22, sin consultar la red.
+    let dns_alias_name = b"alias.example.com";
+    let dns_alias = syscall(19, dns_alias_name.as_ptr() as u64, dns_alias_name.len() as u64);
+    let dns_missing_name = b"noexiste.example.com";
+    let dns_missing = syscall(
+        19,
+        dns_missing_name.as_ptr() as u64,
+        dns_missing_name.len() as u64,
+    );
+    let dns_bad_name = b"no..valido";
+    let dns_bad = syscall(19, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
+    print("syscall dns cache alias.example.com -> ");
+    print_ip(&unpack_ip(dns_alias));
+    print(" noexiste.example.com -> ");
+    print_ip(&unpack_ip(dns_missing));
+    print(" nombre invalido devolvio ");
+    print_i64(dns_bad as i64);
+    print(" (llamada 19, resolver DNS desde cache para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4394,7 +4492,10 @@ unsafe fn report_syscall() {
                 && dhcp_server == 0
                 && dhcp_lease == 0
                 && dhcp_remaining == 0))
-        && after == before + 45
+        && (dns_alias == 0 || dns_alias == pack_ip(&[93, 184, 215, 14]))
+        && dns_missing == 0
+        && dns_bad as i64 == -22
+        && after == before + 48
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4455,7 +4556,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001d",
+    "cmp rax, 0x000c001e",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4834,6 +4935,42 @@ global_asm!(
     "test rax, rax",
     "jne 3f",
     "8:",
+    // M-501: llamada 19 resolver DNS desde cache desde
+    // anillo 3, como la usara el init antes de conectar:
+    // alias.example.com devuelve su IPv4 cacheada o 0 si ya
+    // vencio (nunca otra direccion), un nombre nunca
+    // consultado devuelve 0, uno invalido -22 y un puntero
+    // al nucleo -14 sin que el nucleo lea nada.
+    "mov rax, 19",
+    "lea rdi, [rip + chase_user_dns_msg]",
+    "lea rsi, [rip + chase_user_dns_msg_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "cmp rax, 0x5db8d70e",
+    "jne 3f",
+    "9:",
+    "mov rax, 19",
+    "lea rdi, [rip + chase_user_dns_missing]",
+    "lea rsi, [rip + chase_user_dns_missing_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 19",
+    "lea rdi, [rip + chase_user_dns_bad]",
+    "lea rsi, [rip + chase_user_dns_bad_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 19",
+    "mov rdi, 0x1000",
+    "mov rsi, 8",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -4848,6 +4985,15 @@ global_asm!(
     "chase_user_log_msg:",
     ".ascii \"init anillo 3 listo (llamada 16)\"",
     "chase_user_log_msg_end:",
+    "chase_user_dns_msg:",
+    ".ascii \"alias.example.com\"",
+    "chase_user_dns_msg_end:",
+    "chase_user_dns_missing:",
+    ".ascii \"noexiste.example.com\"",
+    "chase_user_dns_missing_end:",
+    "chase_user_dns_bad:",
+    ".ascii \"no..valido\"",
+    "chase_user_dns_bad_end:",
     "chase_user_program_end:",
 );
 
@@ -6812,6 +6958,38 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DHCP_OK\n");
     } else {
         print("usuario dhcp: el arriendo persistente no verifico, sin OK\n");
+    }
+    // M-501: el programa normal solo salio 42 si la llamada
+    // 19 le entrego la IPv4 cacheada de alias.example.com o
+    // 0 honesto si vencio, 0 para un nombre nunca consultado,
+    // -22 al invalido y -14 al puntero del nucleo; aqui el
+    // nucleo relee los mismos nombres y exige la misma
+    // coherencia antes de emitir el marcador del init.
+    let dns_alias_name = b"alias.example.com";
+    let dns_alias = syscall(19, dns_alias_name.as_ptr() as u64, dns_alias_name.len() as u64);
+    let dns_missing_name = b"noexiste.example.com";
+    let dns_missing = syscall(
+        19,
+        dns_missing_name.as_ptr() as u64,
+        dns_missing_name.len() as u64,
+    );
+    let dns_bad_name = b"no..valido";
+    let dns_bad = syscall(19, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
+    print("usuario dns cache alias.example.com -> ");
+    print_ip(&unpack_ip(dns_alias));
+    print(" noexiste.example.com -> ");
+    print_ip(&unpack_ip(dns_missing));
+    print(" nombre invalido devolvio ");
+    print_i64(dns_bad as i64);
+    print(" (llamada 19 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && (dns_alias == 0 || dns_alias == pack_ip(&[93, 184, 215, 14]))
+        && dns_missing == 0
+        && dns_bad as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_DNS_CACHE_OK\n");
+    } else {
+        print("usuario dns cache: la llamada 19 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();

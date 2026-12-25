@@ -62,6 +62,17 @@
 // un arriendo vencido como vivo; la renovacion automatica
 // todavia no existe. Verificado desde anillo 3 con
 // CHASEOS_RUST_INIT_DHCP_OK.
+// Contrato de resolucion DNS desde cache (M-501): la
+// llamada 19 recibe el nombre de texto (1 a 62 bytes, sin
+// punto final) y devuelve la IPv4 del registro A empaquetada
+// (a<<24)|(b<<16)|(c<<8)|d si esta en la cache DNS del
+// nucleo y su TTL sigue vigente, o 0 si no esta o ya vencio:
+// nunca una direccion inventada. Nombre invalido devuelve
+// -22 y un bufer fuera del rango del proceso -14; las
+// mayusculas se normalizan. Todavia no consulta la red desde
+// el init: eso exige iniciar la tarjeta desde usuario,
+// limite declarado. Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_DNS_CACHE_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

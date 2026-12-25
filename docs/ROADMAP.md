@@ -832,6 +832,34 @@ aplique, prueba en hardware real declarada como tal.
    persistencia del registro en disco acotado; WiFi chip
    por chip sigue esperando hardware real.
 
+6ak. ✅ M-501 resolucion DNS desde cache para el init
+   (2026-12-25): la llamada 19 recibe el nombre de texto
+   (1..=62 bytes, sin punto final), lo valida entero,
+   normaliza mayusculas y lo convierte a formato de cable
+   antes de tocar la cache DNS; devuelve la IPv4 A
+   empaquetada si esta cacheada y vigente, o 0 si no esta
+   o vencio, sin inventar direccion. Invalido -22, bufer
+   fuera de rango anillo 3 -14. Todavia no consulta la red
+   desde el init. Version de la ventanilla `0x000C001E`.
+   En QEMU: alias.example.com -> 93.184.215.14 desde cache
+   en anillo 0 y anillo 3 antes de salir 42,
+   noexiste.example.com -> 0.0.0.0, invalido -22;
+   `chase-init-go` documenta el contrato. Marcador
+   `CHASEOS_RUST_INIT_DNS_CACHE_OK`. Suite: 98 derivados,
+   97 exigibles, 1 exento ath9k, 1001 ticks/s, EFI 628224
+   bytes. Limites: solo cache, sin consulta por la red
+   desde el init, sin renovacion DHCP automatica, sin
+   conexion desde el init, el binario Go aun no corre
+   encima (sin ELF ni relocalizacion), sin hubs, sin WiFi
+   real todavia. Evidencia
+   `evidencia/prueba-qemu-m501-init-dns-cache-2026-12-25.log`.
+   Siguiente paso: consulta DNS por la red desde el init
+   sobre el arriendo guardado, renovacion del arriendo,
+   compilar el init Go reducido para este espacio de
+   usuario (ELF/relocalizacion o formato CHX ampliado) o
+   persistencia del registro en disco acotado; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
