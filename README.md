@@ -1257,6 +1257,19 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   portapapeles de 512 se trunca declarado), sin hubs, sin
   WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m485-usb-mouse-paste-2026-12-24.log`.
+- **Cortar la línea al portapapeles con Ctrl-X** (M-488,
+  marcador `CHASEOS_RUST_TERMINAL_CUT_OK`): Lucas autorizó
+  seguir procesando el clon pese a la alerta de seguridad que
+  bloqueó M-487. Ctrl-X copia la línea completa al
+  portapapeles acotado de 512 bytes y la limpia sin
+  ejecutarla; como la línea topa en 128 bytes, el corte
+  nunca trunca. En QEMU, tras pegar 113 bytes con Ctrl-V,
+  Ctrl-X cortó `113, cortes 1, bytes en portapapeles 113,
+  linea bytes 0` y `portapapeles` releyó el mismo texto.
+  Suite: 89 marcadores derivados, 88 exigibles en QEMU y 1
+  exento ath9k, segunda medición 1005 ticks/s. Límites
+  honestos: sin hubs, sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

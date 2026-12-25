@@ -621,6 +621,18 @@ aplique, prueba en hardware real declarada como tal.
    (1007 ticks/s). Límites: línea topada a 128 bytes, sin
    hubs, sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m485-usb-mouse-paste-2026-12-24.log`.
+6ab. ✅ M-488 cortar la línea al portapapeles con Ctrl-X
+   (2026-12-24): Lucas autorizó seguir el clon pese a la
+   alerta que bloqueó M-487. Ctrl-X copia la línea completa
+   (tope 128) al portapapeles de 512 y la limpia sin
+   ejecutar. En QEMU: 113 bytes cortados, 1 corte, línea en
+   0 y texto releído con `portapapeles`. Marcador
+   `CHASEOS_RUST_TERMINAL_CUT_OK`. Suite: 89 derivados, 88
+   exigibles, 1 exento ath9k, 1005 ticks/s. Límites: sin
+   hubs, sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
+   Siguiente paso: init reducido de Chase Go en espacio de
+   usuario; WiFi chip por chip sigue esperando hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

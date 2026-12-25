@@ -1314,6 +1314,10 @@ static mut CLIP_MARKER_SENT: bool = false;
 static mut CLIP_PASTES: u64 = 0;
 static mut CLIP_LAST_PASTED: usize = 0;
 static mut CLIP_PASTE_MARKER_SENT: bool = false;
+// M-488: cortar la linea al portapapeles con Ctrl-X.
+static mut CLIP_CUTS: u64 = 0;
+static mut CLIP_LAST_CUT: usize = 0;
+static mut CLIP_CUT_MARKER_SENT: bool = false;
 
 // Raiz cuadrada entera (Newton) para la distancia del arrastre
 // sin flotantes en el nucleo.
@@ -16981,6 +16985,17 @@ unsafe fn report_usb() {
         if CLIP_PASTES > 0 && CLIP_LAST_PASTED >= 9 {
             serial_write("CHASEOS_RUST_USB_MOUSE_PASTE_OK\n");
         }
+        // M-488: cortes de linea con Ctrl-X.
+        print("terminal corte consola: cortes ");
+        print_u64(CLIP_CUTS);
+        print(", ultimo corte bytes ");
+        print_u64(CLIP_LAST_CUT as u64);
+        print(", bytes en portapapeles ");
+        print_u64(CLIP_LEN as u64);
+        print("\n");
+        if CLIP_CUTS > 0 && CLIP_LAST_CUT >= 9 && CLIP_LEN == CLIP_LAST_CUT {
+            serial_write("CHASEOS_RUST_TERMINAL_CUT_OK\n");
+        }
         // M-468: desconexion en caliente del teclado
         // verificada solo con informes nuevos del raton tras
         // retirarlo, raton activo y cursor visible releyendo
@@ -18635,7 +18650,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
     print("  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]\n");
-    print("  portapapeles texto copiado al arrastrar el raton USB sobre la consola (Ctrl-V lo pega en la linea)\n");
+    print("  portapapeles texto copiado al arrastrar el raton USB sobre la consola (Ctrl-V pega, Ctrl-X corta la linea)\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -19308,6 +19323,37 @@ unsafe fn shell() -> ! {
                 if n >= 9 && !CLIP_PASTE_MARKER_SENT {
                     CLIP_PASTE_MARKER_SENT = true;
                     serial_write("CHASEOS_RUST_USB_MOUSE_PASTE_OK\n");
+                }
+                redraw!();
+            }
+            0x18 => {                                    // Ctrl-X cortar
+                // M-488: copiar la linea completa al
+                // portapapeles acotado y limpiarla sin
+                // ejecutarla. La linea topa en 128 bytes y el
+                // portapapeles en 512, asi que nunca trunca.
+                let cut = len;
+                let mut i = 0;
+                while i < cut {
+                    CLIP_BUF[i] = line[i];
+                    i += 1;
+                }
+                CLIP_LEN = cut;
+                if cut > 0 {
+                    CLIP_COPIES += 1;
+                    CLIP_CUTS += 1;
+                    CLIP_LAST_CUT = cut;
+                }
+                len = 0; pos = 0; nav = None; recalled = false;
+                print("\ncorte portapapeles: bytes cortados ");
+                print_u64(cut as u64);
+                print(", cortes ");
+                print_u64(CLIP_CUTS);
+                print(", bytes en portapapeles ");
+                print_u64(CLIP_LEN as u64);
+                print(", linea bytes 0\n");
+                if cut >= 9 && !CLIP_CUT_MARKER_SENT {
+                    CLIP_CUT_MARKER_SENT = true;
+                    serial_write("CHASEOS_RUST_TERMINAL_CUT_OK\n");
                 }
                 redraw!();
             }
