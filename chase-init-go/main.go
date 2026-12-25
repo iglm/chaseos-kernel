@@ -274,16 +274,21 @@
 // acaso ni perder constancia por no saber. Verificado
 // desde anillo 3 con CHASEOS_RUST_INIT_LOG_DIRTY_OK.
 // Contrato del cargador multipagina (M-526) y ELF64
-// (M-528): el programa que lance este init puede ser un CHX1
-// o un ELF64 ET_EXEC x86-64 con un segmento RX y uno RW
-// (BSS en cero), hasta 32768 bytes de codigo en paginas RX y
-// hasta 32256 bytes de datos en paginas RW+NX, con un
-// maximo de 16 paginas de usuario y 512 bytes de pila tras
-// los datos; la base de datos es la primera pagina tras el
-// codigo redondeado a pagina y la version de la ventanilla
-// es 0x000C0034. Probado en QEMU con AMPLIO.CHX (salida 83,
-// CHASEOS_RUST_LOADER_MULTIPAGE_OK) y PROGELF.ELF (salida
-// 84, CHASEOS_RUST_LOADER_ELF_OK).
+// (M-528/M-533): el programa que lance este init puede ser
+// un CHX1 o un ELF64 ET_EXEC x86-64 de herramienta real,
+// con hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni
+// por pagina mezclada), segmentos GNU de solo lectura y
+// BSS en cero, hasta 32768 bytes de codigo+rodata y 32256
+// de datos, con imagen mas pila en 16 paginas de usuario
+// como maximo. La imagen conserva la distribucion relativa
+// de sus segmentos: el programa se direcciona con rip
+// (-fpie), sin relocalizaciones ni enlazado dinamico
+// todavia, y la version de la ventanilla es 0x000C0035.
+// Probado en QEMU con AMPLIO.CHX (salida 83,
+// CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
+// 84, CHASEOS_RUST_LOADER_ELF_OK) e INITELF.ELF compilado
+// con cc desde init-elf/init.c (salida 85,
+// CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK).
 // El binario Go todavia no corre encima: falta compilarlo
 // para este espacio de usuario sin relocalizaciones y bajo
 // estos techos, y un Go completo aun pasa de ellos.

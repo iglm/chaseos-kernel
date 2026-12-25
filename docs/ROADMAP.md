@@ -1399,6 +1399,33 @@ aplique, prueba en hardware real declarada como tal.
    enlazador las exige); WiFi chip por chip sigue
    esperando hardware real.
 
+
+6bc. ✅ M-533 cargador ELF64 de herramienta real e init
+   compilado (2026-12-25): hasta 8 PT_LOAD R/RX/RW sin
+   W+X ni por segmento ni por pagina mezclada, segmentos
+   GNU de solo lectura (NOTE, GNU_PROPERTY, GNU_EH_FRAME,
+   GNU_RELRO, GNU_STACK sin X), PT_DYNAMIC/PT_INTERP
+   rechazados limpios, imagen mapeada conservando la
+   distribucion relativa con clase W^X por pagina y
+   pagina de pila RW+NX, techos M-526, direccionamiento
+   rip (-fpie) sin relocalizaciones todavia. Version
+   0x000C0035. En QEMU INITELF.ELF compilado en cada
+   corrida con cc desde init-elf/init.c (13528 bytes,
+   clusters 150 a 163, codigo+rodata 977, datos 168)
+   verifico BSS en cero, .data, .rodata, version,
+   argumentos y RAM, y salio 85. Marcador
+   CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK. Suite: 115
+   derivados, 114 exigibles, 1 exento ath9k, 990
+   ticks/s, EFI 668672 bytes. Limites: sin
+   relocalizaciones ni enlazado dinamico, el Go completo
+   aun pasa de los techos y todavia no corre encima, sin
+   hubs, sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m533-elf-herramienta-real-2026-12-25.log`.
+   Siguiente paso: relocalizaciones R_X86_64_RELATIVE con
+   ET_DYN estatico, o ampliar techos/ventana para acercar
+   el init Go reducido; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

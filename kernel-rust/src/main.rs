@@ -2912,9 +2912,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0034 (etapa 12, revision 46:
-//     M-528 con cargador ELF64 minimo ET_EXEC x86-64 de
-//     segmentos RX/RW y BSS en cero, ademas del CHX1).
+//   3 version: devuelve 0x000C0035 (etapa 12, revision 47:
+//     M-533 con cargador ELF64 de herramienta real: varios
+//     PT_LOAD R/RX/RW y segmentos GNU de solo lectura,
+//     distribucion relativa conservada y BSS en cero).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3335,7 +3336,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0034;
+const SYSCALL_VERSION: u64 = 0x000C_0035;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5961,7 +5962,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0034",
+    "cmp rax, 0x000c0035",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7259,8 +7260,7 @@ unsafe fn prepare_user_pages_inner(
     // con un maximo de 16 paginas de usuario en total y 512
     // bytes de pila garantizados tras los datos: un programa
     // compilado reducido ya no muere en la pagina unica de
-    // 4 KiB, aunque el binario Go completo todavia no cabe
-    // (sin ELF ni relocalizacion, limite declarado).
+    // 4 KiB, aunque el binario Go completo todavia no cabe.
     if code.is_null() || code_len == 0 || code_len > 32768 || data_len > 32256
         || code_copy_len > code_len || data_copy_len > data_len
     {
@@ -7274,6 +7274,50 @@ unsafe fn prepare_user_pages_inner(
     let total_pages = code_pages + data_pages;
     if total_pages > 16 {
         return None;
+    }
+    let mut page_kinds = [0u8; 16];
+    for kind in page_kinds.iter_mut().take(code_pages) {
+        *kind = 1; // RX
+    }
+    for kind in page_kinds.iter_mut().skip(code_pages).take(data_pages) {
+        *kind = 2; // RW+NX
+    }
+    let copies = [
+        (code, 0usize, code_copy_len),
+        (data, code_pages * 4096, data_copy_len),
+    ];
+    prepare_user_pages_plan(&copies, &page_kinds, total_pages)
+}
+
+// M-533: plan generico de paginas de usuario. Cada copia es
+// (fuente, desplazamiento destino en la ventana, bytes) y
+// cada pagina de la ventana de 16 declara su clase: 0
+// supervisor, 1 RX de usuario, 2 RW+NX de usuario. Lo usan
+// el camino codigo/datos de siempre y el cargador ELF64 de
+// herramienta real, que conserva la distribucion relativa
+// de sus PT_LOAD (R, RX, R, RW) con una pagina de pila
+// RW+NX al final. Todo se valida antes de tocar una PTE y
+// los permisos finales se verifican releyendo cada hoja.
+unsafe fn prepare_user_pages_plan(
+    copies: &[(*const u8, usize, usize)],
+    page_kinds: &[u8; 16],
+    total_pages: usize,
+) -> Option<(u64, bool, bool, bool, u64)> {
+    if total_pages == 0 || total_pages > 16 {
+        return None;
+    }
+    for &(src, dest, len) in copies {
+        if len > 0 && src.is_null() {
+            return None;
+        }
+        if dest.checked_add(len).map_or(true, |end| end > total_pages * 4096) {
+            return None;
+        }
+    }
+    for (i, &kind) in page_kinds.iter().enumerate() {
+        if kind > 2 || (i < total_pages && kind == 0) || (i >= total_pages && kind != 0) {
+            return None;
+        }
     }
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
@@ -7333,26 +7377,20 @@ unsafe fn prepare_user_pages_inner(
     for i in 0..total_pages * 4096 {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
-    for i in 0..code_copy_len {
-        let byte = ptr::read_volatile(code.add(i));
-        ptr::write_volatile((page as *mut u8).add(i), byte);
+    for &(src, dest, len) in copies {
+        for i in 0..len {
+            let byte = ptr::read_volatile(src.add(i));
+            ptr::write_volatile((page as *mut u8).add(dest + i), byte);
+        }
     }
-    for i in 0..data_copy_len {
-        let byte = ptr::read_volatile(data.add(i));
-        ptr::write_volatile((page as *mut u8).add(code_pages * 4096 + i), byte);
-    }
-    // Permisos finales W^X: paginas de codigo USER RX (sin
-    // WRITABLE, sin NX) y paginas de datos/pila USER RW+NX.
-    // El resto de la ventana de 16 (hojas que pudo dejar
-    // abiertas el planificador o un programa amplio anterior)
-    // vuelve a supervisor: nadie hereda paginas ajenas.
+    // Permisos finales W^X por clase de pagina; el resto de
+    // la ventana de 16 vuelve a supervisor: nadie hereda
+    // paginas ajenas de un programa anterior.
     for i in 0..16usize {
-        let flags = if i < code_pages {
-            PTE_PRESENT | PTE_USER | cache_flags
-        } else if i < total_pages {
-            PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags
-        } else {
-            PTE_PRESENT | PTE_WRITABLE | cache_flags
+        let flags = match page_kinds[i] {
+            1 => PTE_PRESENT | PTE_USER | cache_flags,
+            2 => PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags,
+            _ => PTE_PRESENT | PTE_WRITABLE | cache_flags,
         };
         ptr::write_volatile(
             pte(pt, code_index + i),
@@ -7369,16 +7407,20 @@ unsafe fn prepare_user_pages_inner(
     let mut wx_ok = true;
     for i in 0..16usize {
         let leaf = ptr::read_volatile(pte(pt, code_index + i));
-        if i < code_pages {
-            leaves_user &= leaf & PTE_USER != 0;
-            wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
-                == (PTE_PRESENT | PTE_USER);
-        } else if i < total_pages {
-            leaves_user &= leaf & PTE_USER != 0;
-            wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
-                == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX);
-        } else {
-            wx_ok &= leaf & PTE_USER == 0;
+        match page_kinds[i] {
+            1 => {
+                leaves_user &= leaf & PTE_USER != 0;
+                wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+                    == (PTE_PRESENT | PTE_USER);
+            }
+            2 => {
+                leaves_user &= leaf & PTE_USER != 0;
+                wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+                    == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX);
+            }
+            _ => {
+                wx_ok &= leaf & PTE_USER == 0;
+            }
         }
     }
     let neighbor = ptr::read_volatile(pte(pt, code_index + total_pages));
@@ -13960,18 +14002,17 @@ unsafe fn report_fat_write() {
 // Todo se valida antes de tocar paginas o de registrar el
 // proceso: un archivo malo se rechaza limpio con el motivo,
 // no se ejecuta ni un byte suyo y el nucleo sigue en la
-// terminal. M-528: el mismo cargador acepta ademas un ELF64
-// ET_EXEC x86-64 little-endian minimo: exactamente un
-// segmento PT_LOAD RX (flags 5) y uno RW (flags 6), sin W+X,
-// filesz <= memsz con el BSS (memsz - filesz) en cero,
-// techos M-526 (codigo <= 32768, datos <= 32256, <= 16
-// paginas con 512 bytes de pila) y entrada dentro del RX.
-// Los segmentos se mapean en la ventana de usuario en orden
-// RX y despues RW (la base de datos es la primera pagina
-// tras el codigo redondeado, igual que CHX1): el programa
-// debe direccionarse con rip, sin relocalizaciones todavia;
-// las vaddr ELF se usan para validar entrada, solapes y
-// alineacion, no como direccion de carga. Limites honestos:
+// terminal. M-528/M-533: el mismo cargador acepta ademas un
+// ELF64 ET_EXEC x86-64 little-endian de herramienta real:
+// hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni por
+// pagina mezclada), segmentos GNU de solo lectura, filesz
+// <= memsz con el BSS en cero, techos M-526 (codigo+rodata
+// <= 32768, datos <= 32256, imagen + pila <= 16 paginas) y
+// entrada dentro de un RX. La imagen conserva la
+// distribucion relativa de sus PT_LOAD en la ventana de
+// usuario: el programa debe direccionarse con rip (-fpie),
+// sin relocalizaciones ni enlazado dinamico todavia; las
+// vaddr ELF no son su direccion de carga. Limites honestos:
 // un programa cargado a la vez
 // (reusa el par de paginas de usuario, no entra a la ronda
 // del planificador todavia), solo raiz 8.3 de FAT12/16 de
@@ -14005,6 +14046,15 @@ struct LoaderHeader {
     data_file: usize,
     data_size: usize,
     es_elf: bool,
+    // M-533: segmentos ELF ya validados como copias
+    // (desplazamiento destino en la ventana, offset en el
+    // archivo, filesz) con la clase de cada pagina de la
+    // ventana y el total de paginas (imagen + pila). En
+    // CHX1 quedan vacios y manda el camino de siempre.
+    elf_copies: [(usize, usize, usize); 8],
+    elf_copy_count: usize,
+    elf_page_kinds: [u8; 16],
+    elf_total_pages: usize,
 }
 
 // Nombre 8.3 de la terminal ("PROG.CHX", "prog.chx") a los 11
@@ -14271,18 +14321,32 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
         data_file: data_size,
         data_size,
         es_elf: false,
+        elf_copies: [(0, 0, 0); 8],
+        elf_copy_count: 0,
+        elf_page_kinds: [0; 16],
+        elf_total_pages: 0,
     })
 }
 
 
-// Validacion completa ELF64 (M-528) sobre los bytes ya
-// leidos: ningun campo se cree sin comprobarlo contra el
-// tamano real del archivo y contra los techos M-526. Solo
-// ET_EXEC x86-64 little-endian con exactamente un PT_LOAD RX
-// (flags 5) y uno RW (flags 6): W+X, otros tipos de segmento,
-// duplicados, solapes en memoria o en archivo, filesz mayor
-// que memsz y entrada fuera del RX se rechazan limpios con
-// motivo exacto, sin tocar paginas ni registrar proceso.
+// Validacion completa ELF64 (M-528, ampliada en M-533 a la
+// forma de una herramienta real) sobre los bytes ya leidos:
+// ningun campo se cree sin comprobarlo contra el tamano real
+// del archivo y contra los techos M-526. ET_EXEC x86-64
+// little-endian con hasta 8 PT_LOAD de flags R (4), RX (5) o
+// RW (6) -- la forma que emite gcc -z separate-code: R de
+// cabeceras, RX de codigo, R de rodata, RW con BSS -- mas
+// segmentos no cargables de solo lectura PT_NOTE,
+// PT_GNU_PROPERTY, PT_GNU_EH_FRAME, PT_GNU_RELRO y
+// PT_GNU_STACK sin X. PT_DYNAMIC, PT_INTERP y cualquier otro
+// tipo se rechazan limpios: sin enlazado dinamico todavia.
+// La imagen se mapea conservando la distribucion relativa de
+// los PT_LOAD desde la vaddr menor alineada a pagina, con
+// clase por pagina (R/RX -> RX, RW -> RW+NX; una pagina que
+// mezcle RW con RX seria W+X y se rechaza) y una pagina de
+// pila RW+NX al final. El programa debe direccionarse con
+// rip (-fpie): las vaddr absolutas no son su direccion de
+// carga y no hay relocalizaciones todavia, limite declarado.
 unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static str> {
     if file_size < 64 {
         return Err("archivo ELF mas corto que la cabecera ELF64");
@@ -14324,7 +14388,7 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         return Err("tamano de program header ELF no es 56");
     }
     let phnum = loader_u16(56) as u64;
-    if phnum == 0 || phnum > 8 {
+    if phnum == 0 || phnum > 16 {
         return Err("numero de program headers ELF fuera de rango");
     }
     let phoff = loader_u64(32);
@@ -14338,20 +14402,34 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     if phoff < 64 || ph_end > file_size as u64 {
         return Err("program headers ELF fuera del archivo");
     }
-    // (offset, vaddr, filesz, memsz) de cada segmento.
-    let mut rx: Option<(u64, u64, u64, u64)> = None;
-    let mut rw: Option<(u64, u64, u64, u64)> = None;
+    // (offset, vaddr, filesz, memsz, flags) de cada PT_LOAD.
+    let mut loads = [(0u64, 0u64, 0u64, 0u64, 0u32); 8];
+    let mut load_count = 0usize;
     for i in 0..phnum {
         let off = (phoff + i * 56) as usize;
-        if loader_u32(off) != 1 {
-            return Err("segmento ELF no es PT_LOAD");
-        }
+        let p_type = loader_u32(off);
         let flags = loader_u32(off + 4);
+        if p_type != 1 {
+            // No cargables que una herramienta real emite y
+            // que no piden nada al cargador: notas, propiedad
+            // GNU, eh_frame, relro y pila sin ejecutar. Todo
+            // lo demas (dinamico, interprete) es otra etapa.
+            match p_type {
+                4 | 0x6474_e550 | 0x6474_e552 | 0x6474_e553 => continue,
+                0x6474_e551 => {
+                    if flags & 1 != 0 {
+                        return Err("pila ELF ejecutable no permitida");
+                    }
+                    continue;
+                }
+                _ => return Err("segmento ELF no soportado"),
+            }
+        }
         if flags & 0b011 == 0b011 {
             return Err("segmento ELF W+X no permitido");
         }
-        if flags != 5 && flags != 6 {
-            return Err("flags de segmento ELF no son RX ni RW");
+        if flags != 4 && flags != 5 && flags != 6 {
+            return Err("flags de segmento ELF no son R ni RX ni RW");
         }
         let p_offset = loader_u64(off + 8);
         let p_vaddr = loader_u64(off + 16);
@@ -14367,9 +14445,6 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         if p_filesz > p_memsz {
             return Err("filesz ELF mayor que memsz");
         }
-        if p_memsz == 0 {
-            return Err("segmento ELF vacio");
-        }
         match p_offset.checked_add(p_filesz) {
             Some(end) if end <= file_size as u64 => {}
             _ => return Err("segmento ELF fuera del archivo"),
@@ -14377,54 +14452,113 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         if p_vaddr >> 47 != 0 || p_vaddr.checked_add(p_memsz).is_none() {
             return Err("vaddr de segmento ELF fuera de rango");
         }
-        let slot = if flags == 5 { &mut rx } else { &mut rw };
-        if slot.is_some() {
-            return Err("segmento ELF RX o RW duplicado");
+        if p_memsz == 0 {
+            continue; // PT_LOAD vacio: no mapea nada
         }
-        *slot = Some((p_offset, p_vaddr, p_filesz, p_memsz));
+        if load_count >= 8 {
+            return Err("demasiados segmentos PT_LOAD ELF");
+        }
+        loads[load_count] = (p_offset, p_vaddr, p_filesz, p_memsz, flags);
+        load_count += 1;
     }
-    let (rx_off, rx_vaddr, rx_filesz, rx_memsz) = match rx {
-        Some(v) => v,
-        None => return Err("ELF sin segmento RX"),
-    };
-    let (rw_off, rw_vaddr, rw_filesz, rw_memsz) = match rw {
-        Some(v) => v,
-        None => return Err("ELF sin segmento RW"),
-    };
-    if rx_memsz > LOADER_MAX_CODE as u64 {
+    if load_count == 0 {
+        return Err("ELF sin segmentos PT_LOAD");
+    }
+    let loads = &loads[..load_count];
+    if !loads.iter().any(|&(_, _, _, _, flags)| flags == 5) {
+        return Err("ELF sin segmento RX");
+    }
+    // Solapes entre PT_LOAD, en memoria y en archivo.
+    for a in 0..load_count {
+        for b in a + 1..load_count {
+            let (a_off, a_vaddr, a_filesz, a_memsz, _) = loads[a];
+            let (b_off, b_vaddr, b_filesz, b_memsz, _) = loads[b];
+            if a_vaddr < b_vaddr + b_memsz && b_vaddr < a_vaddr + a_memsz {
+                return Err("segmentos ELF solapados en memoria");
+            }
+            if a_filesz > 0
+                && b_filesz > 0
+                && a_off < b_off + b_filesz
+                && b_off < a_off + a_filesz
+            {
+                return Err("segmentos ELF solapados en archivo");
+            }
+        }
+    }
+    // Techos M-526 por clase y extension total de la imagen.
+    let mut code_size: u64 = 0;
+    let mut data_size: u64 = 0;
+    let mut min_vaddr = u64::MAX;
+    let mut max_end: u64 = 0;
+    for &(_, vaddr, _, memsz, flags) in loads {
+        if flags == 6 {
+            data_size += memsz;
+        } else {
+            code_size += memsz;
+        }
+        min_vaddr = min_vaddr.min(vaddr);
+        max_end = max_end.max(vaddr + memsz);
+    }
+    if code_size > LOADER_MAX_CODE as u64 {
         return Err("codigo ELF fuera de rango");
     }
-    if rw_memsz > LOADER_MAX_DATA as u64 {
+    if data_size > LOADER_MAX_DATA as u64 {
         return Err("datos ELF fuera de rango");
     }
-    let code_pages = (rx_memsz as usize).div_ceil(4096);
-    let data_pages = ((rw_memsz as usize) + 512).div_ceil(4096).max(1);
-    if code_pages + data_pages > 16 {
+    let image_base = min_vaddr & !0xFFF;
+    let span = max_end - image_base;
+    let image_pages = span.div_ceil(4096) as usize;
+    // Imagen mas una pagina de pila RW+NX, dentro de la
+    // ventana de 16 paginas de usuario.
+    if image_pages == 0 || image_pages + 1 > 16 {
         return Err("codigo y datos pasan de 16 paginas de usuario");
     }
-    if rx_vaddr < rw_vaddr + rw_memsz && rw_vaddr < rx_vaddr + rx_memsz {
-        return Err("segmentos ELF solapados en memoria");
+    let total_pages = image_pages + 1;
+    // Clase por pagina y copias con destino relativo.
+    let mut page_kinds = [0u8; 16];
+    let mut copies = [(0usize, 0usize, 0usize); 8];
+    for (idx, &(p_offset, vaddr, filesz, memsz, flags)) in loads.iter().enumerate() {
+        let dest = (vaddr - image_base) as usize;
+        copies[idx] = (dest, p_offset as usize, filesz as usize);
+        let kind: u8 = if flags == 6 { 2 } else { 1 };
+        let first_page = dest / 4096;
+        let last_page = (dest + memsz as usize - 1) / 4096;
+        for page_kind in page_kinds.iter_mut().take(last_page + 1).skip(first_page) {
+            if *page_kind != 0 && *page_kind != kind {
+                return Err("pagina ELF mezcla RW con RX (W+X)");
+            }
+            *page_kind = kind;
+        }
     }
-    if rx_filesz > 0
-        && rw_filesz > 0
-        && rx_off < rw_off + rw_filesz
-        && rw_off < rx_off + rx_filesz
-    {
-        return Err("segmentos ELF solapados en archivo");
+    // Huecos de la imagen sin segmento quedan RX de usuario
+    // en cero: la ventana entera es del programa, sin hojas
+    // supervisor en mitad de su espacio.
+    for page_kind in page_kinds.iter_mut().take(image_pages) {
+        if *page_kind == 0 {
+            *page_kind = 1;
+        }
     }
+    page_kinds[image_pages] = 2; // pila
     let entry = loader_u64(24);
-    if entry < rx_vaddr || entry >= rx_vaddr + rx_filesz {
+    let entry_ok = loads.iter().any(|&(_, vaddr, filesz, _, flags)| {
+        flags == 5 && entry >= vaddr && entry < vaddr + filesz
+    });
+    if !entry_ok {
         return Err("entrada ELF fuera del segmento RX");
     }
     Ok(LoaderHeader {
-        entry: (entry - rx_vaddr) as usize,
-        code_off: rx_off as usize,
-        code_file: rx_filesz as usize,
-        code_size: rx_memsz as usize,
-        data_off: rw_off as usize,
-        data_file: rw_filesz as usize,
-        data_size: rw_memsz as usize,
+        entry: (entry - image_base) as usize,
+        code_off: 0,
+        code_file: 0,
+        code_size: code_size as usize,
+        data_off: 0,
+        data_file: 0,
+        data_size: data_size as usize,
         es_elf: true,
+        elf_copies: copies,
+        elf_copy_count: load_count,
+        elf_page_kinds: page_kinds,
+        elf_total_pages: total_pages,
     })
 }
 
@@ -14486,14 +14620,33 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         }
     };
     let base = ptr::addr_of!(LOADER_BUF) as *const u8;
-    let (page, leaves_user, neighbor_supervisor, wx_ok, stack_top) = match prepare_user_pages_inner(
-        base.add(header.code_off),
-        header.code_file,
-        header.code_size,
-        base.add(header.data_off),
-        header.data_file,
-        header.data_size,
-    ) {
+    // M-533: el ELF se prepara con el plan generico (copias
+    // por segmento conservando su distribucion y clase por
+    // pagina); el CHX1 sigue por el camino codigo/datos.
+    let preparado = if header.es_elf {
+        let mut copias = [(ptr::null::<u8>(), 0usize, 0usize); 8];
+        for (i, &(dest, off, len)) in header.elf_copies[..header.elf_copy_count]
+            .iter()
+            .enumerate()
+        {
+            copias[i] = (base.add(off), dest, len);
+        }
+        prepare_user_pages_plan(
+            &copias[..header.elf_copy_count],
+            &header.elf_page_kinds,
+            header.elf_total_pages,
+        )
+    } else {
+        prepare_user_pages_inner(
+            base.add(header.code_off),
+            header.code_file,
+            header.code_size,
+            base.add(header.data_off),
+            header.data_file,
+            header.data_size,
+        )
+    };
+    let (page, leaves_user, neighbor_supervisor, wx_ok, stack_top) = match preparado {
         Some(v) => v,
         None => {
             print("cargador: sin paginacion propia o sin NX en la CPU no se entra a anillo 3, sin ejecutar\n");
@@ -14601,6 +14754,13 @@ unsafe fn report_loader() {
     // en el BSS y sale 84. Entrada tras ud2, como siempre.
     let maloelf = loader_run(b"MALOELF.ELF");
     let progelf = loader_run(b"PROGELF.ELF");
+    // M-533: INITELF.ELF es un init reducido compilado de
+    // verdad con gcc (init-elf/init.c, -nostdlib -static
+    // -fpie -no-pie -z separate-code): varios PT_LOAD R/RX/
+    // R/RW con BSS y segmentos GNU, distribucion relativa
+    // conservada. Verifica BSS en cero, .data, mensaje en
+    // .rodata, version nueva, argumentos y RAM, y sale 85.
+    let initelf = loader_run(b"INITELF.ELF chase-init");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -14655,6 +14815,13 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_ELF_OK\n");
     } else {
         print("cargador: la verificacion ELF no paso, sin OK ELF\n");
+    }
+    // M-533: el marcador de herramienta real solo sale si el
+    // init compilado salio 85 y el nucleo sigue vivo.
+    if initelf == Ok(85) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK\n");
+    } else {
+        print("cargador: la verificacion ELF compilado no paso, sin OK\n");
     }
 }
 

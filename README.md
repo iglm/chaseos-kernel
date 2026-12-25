@@ -2495,3 +2495,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m528-cargador-elf64-2026-12-25.log`.
+
+- **Cargador ELF64 de herramienta real e init compilado**
+  (M-533, marcador `CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK`,
+  versión de la ventanilla `0x000C0035`): el cargador ya
+  acepta la forma que emite una herramienta real
+  (`gcc -z separate-code`): hasta 8 `PT_LOAD` R/RX/RW sin
+  W+X —ni por segmento ni por página mezclada— más
+  segmentos no cargables de solo lectura (`PT_NOTE`,
+  `PT_GNU_PROPERTY`, `PT_GNU_EH_FRAME`, `PT_GNU_RELRO` y
+  `PT_GNU_STACK` sin X); `PT_DYNAMIC`/`PT_INTERP` se
+  rechazan limpios porque no hay enlazado dinámico
+  todavía. La imagen conserva la distribución relativa de
+  sus segmentos en la ventana de usuario, con clase W^X
+  por página (R/RX en páginas RX, RW en RW+NX, huecos en
+  cero) y una página de pila RW+NX al final, bajo los
+  techos M-526; el programa se direcciona con `rip`
+  (`-fpie`), sin relocalizaciones todavía. La prueba ya no
+  es solo el ELF artesanal de M-528: `init-elf/init.c` es
+  un init reducido compilado en cada corrida con
+  `cc -nostdlib -static -Os -fpie -fno-plt -no-pie
+  -Wl,-z,separate-code` (13528 bytes, clusters 150 a 163,
+  código+rodata 977, datos 168) que verifica BSS en cero,
+  `.data`, mensaje en `.rodata`, versión nueva, argumentos
+  `chase-init` y RAM usable, y salió 85 en anillo 3.
+  Suite: 115 marcadores derivados, 114 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda medición
+  990 ticks/s, EFI 668672 bytes. Límites honestos: sin
+  relocalizaciones ni enlazado dinámico, el binario Go
+  completo todavía no corre encima (pasa de los techos),
+  sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m533-elf-herramienta-real-2026-12-25.log`.
