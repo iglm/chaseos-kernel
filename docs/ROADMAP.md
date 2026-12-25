@@ -1309,6 +1309,40 @@ aplique, prueba en hardware real declarada como tal.
    y cerrar; WiFi chip por chip sigue esperando hardware
    real.
 
+6az. ✅ M-522 correccion de la causa raiz del CI en rojo
+   (2026-12-25): el CI de GitHub fallaba la regresion QEMU
+   casi siempre desde M-503 y cada push mandaba un aviso.
+   Bajando el artefacto regresion-qemu-log se vieron dos
+   causas de temporizacion, no del kernel: (1) la autoprueba
+   DNS consultaba example.com, un nombre real; en la VM de
+   la casa el UDP saliente esta bloqueado y solo contestaba
+   el respondedor determinista del hub, pero en CI el proxy
+   DNS de QEMU si resuelve y su respuesta real competia en
+   el hub (example.com -> 172.66.147.243 ttl 241 en vez de
+   93.184.215.14 ttl 2). Ahora todos los nombres de la
+   autoprueba viven bajo ejemplo.invalid, TLD reservado
+   RFC 2606 que nunca resuelve en internet: un DNS real
+   solo puede contestar NXDOMAIN, que dns_parse rechaza por
+   rcode y sigue esperando la respuesta determinista.
+   (2) Las capturas GOP eran un screendump suelto que podia
+   caer en mitad del redibujo completo de fb_flush (en CI
+   usb-cursor-1.ppm salio sin pixeles blancos con el cursor
+   verificado 106/106 por serial); ahora captura() repite
+   hasta ver los colores exactos esperados o vencer 20 s,
+   sin cambiar las aserciones de desplazamiento/resaltado.
+   restrict=on se probo y se retiro: slirp deja de ofrecer
+   puerta y DNS por DHCP. Sin cambio de ABI (version
+   0x000C0032). Regresion local completa exit 0: 111/112
+   marcadores, exento ath9k, 1001 ticks/s, EFI 663552
+   bytes. Evidencia
+   `evidencia/prueba-qemu-m522-ci-dns-capturas-2026-12-25.log`.
+   Limites: la verificacion definitiva es el CI de GitHub
+   tras publicar; el binario Go aun no corre encima (sin
+   ELF ni relocalizacion), sin hubs, sin WiFi real todavia.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario; WiFi chip por chip sigue esperando
+   hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

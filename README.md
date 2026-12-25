@@ -169,7 +169,7 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   Wi-Fi todavía.
 - **Cliente DNS propio mínimo** (etapa 10e, M-417, mismo
   comando `red`, marcador `CHASEOS_RUST_DNS_OK`): tras el TCP
-  consulta un registro A (`example.com`) por UDP al servidor
+  consulta un registro A (`ejemplo.invalid`) por UDP al servidor
   DNS que entregó el arriendo DHCP, con checksums IPv4/UDP
   propios, y solo declara OK si la respuesta vuelve del
   servidor y puerto esperados con el mismo id, QR=1, rcode=0,
@@ -182,7 +182,7 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   DNS local determinista unido al hub de QEMU por socket, que
   ve la trama Ethernet real de la consulta a `10.0.2.3:53` y
   responde con una trama Ethernet/IP/UDP/DNS real
-  (`example.com -> 93.184.215.14`, dato determinista de la
+  (`ejemplo.invalid -> 93.184.215.14`, dato determinista de la
   prueba). En hardware real el DNS vendrá del DHCP de la red
   y responderá un servidor real.
 - **Caché DNS con TTL y AAAA** (M-442, mismo comando `red`,
@@ -208,8 +208,8 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
 - **DNS CNAME acotado** (M-445, mismo comando `red`, marcador
   `CHASEOS_RUST_DNS_CNAME_OK`): `dns_send`/`dns_parse` se
   generalizaron por nombre en formato de cable sin romper la
-  caché A/AAAA de `example.com`. Tras la caché, `red` consulta
-  el A de `alias.example.com` y el parseo sigue la cadena
+  caché A/AAAA de `ejemplo.invalid`. Tras la caché, `red` consulta
+  el A de `alias.ejemplo.invalid` y el parseo sigue la cadena
   CNAME (tipo 5) dentro de la misma respuesta: máximo 4
   saltos, cada destino expandido y validado (etiquetas ASCII
   imprimibles, punteros de compresión con tope, nombre de
@@ -219,10 +219,10 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   destino final de la cadena; el TTL devuelto es el mínimo de
   la cadena y del registro final, y se devuelven también los
   saltos y el nombre final para imprimirlos. El respondedor
-  determinista responde `alias.example.com` con CNAME a
-  `example.com` (destino como puntero dentro de la pregunta)
+  determinista responde `alias.ejemplo.invalid` con CNAME a
+  `ejemplo.invalid` (destino como puntero dentro de la pregunta)
   más el A final, y el kernel imprime `dns cname:
-  alias.example.com -> example.com (1 salto) resuelto A ->
+  alias.ejemplo.invalid -> ejemplo.invalid (1 salto) resuelto A ->
   93.184.215.14` y solo emite el marcador si checksums, id,
   pregunta y cadena verifican enteros. El conteo por la red
   pasa a A, A tras vencimiento, AAAA y A-CNAME. Límites
@@ -239,7 +239,7 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
 - **Alias CNAME cacheado** (M-446, mismo comando `red`,
   marcador `CHASEOS_RUST_DNS_CNAME_CACHE_OK`): el resultado
   de seguir la cadena se guarda en la caché DNS bajo el
-  nombre del alias (`alias.example.com`, tipo A) con el TTL
+  nombre del alias (`alias.ejemplo.invalid`, tipo A) con el TTL
   efectivo que `dns_parse` ya devuelve, es decir el mínimo
   entre los TTL de la cadena CNAME y el del registro final,
   de modo que si el alias vence antes que el destino la
@@ -250,9 +250,9 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   el alias sin salir a la red; vencida la entrada, la
   consulta vuelve por UDP y re-sigue la cadena. En QEMU el
   respondedor contesta CNAME y A final con TTL 120, el
-  kernel imprime `dns cache: guardado A alias.example.com
+  kernel imprime `dns cache: guardado A alias.ejemplo.invalid
   ttl efectivo s 120` y `dns cache: segunda consulta A
-  alias.example.com resuelta desde cache -> 93.184.215.14`,
+  alias.ejemplo.invalid resuelta desde cache -> 93.184.215.14`,
   y el conteo por la red sigue siendo exactamente A, A tras
   vencimiento, AAAA y A-CNAME: la segunda consulta del alias
   no generó trama. Límites honestos: se cachea el resultado
@@ -280,16 +280,16 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   las cadenas y del registro final, así que el resultado
   se cachea bajo el nombre original sin servirlo vencido
   el alias. En QEMU el respondedor contesta
-  `solo.example.com` con un CNAME pelado a
-  `destino.example.com` (TTL 90, sin A final) y el A de
-  `destino.example.com` (93.184.215.15, TTL 60) solo llega
+  `solo.ejemplo.invalid` con un CNAME pelado a
+  `destino.ejemplo.invalid` (TTL 90, sin A final) y el A de
+  `destino.ejemplo.invalid` (93.184.215.15, TTL 60) solo llega
   si el kernel pregunta de nuevo; el kernel imprime `dns
   cname re-consulta: respuesta solo CNAME sin registro
-  final -> destino.example.com (1 salto acumulado), nueva
+  final -> destino.ejemplo.invalid (1 salto acumulado), nueva
   consulta A al mismo servidor` y `dns cname re-consulta:
-  solo.example.com -> destino.example.com (1 salto, 1
+  solo.ejemplo.invalid -> destino.ejemplo.invalid (1 salto, 1
   re-consulta) resuelto A -> 93.184.215.15 ttl efectivo s
-  60`, guarda el resultado bajo `solo.example.com` y su
+  60`, guarda el resultado bajo `solo.ejemplo.invalid` y su
   segunda consulta sale de caché sin trama UDP. El conteo
   por la red pasa a A, A tras vencimiento, AAAA, A-CNAME,
   A-SOLO y A-DESTINO, que demuestra la re-consulta y que
@@ -319,12 +319,12 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   intento vigente; agotados los intentos la consulta se
   declara sin respuesta, sin inventar una dirección. En
   QEMU el respondedor deja caer sin responder la primera
-  consulta de `perdida.example.com` y contesta la segunda
+  consulta de `perdida.ejemplo.invalid` y contesta la segunda
   con A 93.184.215.16 y TTL 45; el kernel imprime `dns
-  reintento: sin respuesta valida a perdida.example.com
+  reintento: sin respuesta valida a perdida.ejemplo.invalid
   (intento 1 de 3), reenviando consulta A al mismo
   servidor con id nuevo` y `dns reintento:
-  perdida.example.com resuelto A -> 93.184.215.16 ttl s
+  perdida.ejemplo.invalid resuelto A -> 93.184.215.16 ttl s
   45 respuestas 1 reintentos 1`, guarda el resultado en
   caché y su segunda consulta sale sin trama UDP. El
   conteo por la red pasa a A, A tras vencimiento, AAAA,
@@ -1888,13 +1888,13 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   desde anillo 3 un búfer fuera de su rango -14, sin leer
   un byte. Todavía no consulta la red desde el init: eso
   exige iniciar la tarjeta desde usuario, límite declarado.
-  En QEMU: `syscall dns cache alias.example.com ->
-  93.184.215.14 noexiste.example.com -> 0.0.0.0 nombre
+  En QEMU: `syscall dns cache alias.ejemplo.invalid ->
+  93.184.215.14 noexiste.ejemplo.invalid -> 0.0.0.0 nombre
   invalido devolvio -22`, el programa de anillo 3 exigió la
   misma coherencia (alias cacheado o 0 honesto si vencía,
   desconocido 0, inválido -22, puntero al núcleo -14) antes
   de salir 42, y el núcleo releyó los mismos nombres
-  (`usuario dns cache alias.example.com -> 93.184.215.14`).
+  (`usuario dns cache alias.ejemplo.invalid -> 93.184.215.14`).
   `chase-init-go` documenta el contrato (`go vet` y
   `go test` verdes). Suite: 98 marcadores derivados, 97
   exigibles en QEMU y 1 exento ath9k de hardware real,
@@ -1923,9 +1923,9 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   no hay arriendo vigente o el servidor no responde:
   nunca una dirección inventada. Inválido -22 y búfer
   fuera de rango en anillo 3 -14. En QEMU:
-  `syscall dns red init.example.com -> 93.184.215.17
+  `syscall dns red init.ejemplo.invalid -> 93.184.215.17
   segunda -> 93.184.215.17` (la segunda desde caché) y el
-  programa de anillo 3 resolvió `init3.example.com ->
+  programa de anillo 3 resolvió `init3.ejemplo.invalid ->
   93.184.215.18` por la red antes de salir 42; el conteo
   del servidor DNS de prueba exigió exactamente una
   trama A-INIT y una A-INIT3, así que los aciertos de

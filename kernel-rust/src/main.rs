@@ -3053,7 +3053,7 @@ unsafe fn idt_init() {
 //     automatico en el nucleo todavia no existe (limite
 //     declarado).
 //  19 resolver DNS desde cache (M-501): rdi = puntero al
-//     nombre de texto (p. ej. alias.example.com, sin punto
+//     nombre de texto (p. ej. alias.ejemplo.invalid, sin punto
 //     final), rsi = longitud (1..=62). Devuelve la IPv4 del
 //     registro A empaquetada (a<<24)|(b<<16)|(c<<8)|d si el
 //     nombre esta en la cache DNS del nucleo y su TTL sigue
@@ -5290,13 +5290,13 @@ unsafe fn report_syscall() {
     print(" (llamada 18 selectores 4..11, estado DHCP persistente)\n");
     // M-501: llamada 19 resolver DNS desde cache desde
     // anillo 0. En la regresion el comando `red` ya cacheo
-    // alias.example.com (TTL efectivo 120 s): si sigue
+    // alias.ejemplo.invalid (TTL efectivo 120 s): si sigue
     // vigente devuelve 93.184.215.14 empaquetada y si ya
     // vencio devuelve 0 honesto; un nombre nunca consultado
     // devuelve 0 y uno invalido -22, sin consultar la red.
-    let dns_alias_name = b"alias.example.com";
+    let dns_alias_name = b"alias.ejemplo.invalid";
     let dns_alias = syscall(19, dns_alias_name.as_ptr() as u64, dns_alias_name.len() as u64);
-    let dns_missing_name = b"noexiste.example.com";
+    let dns_missing_name = b"noexiste.ejemplo.invalid";
     let dns_missing = syscall(
         19,
         dns_missing_name.as_ptr() as u64,
@@ -5304,22 +5304,22 @@ unsafe fn report_syscall() {
     );
     let dns_bad_name = b"no..valido";
     let dns_bad = syscall(19, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
-    print("syscall dns cache alias.example.com -> ");
+    print("syscall dns cache alias.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_alias));
-    print(" noexiste.example.com -> ");
+    print(" noexiste.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_missing));
     print(" nombre invalido devolvio ");
     print_i64(dns_bad as i64);
     print(" (llamada 19, resolver DNS desde cache para el init)\n");
     // M-502: llamada 20 resolver DNS por la red desde
-    // anillo 0. init.example.com nunca se consulto en el
+    // anillo 0. init.ejemplo.invalid nunca se consulto en el
     // comando `red`, asi que con arriendo vigente la
     // primera llamada sale por UDP sobre la tarjeta
     // persistente y la segunda sale de la cache que la
     // primera dejo (el conteo de tramas de la prueba lo
     // exige: una sola consulta A-INIT). Sin arriendo
     // vigente ambas devuelven 0 honesto.
-    let dns_net_name = b"init.example.com";
+    let dns_net_name = b"init.ejemplo.invalid";
     let dns_net = syscall(20, dns_net_name.as_ptr() as u64, dns_net_name.len() as u64);
     let dns_net_again = syscall(
         20,
@@ -5327,7 +5327,7 @@ unsafe fn report_syscall() {
         dns_net_name.len() as u64,
     );
     let dns_net_bad = syscall(20, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
-    print("syscall dns red init.example.com -> ");
+    print("syscall dns red init.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_net));
     print(" segunda -> ");
     print_ip(&unpack_ip(dns_net_again));
@@ -6341,7 +6341,7 @@ global_asm!(
     "8:",
     // M-501: llamada 19 resolver DNS desde cache desde
     // anillo 3, como la usara el init antes de conectar:
-    // alias.example.com devuelve su IPv4 cacheada o 0 si ya
+    // alias.ejemplo.invalid devuelve su IPv4 cacheada o 0 si ya
     // vencio (nunca otra direccion), un nombre nunca
     // consultado devuelve 0, uno invalido -22 y un puntero
     // al nucleo -14 sin que el nucleo lea nada.
@@ -6400,7 +6400,7 @@ global_asm!(
     "jne 3f",
     // M-502: llamada 20 resolver DNS por la red desde
     // anillo 3, como la usara el init antes de conectar:
-    // init3.example.com nunca se consulto, asi que con
+    // init3.ejemplo.invalid nunca se consulto, asi que con
     // tarjeta persistente y arriendo vigente sale por UDP
     // y devuelve su IPv4; sin red devuelve 0 honesto
     // (nunca otra direccion), invalido -22 y puntero al
@@ -6902,16 +6902,16 @@ global_asm!(
     ".ascii \"init anillo 3 listo (llamada 16)\"",
     "chase_user_log_msg_end:",
     "chase_user_dns_msg:",
-    ".ascii \"alias.example.com\"",
+    ".ascii \"alias.ejemplo.invalid\"",
     "chase_user_dns_msg_end:",
     "chase_user_dns_missing:",
-    ".ascii \"noexiste.example.com\"",
+    ".ascii \"noexiste.ejemplo.invalid\"",
     "chase_user_dns_missing_end:",
     "chase_user_dns_bad:",
     ".ascii \"no..valido\"",
     "chase_user_dns_bad_end:",
     "chase_user_dns_net:",
-    ".ascii \"init3.example.com\"",
+    ".ascii \"init3.ejemplo.invalid\"",
     "chase_user_dns_net_end:",
     "chase_user_tcp_req:",
     ".ascii \"GET /init3 HTTP/1.0\\r\\n\\r\\n\"",
@@ -8887,14 +8887,14 @@ unsafe fn report_user() {
         print("usuario dhcp: el arriendo persistente no verifico, sin OK\n");
     }
     // M-501: el programa normal solo salio 42 si la llamada
-    // 19 le entrego la IPv4 cacheada de alias.example.com o
+    // 19 le entrego la IPv4 cacheada de alias.ejemplo.invalid o
     // 0 honesto si vencio, 0 para un nombre nunca consultado,
     // -22 al invalido y -14 al puntero del nucleo; aqui el
     // nucleo relee los mismos nombres y exige la misma
     // coherencia antes de emitir el marcador del init.
-    let dns_alias_name = b"alias.example.com";
+    let dns_alias_name = b"alias.ejemplo.invalid";
     let dns_alias = syscall(19, dns_alias_name.as_ptr() as u64, dns_alias_name.len() as u64);
-    let dns_missing_name = b"noexiste.example.com";
+    let dns_missing_name = b"noexiste.ejemplo.invalid";
     let dns_missing = syscall(
         19,
         dns_missing_name.as_ptr() as u64,
@@ -8902,9 +8902,9 @@ unsafe fn report_user() {
     );
     let dns_bad_name = b"no..valido";
     let dns_bad = syscall(19, dns_bad_name.as_ptr() as u64, dns_bad_name.len() as u64);
-    print("usuario dns cache alias.example.com -> ");
+    print("usuario dns cache alias.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_alias));
-    print(" noexiste.example.com -> ");
+    print(" noexiste.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_missing));
     print(" nombre invalido devolvio ");
     print_i64(dns_bad as i64);
@@ -8919,17 +8919,17 @@ unsafe fn report_user() {
         print("usuario dns cache: la llamada 19 no verifico, sin OK\n");
     }
     // M-502: el programa normal solo salio 42 si la llamada
-    // 20 le entrego la IPv4 de init3.example.com consultada
+    // 20 le entrego la IPv4 de init3.ejemplo.invalid consultada
     // por la red (o 0 honesto sin red), -22 al invalido y
     // -14 al puntero del nucleo; aqui el nucleo relee por
     // la llamada 19 lo que la consulta de anillo 3 dejo en
     // la cache y lo que la de anillo 0 dejo de
-    // init.example.com, y exige la misma coherencia antes
+    // init.ejemplo.invalid, y exige la misma coherencia antes
     // de emitir el marcador. Que de verdad salio una trama
     // por nombre lo exige el conteo DNS de la prueba.
-    let dns_net3_name = b"init3.example.com";
+    let dns_net3_name = b"init3.ejemplo.invalid";
     let dns_net3 = syscall(19, dns_net3_name.as_ptr() as u64, dns_net3_name.len() as u64);
-    let dns_net_name = b"init.example.com";
+    let dns_net_name = b"init.ejemplo.invalid";
     let dns_net = syscall(19, dns_net_name.as_ptr() as u64, dns_net_name.len() as u64);
     let dns_net_bad_name = b"no..valido";
     let dns_net_bad = syscall(
@@ -8937,9 +8937,9 @@ unsafe fn report_user() {
         dns_net_bad_name.as_ptr() as u64,
         dns_net_bad_name.len() as u64,
     );
-    print("usuario dns red init3.example.com -> ");
+    print("usuario dns red init3.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_net3));
-    print(" init.example.com -> ");
+    print(" init.ejemplo.invalid -> ");
     print_ip(&unpack_ip(dns_net));
     print(" nombre invalido devolvio ");
     print_i64(dns_net_bad as i64);
@@ -16008,7 +16008,7 @@ unsafe fn dns_send(
     id: u16,
 ) -> bool {
     // Pregunta: nombre en formato de cable dado por el llamador
-    // (example.com para A/AAAA de la cache, alias.example.com
+    // (ejemplo.invalid para A/AAAA de la cache, alias.ejemplo.invalid
     // para la cadena CNAME de M-445), tipo A (1) o AAAA (28,
     // M-442), clase IN (1). El id varia por consulta para que
     // una respuesta vieja no se cuele como respuesta de otra.
@@ -17599,7 +17599,20 @@ unsafe fn report_net() {
                                         // acierto de cache. El
                                         // marcador M-442 exige las
                                         // cuatro piezas verificadas.
-                                        let qname: &[u8] = b"\x07example\x03com\x00";
+                                        // M-522: nombre bajo el TLD
+                                        // reservado .invalid (RFC
+                                        // 2606): la autoprueba es
+                                        // determinista y un DNS real
+                                        // (proxy de QEMU en CI) solo
+                                        // puede contestar NXDOMAIN,
+                                        // que dns_parse rechaza por
+                                        // rcode sin tapar la respuesta
+                                        // del respondedor de la prueba.
+                                        // Con un nombre real la
+                                        // respuesta de internet
+                                        // competia en el hub y el CI
+                                        // fallaba por temporizacion.
+                                        let qname: &[u8] = b"\x07ejemplo\x07invalid\x00";
                                         let mut dns_addr_a: Option<[u8; 4]> = None;
                                         let mut dns_expiry_a: u64 = 0;
                                         let now0 = APIC_TICKS.load(Ordering::Relaxed);
@@ -17607,7 +17620,7 @@ unsafe fn report_net() {
                                             dns_cache_lookup(qname, 1, now0)
                                         {
                                             let a = [addr[0], addr[1], addr[2], addr[3]];
-                                            print("dns cache: acierto vigente A example.com -> ");
+                                            print("dns cache: acierto vigente A ejemplo.invalid -> ");
                                             print_ip(&a);
                                             print(" ttl restante s ");
                                             print_u64(rest as u64);
@@ -17618,8 +17631,8 @@ unsafe fn report_net() {
                                             dns_expiry_a = expiry;
                                             dns_ok = true;
                                         } else {
-                                            print("dns cache: sin entrada vigente A example.com, consulta por UDP\n");
-                                            print("dns consulta A example.com a ");
+                                            print("dns cache: sin entrada vigente A ejemplo.invalid, consulta por UDP\n");
+                                            print("dns consulta A ejemplo.invalid a ");
                                             print_ip(&ack.dns);
                                             print(" udp 0x4344->53\n");
                                             let (dns_tx, parsed) = dns_query_network(
@@ -17634,7 +17647,7 @@ unsafe fn report_net() {
                                                 parsed
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                print("dns respuesta: example.com -> ");
+                                                print("dns respuesta: ejemplo.invalid -> ");
                                                 print_ip(&a);
                                                 print(" ttl s ");
                                                 print_u64(ttl as u64);
@@ -17648,7 +17661,7 @@ unsafe fn report_net() {
                                                     APIC_TICKS.load(Ordering::Relaxed),
                                                 ) {
                                                     dns_expiry_a = expiry;
-                                                    print("dns cache: guardado A example.com ttl s ");
+                                                    print("dns cache: guardado A ejemplo.invalid ttl s ");
                                                     print_u64(ttl as u64);
                                                     print(" vence tick ");
                                                     print_u64(expiry);
@@ -17675,7 +17688,7 @@ unsafe fn report_net() {
                                                 hit_ok = Some(a) == dns_addr_a
                                                     && tx_idx == tx_before;
                                                 dns_expiry_a = expiry;
-                                                print("dns cache: segunda consulta A example.com resuelta desde cache -> ");
+                                                print("dns cache: segunda consulta A ejemplo.invalid resuelta desde cache -> ");
                                                 print_ip(&a);
                                                 print(" ttl restante s ");
                                                 print_u64(rest as u64);
@@ -17721,7 +17734,7 @@ unsafe fn report_net() {
                                                 print_u64(DNS_CACHE_EVICTIONS);
                                                 print(", tercera consulta sale por UDP\n");
                                                 if expiry_ok {
-                                                    print("dns consulta A example.com a ");
+                                                    print("dns consulta A ejemplo.invalid a ");
                                                     print_ip(&ack.dns);
                                                     print(" udp 0x4344->53 tras vencimiento\n");
                                                     let (_tx2, parsed2) = dns_query_network(
@@ -17735,7 +17748,7 @@ unsafe fn report_net() {
                                                     {
                                                         let a = [addr[0], addr[1], addr[2], addr[3]];
                                                         refetch_ok = Some(a) == dns_addr_a;
-                                                        print("dns respuesta tras vencimiento: example.com -> ");
+                                                        print("dns respuesta tras vencimiento: ejemplo.invalid -> ");
                                                         print_ip(&a);
                                                         print(" ttl s ");
                                                         print_u64(ttl as u64);
@@ -17760,7 +17773,7 @@ unsafe fn report_net() {
                                                     APIC_TICKS.load(Ordering::Relaxed),
                                                 )
                                             {
-                                                print("dns cache: acierto vigente AAAA example.com -> ");
+                                                print("dns cache: acierto vigente AAAA ejemplo.invalid -> ");
                                                 print_ipv6(&addr);
                                                 print(" ttl restante s ");
                                                 print_u64(rest as u64);
@@ -17770,7 +17783,7 @@ unsafe fn report_net() {
                                                 aaaa_ok = true;
                                                 aaaa_hit_ok = true;
                                             } else {
-                                                print("dns consulta AAAA example.com a ");
+                                                print("dns consulta AAAA ejemplo.invalid a ");
                                                 print_ip(&ack.dns);
                                                 print(" udp 0x4344->53\n");
                                                 let (aaaa_tx, parsed_aaaa) = dns_query_network(
@@ -17793,7 +17806,7 @@ unsafe fn report_net() {
                                                     _ret,
                                                 )) = parsed_aaaa
                                                 {
-                                                    print("dns respuesta AAAA: example.com -> ");
+                                                    print("dns respuesta AAAA: ejemplo.invalid -> ");
                                                     print_ipv6(&addr);
                                                     print(" ttl s ");
                                                     print_u64(ttl as u64);
@@ -17806,7 +17819,7 @@ unsafe fn report_net() {
                                                             qname, 28, &addr, alen, ttl,
                                                             APIC_TICKS.load(Ordering::Relaxed),
                                                         );
-                                                        print("dns cache: guardado AAAA example.com ocupacion ");
+                                                        print("dns cache: guardado AAAA ejemplo.invalid ocupacion ");
                                                         print_u64(dns_cache_occupancy());
                                                         print("/8\n");
                                                         let tx_before_aaaa = tx_idx;
@@ -17818,7 +17831,7 @@ unsafe fn report_net() {
                                                         {
                                                             aaaa_hit_ok = caddr == addr
                                                                 && tx_idx == tx_before_aaaa;
-                                                            print("dns cache: segunda consulta AAAA example.com resuelta desde cache -> ");
+                                                            print("dns cache: segunda consulta AAAA ejemplo.invalid resuelta desde cache -> ");
                                                             print_ipv6(&caddr);
                                                             print(" ttl restante s ");
                                                             print_u64(rest as u64);
@@ -17859,13 +17872,13 @@ unsafe fn report_net() {
                                             // indice TX no se mueve).
                                             // El marcador M-445 exige
                                             // 1 salto verificado hasta
-                                            // example.com con su A (o
+                                            // ejemplo.invalid con su A (o
                                             // su acierto vigente) y el
                                             // de M-446 exige el
                                             // acierto de cache del
                                             // alias con la misma IP.
                                             let alias_qname: &[u8] =
-                                                b"\x05alias\x07example\x03com\x00";
+                                                b"\x05alias\x07ejemplo\x07invalid\x00";
                                             let tx_before_alias = tx_idx;
                                             if let Some((addr, _alen, rest, _exp, hits)) =
                                                 dns_cache_lookup(
@@ -17874,7 +17887,7 @@ unsafe fn report_net() {
                                                 )
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                print("dns cache: acierto vigente A alias.example.com -> ");
+                                                print("dns cache: acierto vigente A alias.ejemplo.invalid -> ");
                                                 print_ip(&a);
                                                 print(" ttl restante s ");
                                                 print_u64(rest as u64);
@@ -17885,7 +17898,7 @@ unsafe fn report_net() {
                                                 dns_cname_cache_ok =
                                                     tx_idx == tx_before_alias && rest > 0;
                                             } else {
-                                                print("dns consulta A alias.example.com a ");
+                                                print("dns consulta A alias.ejemplo.invalid a ");
                                                 print_ip(&ack.dns);
                                                 print(" udp 0x4344->53 cname\n");
                                                 let (cname_tx, parsed_cname) = dns_query_network(
@@ -17893,7 +17906,7 @@ unsafe fn report_net() {
                                                     &mac, &gateway_mac, &src_ip, &ack.dns,
                                                     alias_qname, 1, DNS_ID + 3,
                                                 );
-                                                print("dns consulta A alias.example.com tx usado ");
+                                                print("dns consulta A alias.ejemplo.invalid tx usado ");
                                                 print(if cname_tx { "si" } else { "no" });
                                                 print("\n");
                                                 if let Some((
@@ -17909,7 +17922,7 @@ unsafe fn report_net() {
                                                 )) = parsed_cname
                                                 {
                                                     let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                    print("dns cname: alias.example.com -> ");
+                                                    print("dns cname: alias.ejemplo.invalid -> ");
                                                     print_dns_wire_name(
                                                         &final_name[..final_len as usize],
                                                     );
@@ -17940,7 +17953,7 @@ unsafe fn report_net() {
                                                             alias_qname, 1, &addr, alen, ttl,
                                                             APIC_TICKS.load(Ordering::Relaxed),
                                                         ) {
-                                                            print("dns cache: guardado A alias.example.com ttl efectivo s ");
+                                                            print("dns cache: guardado A alias.ejemplo.invalid ttl efectivo s ");
                                                             print_u64(ttl as u64);
                                                             print(" vence tick ");
                                                             print_u64(expiry);
@@ -17959,7 +17972,7 @@ unsafe fn report_net() {
                                                                     && tx_idx == tx_before_hit
                                                                     && rest > 0
                                                                     && rest <= ttl;
-                                                                print("dns cache: segunda consulta A alias.example.com resuelta desde cache -> ");
+                                                                print("dns cache: segunda consulta A alias.ejemplo.invalid resuelta desde cache -> ");
                                                                 print_ip(&a);
                                                                 print(" ttl restante s ");
                                                                 print_u64(rest as u64);
@@ -17980,9 +17993,9 @@ unsafe fn report_net() {
                                             // Re-consulta recursiva
                                             // acotada (M-447): el
                                             // respondedor contesta
-                                            // solo.example.com con
+                                            // solo.ejemplo.invalid con
                                             // un CNAME pelado a
-                                            // destino.example.com
+                                            // destino.ejemplo.invalid
                                             // (sin A final), asi que
                                             // dns_query_network debe
                                             // hacer una segunda
@@ -17993,7 +18006,7 @@ unsafe fn report_net() {
                                             // minimo (CNAME 90,
                                             // A final 60). El
                                             // resultado se cachea
-                                            // bajo solo.example.com
+                                            // bajo solo.ejemplo.invalid
                                             // y su segunda consulta
                                             // sale de cache sin
                                             // trama UDP. Marcador
@@ -18004,9 +18017,9 @@ unsafe fn report_net() {
                                             // esperados y acierto
                                             // de cache posterior.
                                             let solo_qname: &[u8] =
-                                                b"\x04solo\x07example\x03com\x00";
+                                                b"\x04solo\x07ejemplo\x07invalid\x00";
                                             let destino_qname: &[u8] =
-                                                b"\x07destino\x07example\x03com\x00";
+                                                b"\x07destino\x07ejemplo\x07invalid\x00";
                                             let tx_before_solo = tx_idx;
                                             if let Some((addr, _alen, rest, _exp, hits)) =
                                                 dns_cache_lookup(
@@ -18015,7 +18028,7 @@ unsafe fn report_net() {
                                                 )
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                print("dns cache: acierto vigente A solo.example.com -> ");
+                                                print("dns cache: acierto vigente A solo.ejemplo.invalid -> ");
                                                 print_ip(&a);
                                                 print(" ttl restante s ");
                                                 print_u64(rest as u64);
@@ -18025,7 +18038,7 @@ unsafe fn report_net() {
                                                 dns_cname_requery_ok =
                                                     tx_idx == tx_before_solo && rest > 0;
                                             } else {
-                                                print("dns consulta A solo.example.com a ");
+                                                print("dns consulta A solo.ejemplo.invalid a ");
                                                 print_ip(&ack.dns);
                                                 print(" udp 0x4344->53 cname-solo\n");
                                                 let (solo_tx, parsed_solo) = dns_query_network(
@@ -18033,7 +18046,7 @@ unsafe fn report_net() {
                                                     &mac, &gateway_mac, &src_ip, &ack.dns,
                                                     solo_qname, 1, DNS_ID + 4,
                                                 );
-                                                print("dns consulta A solo.example.com tx usado ");
+                                                print("dns consulta A solo.ejemplo.invalid tx usado ");
                                                 print(if solo_tx { "si" } else { "no" });
                                                 print("\n");
                                                 if let Some((
@@ -18049,7 +18062,7 @@ unsafe fn report_net() {
                                                 )) = parsed_solo
                                                 {
                                                     let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                    print("dns cname re-consulta: solo.example.com -> ");
+                                                    print("dns cname re-consulta: solo.ejemplo.invalid -> ");
                                                     print_dns_wire_name(
                                                         &final_name[..final_len as usize],
                                                     );
@@ -18078,7 +18091,7 @@ unsafe fn report_net() {
                                                             solo_qname, 1, &addr, alen, ttl,
                                                             APIC_TICKS.load(Ordering::Relaxed),
                                                         ) {
-                                                            print("dns cache: guardado A solo.example.com ttl efectivo s ");
+                                                            print("dns cache: guardado A solo.ejemplo.invalid ttl efectivo s ");
                                                             print_u64(ttl as u64);
                                                             print(" vence tick ");
                                                             print_u64(expiry);
@@ -18096,7 +18109,7 @@ unsafe fn report_net() {
                                                                     && tx_idx == tx_before_hit
                                                                     && rest > 0
                                                                     && rest <= ttl;
-                                                                print("dns cache: segunda consulta A solo.example.com resuelta desde cache -> ");
+                                                                print("dns cache: segunda consulta A solo.ejemplo.invalid resuelta desde cache -> ");
                                                                 print_ip(&a);
                                                                 print(" ttl restante s ");
                                                                 print_u64(rest as u64);
@@ -18121,7 +18134,7 @@ unsafe fn report_net() {
                                             // (M-448): el respondedor
                                             // de la prueba deja caer
                                             // la primera consulta de
-                                            // perdida.example.com sin
+                                            // perdida.ejemplo.invalid sin
                                             // responder y contesta la
                                             // segunda con A
                                             // 93.184.215.16 TTL 45.
@@ -18139,8 +18152,8 @@ unsafe fn report_net() {
                                             // reintento: el marcador
                                             // no se renueva.
                                             let perdida_qname: &[u8] =
-                                                b"\x07perdida\x07example\x03com\x00";
-                                            print("dns consulta A perdida.example.com a ");
+                                                b"\x07perdida\x07ejemplo\x07invalid\x00";
+                                            print("dns consulta A perdida.ejemplo.invalid a ");
                                             print_ip(&ack.dns);
                                             print(" udp 0x4344->53 reintento\n");
                                             let (perdida_tx, parsed_perdida) =
@@ -18149,7 +18162,7 @@ unsafe fn report_net() {
                                                     &mac, &gateway_mac, &src_ip, &ack.dns,
                                                     perdida_qname, 1, DNS_ID + 5,
                                                 );
-                                            print("dns consulta A perdida.example.com tx usado ");
+                                            print("dns consulta A perdida.ejemplo.invalid tx usado ");
                                             print(if perdida_tx { "si" } else { "no" });
                                             print("\n");
                                             if let Some((
@@ -18165,7 +18178,7 @@ unsafe fn report_net() {
                                             )) = parsed_perdida
                                             {
                                                 let a = [addr[0], addr[1], addr[2], addr[3]];
-                                                print("dns reintento: perdida.example.com resuelto A -> ");
+                                                print("dns reintento: perdida.ejemplo.invalid resuelto A -> ");
                                                 print_ip(&a);
                                                 print(" ttl s ");
                                                 print_u64(ttl as u64);
@@ -18185,7 +18198,7 @@ unsafe fn report_net() {
                                                         perdida_qname, 1, &addr, alen, ttl,
                                                         APIC_TICKS.load(Ordering::Relaxed),
                                                     ) {
-                                                        print("dns cache: guardado A perdida.example.com ttl s ");
+                                                        print("dns cache: guardado A perdida.ejemplo.invalid ttl s ");
                                                         print_u64(ttl as u64);
                                                         print(" vence tick ");
                                                         print_u64(expiry);
@@ -18203,7 +18216,7 @@ unsafe fn report_net() {
                                                                 && tx_idx == tx_before_hit
                                                                 && rest > 0
                                                                 && rest <= ttl;
-                                                            print("dns cache: segunda consulta A perdida.example.com resuelta desde cache -> ");
+                                                            print("dns cache: segunda consulta A perdida.ejemplo.invalid resuelta desde cache -> ");
                                                             print_ip(&a);
                                                             print(" ttl restante s ");
                                                             print_u64(rest as u64);
