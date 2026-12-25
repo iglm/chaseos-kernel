@@ -580,6 +580,22 @@ aplique, prueba en hardware real declarada como tal.
    (1016 ticks/s). Límites: sin arrastre todavía, sin
    hubs, sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m481-usb-mouse-double-click-2026-12-24.log`.
+6y. ✅ M-482 arrastre del ratón USB con el botón izquierdo
+   mantenido (2026-12-24): alejarse 24 px o más con el
+   botón pulsado convierte el gesto en arrastre, cancela
+   el clic de arranque (arrastrar desde un botón no lo
+   ejecuta) y al soltar resalta en naranja las celdas
+   recorridas, verificadas por píxel y PPM. En QEMU:
+   desde (150,747) hasta (250,799), dx 100 dy 52 (borde
+   inferior recortó), distancia 112 px, 2 movimientos con
+   botón, 1 clic cancelado, `version` no ejecutada, 1620
+   píxeles naranjas. Marcador
+   `CHASEOS_RUST_USB_MOUSE_DRAG_OK`. Suite: 86 derivados,
+   85 exigibles, 1 exento ath9k, sin ensanche
+   (924 ticks/s). Límites: resalta celdas, aún no mueve
+   ventanas ni selecciona texto, sin hubs, sin WiFi real
+   todavía. Evidencia
+   `evidencia/prueba-qemu-m482-usb-mouse-drag-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -1275,6 +1275,46 @@ static mut CLICK_DOUBLE_INTERVAL_TICKS: u64 = 0;
 static mut CLICK_DOUBLE_QUEUED: u64 = 0;
 static mut CLICK_DOUBLE_ACTIVATED: u64 = 0;
 static mut CLICK_DOUBLE_MARKER_SENT: bool = false;
+// M-482: arrastre del raton USB con el boton izquierdo
+// mantenido. Al pulsar se guarda el punto de arranque; si con
+// el boton aun pulsado el cursor se aleja al menos
+// DRAG_THRESHOLD_PX pixeles, el gesto deja de ser clic: el
+// clic encolado de esa pulsacion se cancela (arrastrar desde
+// un boton no lo ejecuta, como en cualquier GUI) y al soltar
+// queda un arrastre completado con distancia, movimientos con
+// boton y las celdas recorridas resaltadas en naranja. Un
+// movimiento corto con boton (< umbral) sigue siendo clic.
+const DRAG_THRESHOLD_PX: i64 = 24;
+static mut DRAG_HELD: bool = false;
+static mut DRAG_ACTIVE: bool = false;
+static mut DRAG_START_X: i64 = 0;
+static mut DRAG_START_Y: i64 = 0;
+static mut DRAG_END_X: i64 = 0;
+static mut DRAG_END_Y: i64 = 0;
+static mut DRAG_MOVES_HELD: u64 = 0;
+static mut DRAG_LAST_MOVES: u64 = 0;
+static mut DRAG_LAST_DX: i64 = 0;
+static mut DRAG_LAST_DY: i64 = 0;
+static mut DRAG_LAST_DIST: i64 = 0;
+static mut DRAG_COMPLETED: u64 = 0;
+static mut DRAG_CANCELLED_CLICKS: u64 = 0;
+static mut DRAG_PENDING_REPORT: bool = false;
+static mut DRAG_MARKER_SENT: bool = false;
+
+// Raiz cuadrada entera (Newton) para la distancia del arrastre
+// sin flotantes en el nucleo.
+fn drag_isqrt(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut r = n;
+    let mut y = (r + 1) / 2;
+    while y < r {
+        r = y;
+        y = (r + n / r) / 2;
+    }
+    r
+}
 
 // Encola el clic si el punto caliente cae sobre un boton
 // [comando] de la lista permitida. Devuelve nada: sin boton
@@ -1492,7 +1532,47 @@ unsafe fn pointer_poll() {
     // la terminal en reposo resalta y ejecuta.
     let usb_buttons = USB_MOUSE_BUTTONS;
     if usb_buttons & 1 != 0 && POINTER_PREV_USB_BUTTONS & 1 == 0 {
+        // M-482: nace un posible arrastre en este punto.
+        DRAG_HELD = true;
+        DRAG_ACTIVE = false;
+        DRAG_START_X = new_x;
+        DRAG_START_Y = new_y;
+        DRAG_MOVES_HELD = 0;
         pointer_queue_click(new_x, new_y);
+    } else if usb_buttons & 1 != 0 && DRAG_HELD && moved {
+        DRAG_MOVES_HELD += 1;
+        let ddx = new_x - DRAG_START_X;
+        let ddy = new_y - DRAG_START_Y;
+        if !DRAG_ACTIVE
+            && ddx * ddx + ddy * ddy
+                >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX
+        {
+            DRAG_ACTIVE = true;
+            // Arrastrar cancela el clic de esta pulsacion: el
+            // boton de arranque no se ejecuta al soltar lejos.
+            if CLICK_PENDING {
+                CLICK_PENDING = false;
+                CLICK_IS_DOUBLE = false;
+                DRAG_CANCELLED_CLICKS += 1;
+            }
+        }
+    }
+    if usb_buttons & 1 == 0 && POINTER_PREV_USB_BUTTONS & 1 != 0 {
+        if DRAG_HELD && DRAG_ACTIVE {
+            DRAG_END_X = new_x;
+            DRAG_END_Y = new_y;
+            DRAG_LAST_DX = new_x - DRAG_START_X;
+            DRAG_LAST_DY = new_y - DRAG_START_Y;
+            DRAG_LAST_DIST = drag_isqrt(
+                DRAG_LAST_DX * DRAG_LAST_DX
+                    + DRAG_LAST_DY * DRAG_LAST_DY,
+            );
+            DRAG_LAST_MOVES = DRAG_MOVES_HELD;
+            DRAG_COMPLETED += 1;
+            DRAG_PENDING_REPORT = true;
+        }
+        DRAG_HELD = false;
+        DRAG_ACTIVE = false;
     }
     POINTER_PREV_USB_BUTTONS = usb_buttons;
     if POINTER_VISIBLE && !moved && buttons == POINTER_BUTTONS_DRAWN {
@@ -16854,6 +16934,19 @@ unsafe fn report_usb() {
         {
             serial_write("CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK\n");
         }
+        // M-482: arrastres USB completados sobre la consola.
+        print("usb raton arrastre consola: completados ");
+        print_u64(DRAG_COMPLETED);
+        print(", clics cancelados por arrastre ");
+        print_u64(DRAG_CANCELLED_CLICKS);
+        print(", umbral px ");
+        print_u64(DRAG_THRESHOLD_PX as u64);
+        print(", ultima distancia px ");
+        print_i64(DRAG_LAST_DIST);
+        print("\n");
+        if DRAG_COMPLETED > 0 && DRAG_LAST_DIST >= DRAG_THRESHOLD_PX {
+            serial_write("CHASEOS_RUST_USB_MOUSE_DRAG_OK\n");
+        }
         // M-468: desconexion en caliente del teclado
         // verificada solo con informes nuevos del raton tras
         // retirarlo, raton activo y cursor visible releyendo
@@ -18428,7 +18521,7 @@ unsafe fn report_wifi() {
 // coordenadas al imprimir su salto si la pantalla esta llena.
 unsafe fn report_botones() {
     pointer_poll();
-    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble\n");
+    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas y cancela el clic\n");
     print("\x1b[30;43m[ayuda]\x1b[0m \x1b[30;43m[version]\x1b[0m \x1b[30;43m[reloj]\x1b[0m \x1b[30;43m[limpiar]\x1b[0m\n");
     // Buscar la ultima aparicion de [version] en las celdas.
     let needle: &[u8] = b"[version]";
@@ -18507,7 +18600,7 @@ unsafe fn print_help() {
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
-    print("  botones   botones de consola clicables con el raton USB (clic y doble clic): [ayuda] [version] [reloj] [limpiar]\n");
+    print("  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -18890,6 +18983,94 @@ unsafe fn shell() -> ! {
                         print(core::str::from_utf8_unchecked(&cmd[..cmd_len]));
                         print("] ignorado, hay texto sin ejecutar en la linea\n");
                         redraw!();
+                    }
+                    continue;
+                }
+                // M-482: arrastre USB completado al soltar el
+                // boton lejos del arranque. Se resaltan en
+                // naranja las celdas del segmento recorrido (en
+                // el buffer de celdas, para que el resaltado
+                // sobreviva al redibujo, como el verde/cian de
+                // los clics), se verifica el pixel de la celda
+                // de arranque releyendo el GOP y se informa con
+                // distancia y movimientos con boton. No ejecuta
+                // ningun comando: arrastrar no es hacer clic.
+                if DRAG_PENDING_REPORT {
+                    DRAG_PENDING_REPORT = false;
+                    let steps = core::cmp::max(
+                        DRAG_LAST_DX.abs(),
+                        DRAG_LAST_DY.abs(),
+                    ) / 4
+                        + 1;
+                    let mut i = 0;
+                    while i <= steps {
+                        let px = DRAG_START_X
+                            + DRAG_LAST_DX * i / steps;
+                        let py = DRAG_START_Y
+                            + DRAG_LAST_DY * i / steps;
+                        if px >= 0 && py >= 0 {
+                            let col = (px as u32) / CELL_W;
+                            let row = (py as u32) / CELL_H;
+                            if col < fb_cols()
+                                && row < fb_rows()
+                                && (col as usize) < CELL_MAX_COLS
+                                && (row as usize) < CELL_MAX_ROWS
+                            {
+                                let idx = row as usize
+                                    * CELL_MAX_COLS
+                                    + col as usize;
+                                CELL_BG[idx] =
+                                    pack_rgb((255, 140, 0));
+                                CELL_FG[idx] =
+                                    pack_rgb((16, 16, 16));
+                            }
+                        }
+                        i += 1;
+                    }
+                    FB_DIRTY = true;
+                    fb_flush();
+                    let start_col =
+                        (DRAG_START_X.max(0) as u32) / CELL_W;
+                    let start_row =
+                        (DRAG_START_Y.max(0) as u32) / CELL_H;
+                    let cells_ok = fb_read_pixel(
+                        start_col * CELL_W + 1,
+                        start_row * CELL_H + 1,
+                    ) == fb_color(255, 140, 0);
+                    print("\narrastre consola: desde x=");
+                    print_i64(DRAG_START_X);
+                    print(" y=");
+                    print_i64(DRAG_START_Y);
+                    print(" hasta x=");
+                    print_i64(DRAG_END_X);
+                    print(" y=");
+                    print_i64(DRAG_END_Y);
+                    print(" dx ");
+                    print_i64(DRAG_LAST_DX);
+                    print(" dy ");
+                    print_i64(DRAG_LAST_DY);
+                    print(" distancia px ");
+                    print_i64(DRAG_LAST_DIST);
+                    print(", movimientos con boton ");
+                    print_u64(DRAG_LAST_MOVES);
+                    print(", umbral px ");
+                    print_u64(DRAG_THRESHOLD_PX as u64);
+                    print(", celdas resaltadas verificadas ");
+                    print(if cells_ok { "si" } else { "no" });
+                    print(", arrastres completados ");
+                    print_u64(DRAG_COMPLETED);
+                    print(", clics cancelados por arrastre ");
+                    print_u64(DRAG_CANCELLED_CLICKS);
+                    print("\n");
+                    print_prompt();
+                    if cells_ok
+                        && DRAG_LAST_DIST >= DRAG_THRESHOLD_PX
+                        && !DRAG_MARKER_SENT
+                    {
+                        DRAG_MARKER_SENT = true;
+                        serial_write(
+                            "CHASEOS_RUST_USB_MOUSE_DRAG_OK\n",
+                        );
                     }
                     continue;
                 }

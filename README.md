@@ -1191,6 +1191,33 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   la vez, sin arrastre todavía, sin hubs, sin WiFi real
   todavía. Evidencia
   `evidencia/prueba-qemu-m481-usb-mouse-double-click-2026-12-24.log`.
+- **Arrastre del ratón USB con el botón izquierdo mantenido**
+  (M-482, marcador `CHASEOS_RUST_USB_MOUSE_DRAG_OK`): al
+  pulsar se guarda el punto de arranque y, si con el botón
+  aún pulsado el cursor se aleja al menos 24 píxeles, el
+  gesto deja de ser clic: el clic encolado de esa pulsación
+  se cancela (arrastrar desde un botón no lo ejecuta) y al
+  soltar queda un arrastre completado con distancia (raíz
+  entera, sin flotantes), movimientos con botón y las
+  celdas del segmento recorrido resaltadas en naranja
+  (255,140,0) en el buffer de celdas, verificadas por
+  píxel releyendo el GOP y por captura PPM externa. Un
+  movimiento corto con botón (< 24 px) sigue siendo clic.
+  En QEMU el arnés pulsó sobre `[version]`, arrastró
+  100 px a la derecha y 60 hacia abajo (52 efectivos: el
+  borde inferior de 800 px recortó el resto) y soltó:
+  `arrastre consola: desde x=150 y=747 hasta x=250 y=799
+  dx 100 dy 52 distancia px 112, movimientos con boton 2,
+  umbral px 24, celdas resaltadas verificadas si,
+  arrastres completados 1, clics cancelados por arrastre
+  1`, `version` no ejecutada por el arrastre y 1620
+  píxeles naranjas en la captura. Suite: 86 marcadores
+  derivados, 85 exigibles en QEMU y 1 exento ath9k, sin
+  ensanche de calibración (segunda medición 924 ticks/s).
+  Límites honestos: el arrastre resalta celdas pero aún no
+  mueve ventanas ni selecciona texto para copiar, sin
+  hubs, sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m482-usb-mouse-drag-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
