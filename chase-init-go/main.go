@@ -26,6 +26,15 @@
 // del proceso y -28 si la linea no cabe entera (sin rotacion
 // ni disco todavia). El comando `registro` lo relee.
 // Verificada desde anillo 3 con CHASEOS_RUST_INIT_LOG_OK.
+// Contrato de lectura del registro (M-495): la llamada 17
+// leer registro copia la cola final mas reciente (capacidad
+// 1 a 256 bytes) al bufer del proceso y devuelve el total
+// guardado; si devuelve mas que la capacidad, el principio
+// quedo truncado y eso queda declarado. Capacidad fuera de
+// rango devuelve -22 y un bufer fuera del rango del proceso
+// -14, sin copiar nada. Asi el init relee su constancia sin
+// depender del comando de consola. Verificada desde anillo 3
+// con CHASEOS_RUST_INIT_LOG_READ_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

@@ -1755,3 +1755,33 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   ELF ni relocalización), sin hubs, sin WiFi real
   todavía. Evidencia
   `evidencia/prueba-qemu-m493-init-log-2026-12-24.log`.
+- **Llamada 17 leer registro para el init** (M-495,
+  marcador `CHASEOS_RUST_INIT_LOG_READ_OK`, versión de la
+  ventanilla `0x000C001A`): el init ya podía anexar su
+  constancia fechada (llamada 16); ahora también puede
+  releerla sin depender del comando de consola. La llamada
+  17 copia la cola final más reciente del registro
+  (capacidad de 1 a 256 bytes) al búfer del proceso y
+  devuelve el total guardado: si devuelve más que la
+  capacidad, el principio quedó truncado y eso queda
+  declarado, igual que en argumentos. Capacidad fuera de
+  rango o puntero nulo devuelve `-22` y un búfer fuera
+  del rango del proceso `-14`, sin copiar un solo byte en
+  los rechazos. En QEMU: `syscall leer registro total
+  bytes 62 copiados 62 capacidad invalida devolvio -22`,
+  el programa de anillo 3 releyó la cola de 256 (total en
+  rango, primer byte `[`, último el salto de su propia
+  línea) y rechazó capacidad 257 y puntero al núcleo
+  antes de salir 42, y el núcleo exigió la cola corta de
+  16 exacta con truncamiento declarado (`usuario leer
+  registro total bytes 185 cola corta 16`). `chase-init-go`
+  documenta el contrato (`go vet` y `go test` verdes).
+  Suite: 94 marcadores derivados, 93 exigibles en QEMU y
+  1 exento ath9k de hardware real, segunda medición 1005
+  ticks/s, EFI 622080 bytes. Límites honestos: solo la
+  cola final acotada (sin paginar el registro completo),
+  el registro sigue solo en memoria sin rotación ni
+  persistencia en disco, el binario Go todavía no corre
+  encima (sin ELF ni relocalización), sin hubs, sin WiFi
+  real todavía. Evidencia
+  `evidencia/prueba-qemu-m495-init-log-read-2026-12-24.log`.

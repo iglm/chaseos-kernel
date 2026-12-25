@@ -728,6 +728,32 @@ aplique, prueba en hardware real declarada como tal.
    ampliado), persistir el registro en disco acotado o la
    ventanilla de red para el init; WiFi chip por chip
    sigue esperando hardware real.
+6ag. ✅ M-495 llamada 17 leer registro para el init
+   (2026-12-24): copia la cola final mas reciente del
+   registro fechado (capacidad 1..=256) al bufer del
+   proceso y devuelve el total guardado, con truncamiento
+   del principio declarado si el total supera la
+   capacidad; capacidad fuera de rango `-22`, bufer fuera
+   del rango del proceso `-14`, sin copiar nada en los
+   rechazos. Version de la ventanilla `0x000C001A`. En
+   QEMU: total 62 copiados 62 desde anillo 0, el programa
+   de anillo 3 releyo la cola de 256 (primer byte `[`,
+   ultimo salto) y rechazo capacidad 257 y puntero al
+   nucleo, y el nucleo exigio la cola corta de 16 exacta
+   con total 185; `chase-init-go` documenta el contrato.
+   Marcador `CHASEOS_RUST_INIT_LOG_READ_OK`. Suite: 94
+   derivados, 93 exigibles, 1 exento ath9k, 1005 ticks/s,
+   EFI 622080 bytes. Limites: solo cola final acotada sin
+   paginar, registro solo en memoria sin rotacion ni
+   disco, el binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m495-init-log-read-2026-12-24.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), rotacion o persistencia del registro en
+   disco acotado, o la ventanilla de red para el init;
+   WiFi chip por chip sigue esperando hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

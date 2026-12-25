@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0019 (etapa 12, revision 25:
-//     M-493 con llamada 16 registro fechado para el init).
+//   3 version: devuelve 0x000C001A (etapa 12, revision 26:
+//     M-495 con llamada 17 leer registro para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3000,6 +3000,17 @@ unsafe fn idt_init() {
 //     nada a medias: todavia no hay rotacion ni disco, limite
 //     declarado. Es donde el init deja constancia fechada
 //     antes de tener archivo escribible propio.
+//  17 leer registro (M-495): rdi = bufer, rsi = capacidad
+//     (1..=256); copia los bytes mas recientes del registro
+//     fechado (la cola final, hasta la capacidad) y devuelve
+//     el total guardado: si devuelve mas que la capacidad, el
+//     principio quedo truncado y eso queda declarado, igual
+//     que en argumentos. Registro vacio devuelve 0 sin tocar
+//     el bufer. Nulo o capacidad fuera de rango devuelve
+//     -22 y desde anillo 3 un bufer fuera de su rango -14,
+//     sin copiar un solo byte en ninguno de los rechazos. Es
+//     como el init relee su constancia (y la del nucleo) sin
+//     depender del comando de consola `registro`.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3008,7 +3019,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0019;
+const SYSCALL_VERSION: u64 = 0x000C_001A;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo, solo anexar, sin rotacion todavia.
 const LOG_MAX: usize = 4096;
@@ -3809,6 +3820,26 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 Err(e) => e as u64,
             }
         }
+        // 17 leer registro (M-495): ver la ABI arriba. Se
+        // valida entero antes de copiar: un rechazo no deja
+        // media cola escrita en el bufer de quien llama.
+        17 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > 256 {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            unsafe {
+                let total = LOG_LEN;
+                let copied = core::cmp::min(total, arg2 as usize);
+                let start = total - copied;
+                for i in 0..copied {
+                    ptr::write_volatile((arg1 + i as u64) as *mut u8, LOG_BUF[start + i]);
+                }
+                total as u64
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4037,6 +4068,21 @@ unsafe fn report_syscall() {
     print(" no imprimible devolvio ");
     print_i64(log_bad_byte as i64);
     print(" (llamada 16, registro fechado del init)\n");
+    // M-495: llamada 17 leer registro desde anillo 0: la cola
+    // final de 256 debe traer el total guardado, empezar en
+    // '[' (aqui el total cabe entero) y terminar en salto;
+    // capacidad 257 devuelve -22 sin copiar nada.
+    let mut log_tail = [0u8; 256];
+    let log_total = syscall(17, log_tail.as_mut_ptr() as u64, 256);
+    let log_tail_bad = syscall(17, log_tail.as_mut_ptr() as u64, 257);
+    let log_copied = core::cmp::min(log_total as usize, 256);
+    print("syscall leer registro total bytes ");
+    print_u64(log_total);
+    print(" copiados ");
+    print_u64(log_copied as u64);
+    print(" capacidad invalida devolvio ");
+    print_i64(log_tail_bad as i64);
+    print(" (llamada 17, cola final del registro del init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4078,7 +4124,12 @@ unsafe fn report_syscall() {
         && log_written > log_msg.len() as u64
         && log_bad_len as i64 == -22
         && log_bad_byte as i64 == -22
-        && after == before + 30
+        && log_total == LOG_LEN as u64
+        && log_copied == log_total as usize
+        && log_tail[0] == b'['
+        && log_tail[log_copied - 1] == b'\n'
+        && log_tail_bad as i64 == -22
+        && after == before + 32
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4139,7 +4190,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0019",
+    "cmp rax, 0x000c001a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4409,6 +4460,43 @@ global_asm!(
     "cmp rax, -22",
     "jne 3f",
     "mov rax, 16",
+    "mov rdi, 0x1000",
+    "mov rsi, 8",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
+    // M-495: llamada 17 leer registro desde anillo 3, como la
+    // usara el init para releer su constancia: la cola final
+    // de 256 bytes va a la pagina de datos (base de codigo
+    // +4096+512, libre), el total devuelto supera la linea
+    // propia (trae tambien la de anillo 0), el primer byte
+    // copiado es '[' y el ultimo el salto de su propia linea;
+    // capacidad 257 devuelve -22 y un puntero al nucleo -14.
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "lea rdi, [rcx + 4608]",
+    "mov rax, 17",
+    "mov rsi, 256",
+    "int 0x80",
+    "cmp rax, 64",
+    "jbe 3f",
+    "cmp rax, 256",
+    "ja 3f",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "cmp byte ptr [rcx + 4608], 0x5b",
+    "jne 3f",
+    "lea rdx, [rcx + 4607]",
+    "add rdx, rax",
+    "cmp byte ptr [rdx], 0x0a",
+    "jne 3f",
+    "mov rax, 17",
+    "lea rdi, [rcx + 4608]",
+    "mov rsi, 257",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 17",
     "mov rdi, 0x1000",
     "mov rsi, 8",
     "int 0x80",
@@ -6238,6 +6326,31 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_OK\n");
     } else {
         print("usuario registro: la llamada 16 no verifico, sin OK\n");
+    }
+    // M-495: el programa normal solo salio 42 si la llamada
+    // 17 le entrego la cola final del registro desde anillo 3
+    // (total en rango, primer byte '[', ultimo salto) y
+    // rechazo capacidad 257 y puntero al nucleo; aqui el
+    // nucleo relee la cola con capacidad corta de 16 y exige
+    // el mismo total con truncamiento declarado (devuelve el
+    // total, mayor que 16) y la cola exacta de los ultimos
+    // 16 bytes antes de emitir el marcador.
+    let mut log_tail16 = [0u8; 16];
+    let log_total17 = syscall(17, log_tail16.as_mut_ptr() as u64, 16);
+    print("usuario leer registro total bytes ");
+    print_u64(log_total17);
+    print(" cola corta 16 truncamiento declarado si ");
+    print(if log_total17 > 16 { "si" } else { "no" });
+    print(" (llamada 17 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && log_total17 == LOG_LEN as u64
+        && log_total17 > 16
+        && log_tail16 == LOG_BUF[LOG_LEN - 16..LOG_LEN]
+        && syscall(17, log_tail16.as_mut_ptr() as u64, 0) as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_READ_OK\n");
+    } else {
+        print("usuario leer registro: la llamada 17 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
