@@ -1270,6 +1270,37 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   exento ath9k, segunda medición 1005 ticks/s. Límites
   honestos: sin hubs, sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
+- **Llamada 14 sistema para el init de Chase Go** (M-489,
+  marcador `CHASEOS_RUST_INIT_SYSINFO_OK`, versión de la
+  ventanilla `0x000C0017`): el siguiente paso declarado era
+  el init reducido de Chase Go en espacio de usuario, y su
+  primera necesidad real es saber la RAM del equipo para
+  sugerir modelo local o API propia sin precargar nada,
+  como ordenó Lucas. En el anfitrión de desarrollo
+  `chase-init-go` lee `/proc/meminfo`; encima de este kernel
+  no hay `/proc`, así que la llamada 14 entrega por
+  selector la RAM usable en MiB (0), la región mayor en MiB
+  (1), la arena del núcleo en MiB (2), la arena usada en
+  KiB (3) y las regiones del mapa UEFI (4); otro selector
+  devuelve `-22` sin inventar datos y ningún selector
+  escribe ni reserva nada. En QEMU: `syscall sistema RAM
+  usable MiB 198 region mayor MiB 163 arena MiB 64 arena
+  usada KiB 14 regiones 125 selector invalido devolvio
+  -22`, y el programa de anillo 3 verificó la misma
+  coherencia (RAM positiva, región mayor positiva y no
+  mayor que la RAM, selector 99 en `-22`) antes de salir
+  42. Con 198 MiB la sugerencia del init es equipo humilde:
+  solo herramientas locales o API propia, sin modelo local.
+  `chase-init-go` documenta el contrato y su prueba de
+  anfitrión (`go test ./...`) fija los umbrales de
+  sugerencia por RAM. Suite: 90 marcadores derivados, 89
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 998 ticks/s, EFI 614912 bytes. Límites
+  honestos: el binario Go todavía no corre encima (falta
+  compilarlo para este espacio de usuario; sin ELF ni
+  relocalización todavía), sin hubs, sin WiFi real todavía.
+  Evidencia
+  `evidencia/prueba-qemu-m489-init-sysinfo-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

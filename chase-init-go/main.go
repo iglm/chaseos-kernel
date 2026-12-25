@@ -4,6 +4,14 @@
 // en ChaseOS correra como PID 1 sobre las llamadas al sistema del
 // kernel Rust. Detecta la RAM del equipo y sugiere modelo local o
 // API propia, como ordeno Lucas: nada precargado, todo segun equipo.
+// Contrato de RAM (M-489): en el anfitrion sale de /proc/meminfo;
+// encima del kernel propio la entrega la llamada 14 sistema
+// (selector 0 = RAM usable en MiB, 1 = region mayor MiB,
+// 2 = arena del nucleo MiB, 3 = arena usada KiB, 4 = regiones
+// del mapa UEFI; otro selector devuelve -22), verificada desde
+// anillo 3 en QEMU con el marcador CHASEOS_RUST_INIT_SYSINFO_OK.
+// El binario Go todavia no corre encima: falta compilarlo para
+// este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main
 
 import (

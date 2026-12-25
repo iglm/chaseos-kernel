@@ -633,6 +633,29 @@ aplique, prueba en hardware real declarada como tal.
    `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
    Siguiente paso: init reducido de Chase Go en espacio de
    usuario; WiFi chip por chip sigue esperando hardware real.
+6ac. ✅ M-489 llamada 14 sistema para el init de Chase Go
+   (2026-12-24): selector 0 RAM usable MiB, 1 región mayor
+   MiB, 2 arena MiB, 3 arena usada KiB, 4 regiones del
+   mapa UEFI; otro selector `-22`. Es lo que el init
+   reducido necesita para sugerir modelo local o API según
+   el equipo (en el anfitrión lee `/proc/meminfo`; aquí no
+   hay `/proc`). Versión de la ventanilla `0x000C0017`.
+   En QEMU: RAM 198 MiB, región mayor 163 MiB, arena
+   64 MiB usada 14 KiB, 125 regiones, selector inválido
+   `-22`, verificado también desde anillo 3 antes de salir
+   42; `chase-init-go` documenta el contrato y prueba sus
+   umbrales de sugerencia en el anfitrión. Marcador
+   `CHASEOS_RUST_INIT_SYSINFO_OK`. Suite: 90 derivados, 89
+   exigibles, 1 exento ath9k, 998 ticks/s, EFI 614912
+   bytes. Límites: el binario Go aún no corre encima (sin
+   ELF ni relocalización), sin hubs, sin WiFi real todavía.
+   Evidencia
+   `evidencia/prueba-qemu-m489-init-sysinfo-2026-12-24.log`.
+   Siguiente paso: un init CHX1 de prueba que junte
+   argumentos (llamada 13), RAM (llamada 14) y la
+   sugerencia impresa en terminal, como ensayo del init
+   Go reducido; WiFi chip por chip sigue esperando
+   hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

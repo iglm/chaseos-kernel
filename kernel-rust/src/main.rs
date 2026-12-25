@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0016 (etapa 12, revision 22:
-//     12u con llamada 12 aleatorio, ASLR y ronda de seis).
+//   3 version: devuelve 0x000C0017 (etapa 12, revision 23:
+//     M-489 con llamada 14 sistema para el init de Chase Go).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -2969,6 +2969,14 @@ unsafe fn idt_init() {
 //     declarado. Sin argumentos devuelve 0; nulo o capacidad
 //     fuera de rango -22; desde anillo 3 el bufer entero
 //     debe quedar en su rango o devuelve -14.
+//  14 sistema (M-489): rdi = selector; 0 RAM usable MiB,
+//     1 region mayor MiB, 2 arena del nucleo MiB, 3 arena
+//     usada KiB, 4 regiones del mapa UEFI; otro selector
+//     devuelve -22 sin inventar datos. Es la ventanilla que
+//     el init reducido de Chase Go necesita para sugerir
+//     modelo local o API segun el equipo (en el anfitrion de
+//     desarrollo hoy lee /proc/meminfo; encima de este
+//     kernel no hay /proc y la RAM la cuenta el nucleo).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -2977,7 +2985,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0016;
+const SYSCALL_VERSION: u64 = 0x000C_0017;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3645,6 +3653,19 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             total
         }
+        // 14 sistema (M-489): ver la ABI arriba. Solo lectura
+        // de contadores que el arranque ya midio del mapa
+        // UEFI; ningun selector escribe ni reserva nada.
+        14 => unsafe {
+            match arg1 {
+                0 => USABLE_PAGES * 4096 / (1024 * 1024),
+                1 => LARGEST_PAGES * 4096 / (1024 * 1024),
+                2 => ARENA_SIZE / (1024 * 1024),
+                3 => ARENA_USED / 1024,
+                4 => MAP_REGIONS,
+                _ => (-22i64) as u64,
+            }
+        },
         _ => (-38i64) as u64,
     }
 }
@@ -3821,6 +3842,27 @@ unsafe fn report_syscall() {
     print("syscall argumentos desde anillo 0 devolvio ");
     print_u64(kernel_args);
     print("\n");
+    // M-489: llamada 14 sistema desde anillo 0; el programa
+    // de anillo 3 la verifica tambien antes de salir 42.
+    let sys_ram = syscall(14, 0, 0);
+    let sys_region = syscall(14, 1, 0);
+    let sys_arena = syscall(14, 2, 0);
+    let sys_arena_used = syscall(14, 3, 0);
+    let sys_regions = syscall(14, 4, 0);
+    let sys_bad = syscall(14, 99, 0);
+    print("syscall sistema RAM usable MiB ");
+    print_u64(sys_ram);
+    print(" region mayor MiB ");
+    print_u64(sys_region);
+    print(" arena MiB ");
+    print_u64(sys_arena);
+    print(" arena usada KiB ");
+    print_u64(sys_arena_used);
+    print(" regiones ");
+    print_u64(sys_regions);
+    print(" selector invalido devolvio ");
+    print_i64(sys_bad as i64);
+    print(" (llamada 14, para el init de Chase Go)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -3847,7 +3889,15 @@ unsafe fn report_syscall() {
         && kernel_prio_set as i64 == -22
         && kernel_cpu == 0
         && kernel_args == 0
-        && after == before + 17
+        && sys_ram > 0
+        && sys_region > 0
+        && sys_region <= sys_ram
+        && sys_arena > 0
+        && sys_arena <= sys_region
+        && sys_arena_used < sys_arena * 1024
+        && sys_regions > 0
+        && sys_bad as i64 == -22
+        && after == before + 23
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -3908,7 +3958,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0016",
+    "cmp rax, 0x000c0017",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4099,6 +4149,36 @@ global_asm!(
     "jb 3f",
     "cmp rax, 40",
     "ja 3f",
+    // M-489: llamada 14 sistema desde anillo 3, como la
+    // usara el init de Chase Go: RAM usable (selector 0)
+    // mayor que cero y menor que 1 TiB en MiB, region mayor
+    // (selector 1) positiva y no mayor que la RAM total, y
+    // selector inventado 99 devuelve -22. La RAM se guarda
+    // en datos+40 entre las dos lecturas.
+    "mov rax, 14",
+    "xor rdi, rdi",
+    "int 0x80",
+    "test rax, rax",
+    "je 3f",
+    "cmp rax, 1048576",
+    "jae 3f",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "mov [rcx + 4136], rax",
+    "mov rax, 14",
+    "mov rdi, 1",
+    "int 0x80",
+    "test rax, rax",
+    "je 3f",
+    "lea rcx, [rip]",
+    "and rcx, -4096",
+    "cmp rax, [rcx + 4136]",
+    "ja 3f",
+    "mov rax, 14",
+    "mov rdi, 99",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -5848,6 +5928,33 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_USER_CPU_TICKS_OK\n");
     } else {
         print("usuario ticks cpu: la llamada 11 no verifico, sin OK\n");
+    }
+    // M-489: el programa normal solo salio 42 si la llamada
+    // 14 le entrego RAM y region mayor coherentes desde
+    // anillo 3 y el selector 99 devolvio -22; aqui el nucleo
+    // relee los mismos selectores y exige la misma coherencia
+    // antes de emitir el marcador del init.
+    let init_ram = syscall(14, 0, 0);
+    let init_region = syscall(14, 1, 0);
+    let init_arena = syscall(14, 2, 0);
+    print("usuario sistema RAM usable MiB ");
+    print_u64(init_ram);
+    print(" region mayor MiB ");
+    print_u64(init_region);
+    print(" arena MiB ");
+    print_u64(init_arena);
+    print(" (llamada 14 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && init_ram > 0
+        && init_region > 0
+        && init_region <= init_ram
+        && init_arena > 0
+        && init_arena <= init_region
+        && syscall(14, 99, 0) as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_SYSINFO_OK\n");
+    } else {
+        print("usuario sistema: la llamada 14 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
