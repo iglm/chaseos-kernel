@@ -210,6 +210,22 @@
 // 3 con CHASEOS_RUST_INIT_LOG_PERSIST_OK, con el
 // registro rotado casi lleno en cadena de varios
 // clusters y reescritura liberando la cadena anterior.
+// Contrato de recuperacion del registro (M-513): la
+// llamada 29 recibe un bufer de 1 a 256 bytes y, empaquetado
+// en el mismo argumento, el desplazamiento (0 a 4096)
+// desde el que copiar; lee REGISTRO.TXT de la raiz
+// FAT12/16 acotada siguiendo su cadena de clusters validada
+// (sin ciclos y cerrada con fin de cadena), copia el pedazo
+// pedido y devuelve el tamano total del archivo, asi que el
+// init recupera la constancia del arranque anterior por
+// pedazos acotados antes de anexar la suya. Capacidad o
+// desplazamiento fuera de rango devuelve -22, un bufer
+// fuera del rango del proceso -14 y sin disco, sin archivo
+// o con cadena invalida 0 honesto sin copiar nada. El
+// contenido se entrega tal cual: interpretarlo es del init.
+// Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_LOG_RECOVER_OK, recuperando por pedazos
+// el registro rotado que la llamada 28 persistio.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

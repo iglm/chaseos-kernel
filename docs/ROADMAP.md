@@ -1177,6 +1177,41 @@ aplique, prueba en hardware real declarada como tal.
    recuperar la constancia anterior; WiFi chip por chip
    sigue esperando hardware real.
 
+6av. ✅ M-513 recuperacion del registro persistido
+   (2026-12-25): la llamada 29 recibe un bufer de 1 a 256
+   bytes y el desplazamiento (0 a 4096) empaquetado en el
+   mismo argumento, lee REGISTRO.TXT de la raiz FAT12/16
+   acotada siguiendo su cadena validada entera (en rango,
+   sin repetidos ni ciclos, tamano 1 a 4096 y fin de
+   cadena tras el ultimo cluster necesario), copia el
+   pedazo pedido y devuelve el tamano total: el init
+   recupera la constancia del arranque anterior por
+   pedazos acotados. Capacidad o desplazamiento invalido
+   -22 y bufer fuera de rango -14 sin leer el disco; sin
+   disco, sin archivo o con cadena invalida 0 honesto sin
+   copiar nada. Version de la ventanilla `0x000C0029`. En
+   QEMU anillo 0 recupero los 62 bytes recien persistidos,
+   anillo 3 recupero el primer pedazo antes de salir 42 y
+   la repeticion del nucleo recupero el registro rotado
+   de 4030 bytes por pedazos (primero, medio en 1024 y
+   cola final) byte a byte iguales al de memoria, cadena
+   de 4 clusters validada. La primera regresion fallo por
+   usar como bufer la pila ya liberada tras el TCP; 256
+   bytes reservados en la pila y segunda en verde.
+   Marcador `CHASEOS_RUST_INIT_LOG_RECOVER_OK`. Suite:
+   109 derivados, 108 exigibles, 1 exento ath9k, 988
+   ticks/s, EFI 657920 bytes. Limites: solo raiz 8.3
+   FAT12/16 sobre virtio-blk (NVMe/AHCI solo lectura), sin
+   fsck, el binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m513-init-registro-recuperado-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado) o cargar el registro recuperado en memoria
+   al arrancar; WiFi chip por chip sigue esperando
+   hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

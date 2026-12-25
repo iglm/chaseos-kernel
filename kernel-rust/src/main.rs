@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0028 (etapa 12, revision 40:
-//     M-512 con persistencia del registro en disco FAT).
+//   3 version: devuelve 0x000C0029 (etapa 12, revision 41:
+//     M-513 con recuperacion del registro persistido).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3238,6 +3238,32 @@ unsafe fn idt_init() {
 //     diario en disco ni fsck, y sin VIRTIO_BLK_F_FLUSH
 //     el orden es sincrono pero la durabilidad fisica
 //     tras un corte no se promete.
+//  29 recuperar registro persistido (M-513): rdi = bufer,
+//     rsi = capacidad (1..=256) | desplazamiento << 16
+//     (0..=4096; bits por encima de 32 invalidos). Lee
+//     REGISTRO.TXT de la raiz FAT12/16 acotada sobre
+//     virtio-blk siguiendo su cadena de clusters validada
+//     (en rango, sin repetidos ni ciclos, cerrada con fin
+//     de cadena tras el ultimo cluster necesario y tamano
+//     1..=4096), copia en el bufer el pedazo que empieza
+//     en el desplazamiento (hasta la capacidad o el fin
+//     del archivo) y devuelve el tamano total del archivo:
+//     si devuelve mas que desplazamiento + capacidad, el
+//     init pide el pedazo siguiente y asi recupera los
+//     4096 bytes enteros en llamadas acotadas, como la
+//     constancia del arranque anterior antes de anexar la
+//     suya. Desplazamiento mas alla del fin devuelve el
+//     total sin copiar nada. Sin disco, sin REGISTRO.TXT,
+//     fuera del cerco o con cadena invalida devuelve 0
+//     honesto sin copiar un byte; nulo, capacidad o
+//     desplazamiento fuera de rango devuelve -22 y desde
+//     anillo 3 un bufer fuera de su rango -14, sin leer el
+//     disco en ninguno de los rechazos. El contenido se
+//     entrega tal cual: interpretarlo (fechas, lineas) es
+//     del init, no del nucleo. Limites declarados: solo
+//     raiz 8.3 FAT12/16 sobre virtio-blk (NVMe/AHCI siguen
+//     de solo lectura) y sin fsck: una cadena corrupta se
+//     rechaza entera en vez de entregar media constancia.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3246,7 +3272,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0028;
+const SYSCALL_VERSION: u64 = 0x000C_0029;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3260,6 +3286,11 @@ static mut LOG_ROTATED: u64 = 0;
 // contenido se copia aqui antes de tocar el disco para que
 // la escritura FAT trabaje sobre una foto estable.
 static mut LOG_PERSIST_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
+// Copia de trabajo para recuperar el registro persistido
+// (M-513, llamada 29): el archivo entero se lee y valida
+// aqui antes de copiar ningun pedazo al llamante, para
+// que una cadena invalida no entregue media constancia.
+static mut LOG_FILE_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 // Estado DHCP persistente (M-500): el Ack confirmado dentro
 // del comando `red` guarda aqui el arriendo completo y el
 // tick APIC de adquisicion; la llamada 18 selectores 4..11
@@ -4688,6 +4719,46 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             unsafe { log_persist() }
         }
+        // 29 recuperar registro persistido (M-513): ver la
+        // ABI arriba. Capacidad y desplazamiento se validan
+        // enteros antes de tocar el disco o el bufer.
+        29 => {
+            let capacidad = arg2 & 0xFFFF;
+            let desplazamiento = (arg2 >> 16) & 0xFFFF;
+            if arg1 == 0
+                || capacidad == 0
+                || capacidad > 256
+                || desplazamiento > LOG_MAX as u64
+                || arg2 >> 32 != 0
+            {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, capacidad) {
+                return (-14i64) as u64;
+            }
+            unsafe {
+                let total = fat_read_bounded(
+                    "registro disco",
+                    b"REGISTROTXT",
+                    "REGISTRO.TXT",
+                    &mut LOG_FILE_BUF,
+                );
+                if total == 0 {
+                    return 0;
+                }
+                let desde = desplazamiento as usize;
+                if desde < total {
+                    let copiar = core::cmp::min(capacidad as usize, total - desde);
+                    for i in 0..copiar {
+                        ptr::write_volatile(
+                            (arg1 + i as u64) as *mut u8,
+                            LOG_FILE_BUF[desde + i],
+                        );
+                    }
+                }
+                total as u64
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5264,6 +5335,33 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(persist_bad as i64);
     print(" (llamada 28, persistir registro en disco para el init)\n");
+    // M-513: recuperar el registro persistido desde anillo
+    // 0, como hara el init al arrancar para leer la
+    // constancia anterior: capacidad cero y desplazamiento
+    // mayor que el tope devuelven -22 sin leer el disco, y
+    // el pedazo desde el desplazamiento 0 devuelve el
+    // total exacto que la llamada 28 acaba de persistir,
+    // byte a byte igual al registro en memoria; un segundo
+    // pedazo en el desplazamiento 256 (mas alla del total
+    // corto de esta prueba) devuelve el mismo total sin
+    // copiar nada.
+    let mut recover = [0u8; 256];
+    let recover_bad_cap = syscall(29, recover.as_mut_ptr() as u64, 0);
+    let recover_bad_off = syscall(29, recover.as_mut_ptr() as u64, 256 | (4097 << 16));
+    let recover_total = syscall(29, recover.as_mut_ptr() as u64, 256);
+    let recover_copied = core::cmp::min(recover_total as usize, 256);
+    let recover_chunk_ok = recover_total == persist_len
+        && &recover[..recover_copied] == unsafe { &LOG_BUF[..recover_copied] };
+    let recover_again = syscall(29, recover.as_mut_ptr() as u64, 256 | (256 << 16));
+    print("syscall registro recuperado total bytes ");
+    print_u64(recover_total);
+    print(" primero ");
+    if recover_copied > 0 {
+        print(unsafe { core::str::from_utf8_unchecked(&recover[..1]) });
+    }
+    print(" argumento invalido devolvio ");
+    print_i64(recover_bad_cap as i64);
+    print(" (llamada 29, recuperar el registro persistido para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5429,7 +5527,12 @@ unsafe fn report_syscall() {
         && persist_len > 0
         && persist == persist_len
         && persist_again == persist_len
-        && after == before + 104
+        && recover_bad_cap as i64 == -22
+        && recover_bad_off as i64 == -22
+        && recover_total == persist_len
+        && recover_chunk_ok
+        && recover_again == persist_len
+        && after == before + 108
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5490,7 +5593,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0028",
+    "cmp rax, 0x000c0029",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6233,6 +6336,39 @@ global_asm!(
     "int 0x80",
     "cmp rax, 4096",
     "ja 3f",
+    // M-513: recuperar el registro persistido desde anillo
+    // 3, como hara el init al arrancar: capacidad cero -22
+    // y puntero al nucleo -14 sin leer el disco, y el
+    // pedazo desde el desplazamiento 0 en un bufer de 256
+    // bytes reservado en su pila devuelve el total del
+    // archivo (1..=4096 con disco, 0 honesto sin el)
+    // empezando por el '[' del prefijo fechado de la
+    // primera linea.
+    "sub rsp, 256",
+    "mov rax, 29",
+    "mov rdi, rsp",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 29",
+    "mov rdi, 0x1000",
+    "mov rsi, 256",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
+    "mov rax, 29",
+    "mov rdi, rsp",
+    "mov rsi, 256",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 9f",
+    "cmp byte ptr [rsp], 0x5b",
+    "jne 3f",
+    "9:",
+    "add rsp, 256",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -8647,6 +8783,55 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_PERSIST_OK\n");
     } else {
         print("usuario registro persistido: la llamada 28 no verifico, sin OK\n");
+    }
+    // M-513: el programa normal solo salio 42 si la
+    // llamada 29 le rechazo la capacidad cero y el
+    // puntero al nucleo y le recupero el primer pedazo
+    // del registro persistido desde anillo 3; aqui el
+    // nucleo recupera el registro rotado casi lleno por
+    // pedazos (el primero, uno del medio en el
+    // desplazamiento 1024 y la cola final) y exige el
+    // total exacto y cada pedazo byte a byte igual al
+    // registro en memoria que la llamada 28 persistio,
+    // antes del marcador.
+    let mut recover = [0u8; 256];
+    let recover_bad_cap = syscall(29, recover.as_mut_ptr() as u64, 0);
+    let recover_bad_off = syscall(29, recover.as_mut_ptr() as u64, 256 | (4097 << 16));
+    let recover_total = syscall(29, recover.as_mut_ptr() as u64, 256);
+    let recover_head_ok = &recover[..256] == unsafe { &LOG_BUF[..256] };
+    let recover_mid_total = syscall(29, recover.as_mut_ptr() as u64, 256 | (1024 << 16));
+    let recover_mid_ok = &recover[..256] == unsafe { &LOG_BUF[1024..1280] };
+    let tail_off = persist_len - 16;
+    let recover_tail_total =
+        syscall(29, recover.as_mut_ptr() as u64, 256 | (tail_off << 16));
+    let recover_tail_ok = &recover[..16]
+        == unsafe { &LOG_BUF[tail_off as usize..persist_len as usize] }
+        && recover[15] == b'\n';
+    print("usuario registro recuperado total bytes ");
+    print_u64(recover_total);
+    print(" pedazos verificados ");
+    print(if recover_head_ok && recover_mid_ok && recover_tail_ok {
+        "si"
+    } else {
+        "no"
+    });
+    print(" argumento invalido devolvio ");
+    print_i64(recover_bad_cap as i64);
+    print(" (llamada 29 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && recover_bad_cap as i64 == -22
+        && recover_bad_off as i64 == -22
+        && persist_len > 1024
+        && recover_total == persist_len
+        && recover_mid_total == persist_len
+        && recover_tail_total == persist_len
+        && recover_head_ok
+        && recover_mid_ok
+        && recover_tail_ok
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_RECOVER_OK\n");
+    } else {
+        print("usuario registro recuperado: la llamada 29 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12905,6 +13090,173 @@ unsafe fn fat_write_bounded(
     }
     blk.close();
     ok
+}
+
+// Lectura FAT acotada (M-513): el espejo de solo lectura de
+// fat_write_bounded para recuperar REGISTRO.TXT con la
+// llamada 29. Mismo cerco seguro (raiz 8.3 FAT12/16 sobre
+// virtio-blk, 512 B/sector) y validacion entera antes de
+// entregar: entrada unica, tamano 1..=4096 y cadena de
+// clusters en rango, sin repetidos ni ciclos y cerrada con
+// fin de cadena tras el ultimo cluster necesario. Si algo
+// no verifica devuelve 0 y el destino no se entrega: media
+// constancia enganaria mas que ninguna.
+unsafe fn fat_read_bounded(
+    prefijo: &str,
+    nombre11: &[u8; 11],
+    nombre: &str,
+    destino: &mut [u8; LOG_MAX],
+) -> usize {
+    let mut blk = match virtio_blk_open() {
+        Some(v) => v,
+        None => return 0,
+    };
+    print_disk_info(&blk);
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    'fatr: {
+        if !blk.read_sector(0, &mut buf) {
+            print(prefijo);
+            print(": no se pudo leer el sector 0, sin recuperar nada\n");
+            break 'fatr;
+        }
+        let bytes_sector = le16(&buf, 11) as u64;
+        let spc = buf[13] as u64;
+        let reservados = le16(&buf, 14) as u64;
+        let fats = buf[16] as u64;
+        let entradas_raiz = le16(&buf, 17) as u64;
+        let total16 = le16(&buf, 19) as u64;
+        let sectores_fat = le16(&buf, 22) as u64;
+        let total32 = le32(&buf, 32) as u64;
+        let volumen = if total16 != 0 { total16 } else { total32 };
+        if buf[510] != 0x55 || buf[511] != 0xAA || bytes_sector != 512
+            || spc == 0 || spc > 128 || !spc.is_power_of_two()
+            || reservados == 0 || fats == 0
+            || entradas_raiz == 0 || sectores_fat == 0
+            || volumen == 0 || volumen > blk.capacity
+        {
+            print(prefijo);
+            print(": volumen fuera del cerco seguro (FAT12/16, 512 B/sector), sin recuperar nada\n");
+            break 'fatr;
+        }
+        let fat_start = reservados;
+        let raiz_start = reservados + fats * sectores_fat;
+        let raiz_sectores = (entradas_raiz * 32).div_ceil(512);
+        let datos_start = raiz_start + raiz_sectores;
+        if datos_start >= volumen {
+            print(prefijo);
+            print(": la zona de datos cae fuera del volumen, sin recuperar nada\n");
+            break 'fatr;
+        }
+        let clusters = (volumen - datos_start) / spc;
+        let fat12 = clusters < 4085;
+        let eoc_min: u32 = if fat12 { 0x0FF8 } else { 0xFFF8 };
+        // Entrada unica del archivo en la raiz 8.3.
+        let mut primero: u32 = 0;
+        let mut tamano: u32 = 0;
+        let mut fin_raiz = false;
+        for s in 0..raiz_sectores {
+            if fin_raiz {
+                break;
+            }
+            if !blk.read_sector(raiz_start + s, &mut buf) {
+                print(prefijo);
+                print(": fallo leyendo la raiz, sin recuperar nada\n");
+                break 'fatr;
+            }
+            for e in 0..16usize {
+                let ent = &buf[e * 32..e * 32 + 32];
+                if ent[0] == 0x00 {
+                    fin_raiz = true;
+                    break;
+                }
+                if ent[0] == 0xE5 || ent[11] == 0x0F || ent[11] & 0x18 != 0 {
+                    continue; // borrado, LFN, etiqueta o directorio
+                }
+                if &ent[0..11] == nombre11 {
+                    if primero != 0 {
+                        print(prefijo);
+                        print(": ");
+                        print(nombre);
+                        print(" duplicado en raiz, sin recuperar nada\n");
+                        break 'fatr;
+                    }
+                    primero = le16(&buf, e * 32 + 26) as u32;
+                    tamano = le32(&buf, e * 32 + 28);
+                }
+            }
+        }
+        if primero < 2 || tamano == 0 || tamano as usize > LOG_MAX {
+            print(prefijo);
+            print(": ");
+            print(nombre);
+            print(" no encontrado o fuera del tope de 4096 bytes, sin recuperar nada\n");
+            break 'fatr;
+        }
+        // Seguir la cadena validada copiando al destino: sin
+        // repetidos (sin ciclos), en rango y con fin de
+        // cadena justo tras el ultimo cluster necesario.
+        let bytes_cluster = (spc * 512) as usize;
+        let necesarios = (tamano as usize).div_ceil(bytes_cluster);
+        let mut visitados = [0u32; 16];
+        let mut n_visitados = 0usize;
+        let mut cluster = primero;
+        let mut leidos = 0usize;
+        loop {
+            if cluster < 2 || cluster as u64 >= clusters + 2
+                || n_visitados >= 16
+                || visitados[..n_visitados].contains(&cluster)
+            {
+                print(prefijo);
+                print(": cadena de clusters invalida o con ciclo, sin recuperar nada\n");
+                break 'fatr;
+            }
+            visitados[n_visitados] = cluster;
+            n_visitados += 1;
+            let base = datos_start + (cluster as u64 - 2) * spc;
+            for sec in 0..spc {
+                if leidos >= tamano as usize {
+                    break;
+                }
+                if !blk.read_sector(base + sec, &mut buf) {
+                    print(prefijo);
+                    print(": fallo leyendo datos del archivo, sin recuperar nada\n");
+                    break 'fatr;
+                }
+                let tomar = core::cmp::min(512, tamano as usize - leidos);
+                destino[leidos..leidos + tomar].copy_from_slice(&buf[..tomar]);
+                leidos += tomar;
+            }
+            let siguiente = match fat_next(&mut blk, fat_start, cluster, fat12, &mut buf) {
+                Some(v) => v,
+                None => {
+                    print(prefijo);
+                    print(": fallo leyendo la tabla FAT, sin recuperar nada\n");
+                    break 'fatr;
+                }
+            };
+            if leidos >= tamano as usize {
+                if siguiente < eoc_min || n_visitados != necesarios {
+                    print(prefijo);
+                    print(": la cadena no cierra con fin de cadena tras el ultimo cluster, sin recuperar nada\n");
+                    break 'fatr;
+                }
+                break;
+            }
+            cluster = siguiente;
+        }
+        print(prefijo);
+        print(": ");
+        print(nombre);
+        print(" leido ");
+        print_u64(leidos as u64);
+        print(" bytes en ");
+        print_u64(n_visitados as u64);
+        print(" clusters, cadena validada\n");
+        total = leidos;
+    }
+    blk.close();
+    total
 }
 
 unsafe fn report_fat_write() {

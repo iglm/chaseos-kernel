@@ -2261,3 +2261,49 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m512-init-registro-persistido-2026-12-25.log`.
+- **Recuperación del registro persistido para el init**
+  (M-513, marcador `CHASEOS_RUST_INIT_LOG_RECOVER_OK`,
+  versión de la ventanilla `0x000C0029`): la llamada 29
+  recibe un búfer de 1 a 256 bytes y, empaquetado en el
+  mismo argumento, el desplazamiento (0 a 4096) desde el
+  que copiar; lee `REGISTRO.TXT` de la raíz FAT12/16
+  acotada sobre virtio-blk siguiendo su cadena de
+  clusters validada entera antes de entregar (en rango,
+  sin repetidos ni ciclos, tamaño 1 a 4096 y fin de
+  cadena tras el último cluster necesario), copia el
+  pedazo pedido y devuelve el tamaño total del archivo,
+  así que el init recupera la constancia del arranque
+  anterior por pedazos acotados antes de anexar la suya.
+  Capacidad o desplazamiento fuera de rango devuelve -22
+  y un búfer fuera del rango del proceso -14, sin leer
+  el disco; sin disco, sin archivo o con cadena inválida
+  devuelve 0 honesto sin copiar un byte, porque media
+  constancia engañaría más que ninguna. En QEMU: anillo
+  0 recuperó los 62 bytes recién persistidos
+  (`syscall registro recuperado total bytes 62 primero
+  [ argumento invalido devolvio -22`), el programa de
+  anillo 3 rechazó capacidad cero y puntero al núcleo y
+  recuperó el primer pedazo antes de salir 42, y la
+  repetición del núcleo recuperó el registro rotado de
+  4030 bytes por pedazos (el primero, uno del medio en
+  el desplazamiento 1024 y la cola final) byte a byte
+  iguales al registro en memoria (`usuario registro
+  recuperado total bytes 4030 pedazos verificados si
+  argumento invalido devolvio -22`), con la cadena de 4
+  clusters validada en cada lectura. La primera
+  regresión falló porque el programa de anillo 3 usaba
+  como búfer la pila ya liberada tras el intercambio TCP
+  y el búfer cruzaba el fin de su rango; se reservaron
+  256 bytes en la pila y la segunda regresión cerró en
+  verde. `chase-init-go` documenta el contrato (`go vet`
+  y `go test` verdes). Suite: 109 marcadores derivados,
+  108 exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 988 ticks/s, EFI 657920 bytes.
+  Límites honestos: solo raíz 8.3 FAT12/16 sobre
+  virtio-blk (NVMe/AHCI siguen de solo lectura), sin
+  fsck, el contenido se entrega tal cual e
+  interpretarlo es del init, el binario Go todavía no
+  corre encima (sin ELF ni relocalización), sin hubs,
+  sin WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m513-init-registro-recuperado-2026-12-25.log`.
