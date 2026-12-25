@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0027 (etapa 12, revision 39:
-//     M-511 con temporizador automatico de renovacion DHCP).
+//   3 version: devuelve 0x000C0028 (etapa 12, revision 40:
+//     M-512 con persistencia del registro en disco FAT).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3000,9 +3000,10 @@ unsafe fn idt_init() {
 //     lineas completas mas viejas hasta que quepa, nunca una
 //     linea cortada a medias, y cuenta las descartadas; solo
 //     una linea mayor que todo el bufer devolveria -28 (no
-//     ocurre con el tope de 128). Todavia no hay disco,
-//     limite declarado. Es donde el init deja constancia
-//     antes de tener archivo escribible propio.
+//     ocurre con el tope de 128). En memoria hasta que el
+//     init lo persiste en disco con la llamada 28 (M-512).
+//     Es donde el init deja constancia antes de tener
+//     archivo escribible propio.
 //  17 leer registro (M-495): rdi = bufer, rsi = capacidad
 //     (1..=256); copia los bytes mas recientes del registro
 //     fechado (la cola final, hasta la capacidad) y devuelve
@@ -3216,6 +3217,27 @@ unsafe fn idt_init() {
 //     desarma. Limite declarado: el disparo ocurre en el
 //     reposo de la terminal, no en una IRQ: un comando
 //     largo lo retrasa hasta volver al prompt.
+//  28 persistir registro en disco (M-512): sin argumentos
+//     (rdi y rsi deben ser 0; otro valor devuelve -22 sin
+//     tocar el disco). Escribe el registro fechado entero
+//     (hasta 4096 bytes) en REGISTRO.TXT de la raiz del
+//     volumen FAT12/16 acotado sobre virtio-blk, con el
+//     diario copia-al-escribir de la escritura FAT
+//     (datos en clusters libres nuevos, cadena en todas
+//     las copias de la FAT, compromiso en el directorio,
+//     liberacion de la cadena vieja y relectura final
+//     byte a byte): antes del compromiso el REGISTRO.TXT
+//     anterior sigue intacto. Devuelve los bytes
+//     persistidos y verificados, o 0 honesto si no hay
+//     disco virtio-blk, el volumen cae fuera del cerco
+//     seguro o el registro esta vacio: nunca se finge una
+//     persistencia. Es como la constancia del init
+//     sobrevive al reinicio sin depender de la terminal.
+//     Limites declarados: solo raiz 8.3 FAT12/16 sobre
+//     virtio-blk (NVMe/AHCI siguen de solo lectura), sin
+//     diario en disco ni fsck, y sin VIRTIO_BLK_F_FLUSH
+//     el orden es sincrono pero la durabilidad fisica
+//     tras un corte no se promete.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3224,7 +3246,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0027;
+const SYSCALL_VERSION: u64 = 0x000C_0028;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3234,6 +3256,10 @@ static mut LOG_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 static mut LOG_LEN: usize = 0;
 static mut LOG_LINES: u64 = 0;
 static mut LOG_ROTATED: u64 = 0;
+// Copia de trabajo para persistir el registro (M-512): el
+// contenido se copia aqui antes de tocar el disco para que
+// la escritura FAT trabaje sobre una foto estable.
+static mut LOG_PERSIST_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 // Estado DHCP persistente (M-500): el Ack confirmado dentro
 // del comando `red` guarda aqui el arriendo completo y el
 // tick APIC de adquisicion; la llamada 18 selectores 4..11
@@ -3760,6 +3786,24 @@ unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
 // arriendo confirmado, o 0 si nunca hubo Ack o ya vencio
 // segun los ticks APIC (1000 Hz) desde la adquisicion. Un
 // arriendo vencido no se entrega como vivo.
+// Persiste el registro fechado en REGISTRO.TXT (M-512,
+// llamada 28): foto estable del bufer y escritura FAT
+// acotada con diario copia-al-escribir y relectura final.
+// Devuelve los bytes persistidos y verificados, o 0 honesto
+// sin disco, fuera del cerco o con el registro vacio.
+unsafe fn log_persist() -> u64 {
+    if LOG_LEN == 0 {
+        return 0;
+    }
+    LOG_PERSIST_BUF[..LOG_LEN].copy_from_slice(&LOG_BUF[..LOG_LEN]);
+    let n = LOG_LEN;
+    if fat_write_bounded("registro disco", b"REGISTROTXT", "REGISTRO.TXT", &LOG_PERSIST_BUF[..n]) {
+        n as u64
+    } else {
+        0
+    }
+}
+
 unsafe fn dhcp_lease_remaining_secs() -> u64 {
     if !DHCP_LEASE_VALID || DHCP_LEASE_SECS == 0 {
         return 0;
@@ -4635,6 +4679,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         }
+        // 28 persistir registro en disco (M-512): ver la ABI
+        // arriba. Argumento distinto de cero devuelve -22
+        // sin tocar el disco.
+        28 => {
+            if arg1 != 0 || arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            unsafe { log_persist() }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5193,6 +5246,24 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(auto_bad as i64);
     print(" (llamada 27, temporizador automatico de renovacion DHCP para el init)\n");
+    // M-512: persistir el registro en disco desde anillo 0:
+    // argumento invalido -22 sin tocar el disco y dos
+    // persistencias seguidas devolviendo los bytes exactos
+    // del registro (la segunda reescribe REGISTRO.TXT
+    // liberando la cadena anterior). Sin disco devolveria
+    // 0 honesto y la condicion de abajo lo declararia sin
+    // OK, igual que la escritura FAT de la prueba.
+    let persist_bad = syscall(28, 1, 0);
+    let persist_len = unsafe { LOG_LEN } as u64;
+    let persist = syscall(28, 0, 0);
+    let persist_again = syscall(28, 0, 0);
+    print("syscall registro persistido bytes ");
+    print_u64(persist);
+    print(" segunda ");
+    print_u64(persist_again);
+    print(" argumento invalido devolvio ");
+    print_i64(persist_bad as i64);
+    print(" (llamada 28, persistir registro en disco para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5354,7 +5425,11 @@ unsafe fn report_syscall() {
                 && auto_due_in == 0
                 && auto_arm_final == 0
                 && auto_final_armed == 0))
-        && after == before + 101
+        && persist_bad as i64 == -22
+        && persist_len > 0
+        && persist == persist_len
+        && persist_again == persist_len
+        && after == before + 104
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5415,7 +5490,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0027",
+    "cmp rax, 0x000c0028",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6140,6 +6215,23 @@ global_asm!(
     "xor rsi, rsi",
     "int 0x80",
     "cmp rax, 1000000",
+    "ja 3f",
+    // M-512: persistir el registro en disco desde anillo
+    // 3, como hara el init al cerrar: argumento invalido
+    // -22 sin tocar el disco y persistencia devolviendo
+    // los bytes guardados (1..=4096 con disco, 0 honesto
+    // sin el; un negativo se veria enorme sin signo).
+    "mov rax, 28",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 28",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
     "ja 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -8525,6 +8617,36 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK\n");
     } else {
         print("usuario dhcp temporizador: la llamada 27 no verifico, sin OK\n");
+    }
+    // M-512: el programa normal solo salio 42 si la
+    // llamada 28 le rechazo el argumento invalido y le
+    // persistio el registro desde anillo 3 (o 0 honesto
+    // sin disco); aqui el nucleo repite la persistencia
+    // con el registro ya rotado y casi lleno (mas de
+    // 1024 bytes: cadena de varios clusters en el disco
+    // de prueba de cluster 1024) y exige los bytes
+    // exactos dos veces, la segunda reescribiendo y
+    // liberando la cadena anterior, antes del marcador.
+    let persist_bad = syscall(28, 0, 1);
+    let persist_len = unsafe { LOG_LEN } as u64;
+    let persist = syscall(28, 0, 0);
+    let persist_again = syscall(28, 0, 0);
+    print("usuario registro persistido bytes ");
+    print_u64(persist);
+    print(" segunda ");
+    print_u64(persist_again);
+    print(" argumento invalido devolvio ");
+    print_i64(persist_bad as i64);
+    print(" (llamada 28 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && persist_bad as i64 == -22
+        && persist_len > 1024
+        && persist == persist_len
+        && persist_again == persist_len
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_PERSIST_OK\n");
+    } else {
+        print("usuario registro persistido: la llamada 28 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12274,28 +12396,30 @@ unsafe fn report_fat() {
 
 // ---------------- FAT12/16 escritura acotada (M-442) ----------------
 // Primera escritura FAT, deliberadamente minima y segura:
-// un solo archivo fijo PRUEBA.TXT en la raiz, contenido fijo
-// menor que un cluster, un solo cluster, sin LFN, sin
-// subdirectorios, sin borrar ni truncar por API y con
+// un solo archivo en la raiz 8.3 (PRUEBA.TXT de la prueba
+// y, desde M-512, REGISTRO.TXT con el registro fechado de
+// hasta 4096 bytes en cadena de varios clusters), sin LFN,
+// sin subdirectorios, sin borrar ni truncar por API y con
 // sectores por cluster <= 8 y 1 o 2 copias de la FAT.
 // Diario simple por copia-al-escribir (el directorio es el
 // punto de compromiso):
-//   1. datos completos (cluster con ceros de relleno) en un
-//      cluster LIBRE nuevo + flush + relectura de control;
-//   2. entrada EOC en TODAS las copias de la FAT + flush +
-//      relectura de cada copia;
+//   1. datos completos (relleno a ceros del ultimo cluster)
+//      en clusters LIBRES nuevos + flush + relectura;
+//   2. cadena completa (siguiente o EOC) en TODAS las
+//      copias de la FAT + flush + relectura de cada copia;
 //   3. entrada de directorio raiz apuntando al cluster nuevo
 //      + flush (compromiso: antes de aqui el archivo viejo
 //      sigue intacto; el cluster nuevo es solo un huerfano);
-//   4. liberar el cluster viejo (si habia) en todas las FAT
-//      + flush (un corte antes solo filtra un cluster);
+//   4. liberar la cadena vieja (si habia) en todas las FAT
+//      + flush (un corte antes solo filtra clusters);
 //   5. verificacion final releyendo directorio, FAT y datos
 //      y comprobando que HOLA.TXT sigue como estaba.
 // Limites honestos: no hay diario en disco ni recuperacion
 // tras corte (un corte en mitad de la escritura del sector
 // de directorio puede danar ese sector: la atomicidad de un
 // sector no la garantiza virtio), no hay fsck, el contenido
-// y el nombre son fijos en esta etapa y sin VIRTIO_BLK_F_FLUSH
+// va acotado a 4096 bytes y 8 clusters, la cadena vieja a
+// 16 clusters sin ciclos, y sin VIRTIO_BLK_F_FLUSH
 // el orden es sincrono pero la durabilidad fisica no se
 // promete. Solo hay CHASEOS_RUST_FAT_WRITE_OK si la
 // relectura final verifica byte a byte.
@@ -12355,19 +12479,23 @@ unsafe fn fat_set(
     }
 }
 
-unsafe fn report_fat_write() {
+unsafe fn fat_write_bounded(
+    prefijo: &str,
+    nombre11: &[u8; 11],
+    nombre: &str,
+    contenido: &[u8],
+) -> bool {
     let mut blk = match virtio_blk_open() {
         Some(v) => v,
-        None => return,
+        None => return false,
     };
     print_disk_info(&blk);
-    let contenido: &[u8] =
-        b"CHASEOS-FAT-WRITE-M442 diario: datos, FAT, directorio; relectura verificada.\n";
     let mut buf = [0u8; 512];
     let mut ok = false;
     'fatw: {
         if !blk.read_sector(0, &mut buf) {
-            print("fatw: no se pudo leer el sector 0, sin escribir nada\n");
+            print(prefijo);
+            print(": no se pudo leer el sector 0, sin escribir nada\n");
             break 'fatw;
         }
         let bytes_sector = le16(&buf, 11) as u64;
@@ -12385,9 +12513,10 @@ unsafe fn report_fat_write() {
             || reservados == 0 || fats == 0 || fats > 2
             || entradas_raiz == 0 || sectores_fat == 0
             || total == 0 || total > blk.capacity
-            || contenido.len() as u64 > spc * 512
+            || contenido.is_empty() || contenido.len() > 4096
         {
-            print("fatw: volumen fuera del cerco seguro (FAT12/16, 512 B/sector, cluster <= 4 KiB, 1-2 FAT), sin escribir nada\n");
+            print(prefijo);
+            print(": volumen fuera del cerco seguro (FAT12/16, 512 B/sector, cluster <= 4 KiB, 1-2 FAT, contenido 1..=4096), sin escribir nada\n");
             break 'fatw;
         }
         let fat_start = reservados;
@@ -12395,24 +12524,36 @@ unsafe fn report_fat_write() {
         let raiz_sectores = (entradas_raiz * 32).div_ceil(512);
         let datos_start = raiz_start + raiz_sectores;
         if datos_start >= total {
-            print("fatw: la zona de datos cae fuera del volumen, sin escribir nada\n");
+            print(prefijo);
+            print(": la zona de datos cae fuera del volumen, sin escribir nada\n");
             break 'fatw;
         }
         let clusters = (total - datos_start) / spc;
         let fat12 = clusters < 4085;
         let eoc: u32 = if fat12 { 0x0FFF } else { 0xFFFF };
-        print("fatw: escritura acotada fat");
+        let eoc_min: u32 = if fat12 { 0x0FF8 } else { 0xFFF8 };
+        let bytes_cluster = (spc * 512) as usize;
+        let necesarios = contenido.len().div_ceil(bytes_cluster);
+        if necesarios > 8 {
+            print(prefijo);
+            print(": el contenido pide mas de 8 clusters, fuera del cerco, sin escribir nada\n");
+            break 'fatw;
+        }
+        print(prefijo);
+        print(": escritura acotada fat");
         print(if fat12 { "12" } else { "16" });
-        print(" PRUEBA.TXT ");
+        print(" ");
+        print(nombre);
+        print(" ");
         print_u64(contenido.len() as u64);
         print(" bytes, copias FAT ");
         print_u64(fats);
         print(", flush virtio ");
         print(if blk.flush_ok { "si" } else { "no (orden sincrono, durabilidad no prometida)" });
         print("\n");
-        // Explorar la raiz: PRUEBA.TXT previo, hueco libre y
+        // Explorar la raiz: archivo previo, hueco libre y
         // testigo HOLA.TXT (no debe cambiar).
-        let mut viejo_cluster: u32 = 0;
+        let mut viejo_primero: u32 = 0;
         let mut hueco: Option<(u64, usize)> = None;
         let mut hola_ok = false;
         let mut fin_raiz = false;
@@ -12421,7 +12562,8 @@ unsafe fn report_fat_write() {
                 break;
             }
             if !blk.read_sector(raiz_start + s, &mut buf) {
-                print("fatw: fallo leyendo la raiz, sin escribir nada\n");
+                print(prefijo);
+                print(": fallo leyendo la raiz, sin escribir nada\n");
                 break 'fatw;
             }
             for e in 0..16usize {
@@ -12442,12 +12584,15 @@ unsafe fn report_fat_write() {
                 if ent[11] == 0x0F || ent[11] & 0x18 != 0 {
                     continue; // LFN, etiqueta o directorio
                 }
-                if &ent[0..11] == b"PRUEBA  TXT" {
-                    if viejo_cluster != 0 {
-                        print("fatw: PRUEBA.TXT duplicado en raiz, sin escribir nada\n");
+                if &ent[0..11] == nombre11 {
+                    if viejo_primero != 0 {
+                        print(prefijo);
+                        print(": ");
+                        print(nombre);
+                        print(" duplicado en raiz, sin escribir nada\n");
                         break 'fatw;
                     }
-                    viejo_cluster = le16(&buf, e * 32 + 26) as u32;
+                    viejo_primero = le16(&buf, e * 32 + 26) as u32;
                     hueco = Some((raiz_start + s, e));
                 }
                 if &ent[0..11] == b"HOLA    TXT"
@@ -12461,129 +12606,196 @@ unsafe fn report_fat_write() {
         let (dir_sector, dir_slot) = match hueco {
             Some(v) => v,
             None => {
-                print("fatw: raiz llena, sin escribir nada\n");
+                print(prefijo);
+                print(": raiz llena, sin escribir nada\n");
                 break 'fatw;
             }
         };
-        // El archivo viejo, si existe, debe ser de un cluster
-        // con fin de cadena: otra forma queda fuera del cerco.
-        if viejo_cluster != 0 {
-            if viejo_cluster < 2 || viejo_cluster as u64 >= clusters + 2 {
-                print("fatw: cluster viejo invalido, sin escribir nada\n");
-                break 'fatw;
-            }
-            match fat_next(&mut blk, fat_start, viejo_cluster, fat12, &mut buf) {
-                Some(v) if v >= if fat12 { 0x0FF8 } else { 0xFFF8 } => {}
-                _ => {
-                    print("fatw: PRUEBA.TXT viejo no es de un cluster, sin escribir nada\n");
+        // La cadena vieja, si existe, debe ser sana: clusters
+        // en rango, sin repetidos (sin ciclos), a lo sumo 16
+        // y cerrada con fin de cadena; otra forma queda
+        // fuera del cerco y no se escribe nada.
+        let mut viejos = [0u32; 16];
+        let mut n_viejos = 0usize;
+        if viejo_primero != 0 {
+            let mut c = viejo_primero;
+            loop {
+                if c < 2 || c as u64 >= clusters + 2 || n_viejos >= 16
+                    || viejos[..n_viejos].contains(&c)
+                {
+                    print(prefijo);
+                    print(": cadena vieja invalida o con ciclo, sin escribir nada\n");
                     break 'fatw;
+                }
+                viejos[n_viejos] = c;
+                n_viejos += 1;
+                match fat_next(&mut blk, fat_start, c, fat12, &mut buf) {
+                    Some(v) if v >= eoc_min => break,
+                    Some(v) => c = v,
+                    None => {
+                        print(prefijo);
+                        print(": fallo leyendo la cadena vieja, sin escribir nada\n");
+                        break 'fatw;
+                    }
                 }
             }
         }
-        // Primer cluster libre (nunca el viejo: copia-al-escribir).
-        let mut nuevo: u32 = 0;
+        // Clusters libres nuevos (nunca de la cadena vieja:
+        // copia-al-escribir, el archivo anterior sobrevive
+        // hasta el compromiso en el directorio).
+        let mut nuevos = [0u32; 8];
+        let mut n_nuevos = 0usize;
         let mut c: u32 = 2;
-        while (c as u64) < clusters + 2 {
+        while n_nuevos < necesarios && (c as u64) < clusters + 2 {
+            if viejos[..n_viejos].contains(&c) {
+                c += 1;
+                continue;
+            }
             match fat_next(&mut blk, fat_start, c, fat12, &mut buf) {
                 Some(0) => {
-                    nuevo = c;
-                    break;
+                    nuevos[n_nuevos] = c;
+                    n_nuevos += 1;
+                    c += 1;
                 }
                 Some(_) => c += 1,
                 None => {
-                    print("fatw: fallo leyendo la FAT buscando hueco, sin escribir nada\n");
+                    print(prefijo);
+                    print(": fallo leyendo la FAT buscando hueco, sin escribir nada\n");
                     break 'fatw;
                 }
             }
         }
-        if nuevo == 0 {
-            print("fatw: sin clusters libres, sin escribir nada\n");
+        if n_nuevos < necesarios {
+            print(prefijo);
+            print(": sin clusters libres suficientes, sin escribir nada\n");
             break 'fatw;
         }
-        print("fatw: diario datos->FAT->directorio, cluster nuevo ");
-        print_u64(nuevo as u64);
+        print(prefijo);
+        print(": diario datos->FAT->directorio, cluster nuevo ");
+        print_u64(nuevos[0] as u64);
         print(", cluster viejo ");
-        print_u64(viejo_cluster as u64);
+        print_u64(viejo_primero as u64);
+        print(", clusters ");
+        print_u64(necesarios as u64);
         print("\n");
-        // Fase 1: datos en el cluster nuevo, relleno a ceros.
-        let base = datos_start + (nuevo as u64 - 2) * spc;
-        for s in 0..spc {
-            let mut datos = [0u8; 512];
-            if s == 0 {
-                datos[..contenido.len()].copy_from_slice(contenido);
-            }
-            if !blk.write_sector(base + s, &datos) {
-                print("fatw: fallo escribiendo datos (directorio intacto), sin OK\n");
-                break 'fatw;
+        // Fase 1: datos en los clusters nuevos, relleno a
+        // ceros del ultimo, y relectura sector a sector.
+        for (i, &cl) in nuevos[..necesarios].iter().enumerate() {
+            let base = datos_start + (cl as u64 - 2) * spc;
+            for sec in 0..spc {
+                let mut datos = [0u8; 512];
+                let off = i * bytes_cluster + (sec as usize) * 512;
+                if off < contenido.len() {
+                    let n = core::cmp::min(512, contenido.len() - off);
+                    datos[..n].copy_from_slice(&contenido[off..off + n]);
+                }
+                if !blk.write_sector(base + sec, &datos) {
+                    print(prefijo);
+                    print(": fallo escribiendo datos (directorio intacto), sin OK\n");
+                    break 'fatw;
+                }
             }
         }
         let flush1 = blk.flush();
-        if !blk.read_sector(base, &mut buf)
-            || &buf[..contenido.len()] != contenido
-            || buf[contenido.len()..].iter().any(|&b| b != 0)
-        {
-            print("fatw: relectura de datos no verifico (directorio intacto), sin OK\n");
-            break 'fatw;
+        for (i, &cl) in nuevos[..necesarios].iter().enumerate() {
+            let base = datos_start + (cl as u64 - 2) * spc;
+            for sec in 0..spc {
+                if !blk.read_sector(base + sec, &mut buf) {
+                    print(prefijo);
+                    print(": relectura de datos no verifico (directorio intacto), sin OK\n");
+                    break 'fatw;
+                }
+                let off = i * bytes_cluster + (sec as usize) * 512;
+                for j in 0..512usize {
+                    let esperado = if off + j < contenido.len() {
+                        contenido[off + j]
+                    } else {
+                        0
+                    };
+                    if buf[j] != esperado {
+                        print(prefijo);
+                        print(": relectura de datos no verifico (directorio intacto), sin OK\n");
+                        break 'fatw;
+                    }
+                }
+            }
         }
-        print("fatw: fase 1 datos escritos y releidos, flush ");
+        print(prefijo);
+        print(": fase 1 datos escritos y releidos, flush ");
         print(if flush1 { "ok" } else { "no disponible" });
         print("\n");
-        // Fase 2: EOC en todas las copias de la FAT.
+        // Fase 2: cadena completa en todas las copias FAT.
         for f in 0..fats {
-            if !fat_set(&mut blk, fat_start + f * sectores_fat, nuevo, eoc, fat12, &mut buf) {
-                print("fatw: fallo escribiendo la FAT (directorio intacto), sin OK\n");
-                break 'fatw;
+            for i in 0..necesarios {
+                let valor = if i + 1 < necesarios { nuevos[i + 1] } else { eoc };
+                if !fat_set(&mut blk, fat_start + f * sectores_fat, nuevos[i], valor, fat12, &mut buf) {
+                    print(prefijo);
+                    print(": fallo escribiendo la FAT (directorio intacto), sin OK\n");
+                    break 'fatw;
+                }
             }
         }
         let flush2 = blk.flush();
         for f in 0..fats {
-            match fat_next(&mut blk, fat_start + f * sectores_fat, nuevo, fat12, &mut buf) {
-                Some(v) if v == eoc => {}
-                _ => {
-                    print("fatw: relectura de la FAT no verifico (directorio intacto), sin OK\n");
-                    break 'fatw;
+            for i in 0..necesarios {
+                let valor = if i + 1 < necesarios { nuevos[i + 1] } else { eoc };
+                match fat_next(&mut blk, fat_start + f * sectores_fat, nuevos[i], fat12, &mut buf) {
+                    Some(v) if v == valor => {}
+                    _ => {
+                        print(prefijo);
+                        print(": relectura de la FAT no verifico (directorio intacto), sin OK\n");
+                        break 'fatw;
+                    }
                 }
             }
         }
-        print("fatw: fase 2 FAT marcadas y releidas, flush ");
+        print(prefijo);
+        print(": fase 2 FAT marcadas y releidas, flush ");
         print(if flush2 { "ok" } else { "no disponible" });
         print("\n");
         // Fase 3: compromiso en el directorio raiz.
         if !blk.read_sector(dir_sector, &mut buf) {
-            print("fatw: fallo releyendo el sector de directorio, sin OK\n");
+            print(prefijo);
+            print(": fallo releyendo el sector de directorio, sin OK\n");
             break 'fatw;
         }
         let e = dir_slot * 32;
         for i in 0..32 {
             buf[e + i] = 0;
         }
-        buf[e..e + 11].copy_from_slice(b"PRUEBA  TXT");
+        buf[e..e + 11].copy_from_slice(nombre11);
         buf[e + 11] = 0x20; // archivo
         // Fecha DOS fija 2026-12-24, hora 0: determinista.
         let fecha: u16 = ((2026 - 1980) << 9) | (12 << 5) | 24;
         buf[e + 16..e + 18].copy_from_slice(&fecha.to_le_bytes());
         buf[e + 18..e + 20].copy_from_slice(&fecha.to_le_bytes());
         buf[e + 24..e + 26].copy_from_slice(&fecha.to_le_bytes());
-        buf[e + 26..e + 28].copy_from_slice(&(nuevo as u16).to_le_bytes());
+        buf[e + 26..e + 28].copy_from_slice(&(nuevos[0] as u16).to_le_bytes());
         buf[e + 28..e + 32].copy_from_slice(&(contenido.len() as u32).to_le_bytes());
         if !blk.write_sector(dir_sector, &buf) {
-            print("fatw: fallo escribiendo el directorio, sin OK\n");
+            print(prefijo);
+            print(": fallo escribiendo el directorio, sin OK\n");
             break 'fatw;
         }
         let flush3 = blk.flush();
-        print("fatw: fase 3 directorio comprometido, flush ");
+        print(prefijo);
+        print(": fase 3 directorio comprometido, flush ");
         print(if flush3 { "ok" } else { "no disponible" });
         print("\n");
-        // Fase 4: liberar el cluster viejo (solo filtra si falla).
-        if viejo_cluster != 0 && viejo_cluster != nuevo {
+        // Fase 4: liberar la cadena vieja (solo filtra si falla).
+        if n_viejos > 0 {
             for f in 0..fats {
-                if !fat_set(&mut blk, fat_start + f * sectores_fat, viejo_cluster, 0, fat12, &mut buf) {
-                    print("fatw: fallo liberando el cluster viejo (archivo nuevo ya valido), sin OK\n");
-                    break 'fatw;
+                for &cl in &viejos[..n_viejos] {
+                    if !fat_set(&mut blk, fat_start + f * sectores_fat, cl, 0, fat12, &mut buf) {
+                        print(prefijo);
+                        print(": fallo liberando la cadena vieja (archivo nuevo ya valido), sin OK\n");
+                        break 'fatw;
+                    }
                 }
             }
             let _ = blk.flush();
-            print("fatw: fase 4 cluster viejo liberado\n");
+            print(prefijo);
+            print(": fase 4 cluster viejo liberado\n");
         }
         // Fase 5: verificacion final releyendo todo desde disco.
         let mut ver_cluster: u32 = 0;
@@ -12603,7 +12815,7 @@ unsafe fn report_fat_write() {
                 if ent[0] == 0xE5 || ent[11] == 0x0F {
                     continue;
                 }
-                if &ent[0..11] == b"PRUEBA  TXT" {
+                if &ent[0..11] == nombre11 {
                     ver_cluster = le16(&buf, e2 * 32 + 26) as u32;
                     ver_size = le32(&buf, e2 * 32 + 28);
                 }
@@ -12617,28 +12829,68 @@ unsafe fn report_fat_write() {
         }
         let mut fat_ok = true;
         for f in 0..fats {
-            match fat_next(&mut blk, fat_start + f * sectores_fat, nuevo, fat12, &mut buf) {
-                Some(v) if v == eoc => {}
-                _ => fat_ok = false,
+            for i in 0..necesarios {
+                let valor = if i + 1 < necesarios { nuevos[i + 1] } else { eoc };
+                match fat_next(&mut blk, fat_start + f * sectores_fat, nuevos[i], fat12, &mut buf) {
+                    Some(v) if v == valor => {}
+                    _ => fat_ok = false,
+                }
             }
-            if viejo_cluster != 0 && viejo_cluster != nuevo {
-                match fat_next(&mut blk, fat_start + f * sectores_fat, viejo_cluster, fat12, &mut buf) {
+            for &cl in &viejos[..n_viejos] {
+                match fat_next(&mut blk, fat_start + f * sectores_fat, cl, fat12, &mut buf) {
                     Some(0) => {}
                     _ => fat_ok = false,
                 }
             }
         }
-        let datos_ok = blk.read_sector(base, &mut buf)
-            && &buf[..contenido.len()] == contenido
-            && buf[contenido.len()..].iter().all(|&b| b == 0);
-        ok = ver_cluster == nuevo
+        // Datos releidos siguiendo la cadena desde el primer
+        // cluster que declara el directorio, no de memoria.
+        let mut datos_ok = ver_cluster == nuevos[0];
+        let mut cl = ver_cluster;
+        let mut leidos = 0usize;
+        let mut pasos = 0usize;
+        while datos_ok && leidos < contenido.len() {
+            if cl < 2 || cl as u64 >= clusters + 2 || pasos >= necesarios {
+                datos_ok = false;
+                break;
+            }
+            let base = datos_start + (cl as u64 - 2) * spc;
+            for sec in 0..spc {
+                if !blk.read_sector(base + sec, &mut buf) {
+                    datos_ok = false;
+                    break;
+                }
+                let off = pasos * bytes_cluster + (sec as usize) * 512;
+                for j in 0..512usize {
+                    let esperado = if off + j < contenido.len() {
+                        contenido[off + j]
+                    } else {
+                        0
+                    };
+                    if buf[j] != esperado {
+                        datos_ok = false;
+                    }
+                }
+            }
+            leidos += bytes_cluster;
+            pasos += 1;
+            if leidos < contenido.len() {
+                match fat_next(&mut blk, fat_start, cl, fat12, &mut buf) {
+                    Some(v) => cl = v,
+                    None => datos_ok = false,
+                }
+            }
+        }
+        ok = ver_cluster == nuevos[0]
             && ver_size as usize == contenido.len()
             && fat_ok
             && datos_ok
             && ver_hola
             && hola_ok;
-        print("fatw: PRUEBA.TXT ");
-        print(if viejo_cluster == 0 { "creado" } else { "reescrito" });
+        print(prefijo);
+        print(": ");
+        print(nombre);
+        print(if viejo_primero == 0 { " creado" } else { " reescrito" });
         print(" cluster ");
         print_u64(ver_cluster as u64);
         print(" bytes ");
@@ -12647,11 +12899,18 @@ unsafe fn report_fat_write() {
         print(if ver_hola { "si" } else { "no" });
         print("\n");
         if !ok {
-            print("fatw: la verificacion final no paso, sin OK\n");
+            print(prefijo);
+            print(": la verificacion final no paso, sin OK\n");
         }
     }
     blk.close();
-    if ok {
+    ok
+}
+
+unsafe fn report_fat_write() {
+    let contenido: &[u8] =
+        b"CHASEOS-FAT-WRITE-M442 diario: datos, FAT, directorio; relectura verificada.\n";
+    if fat_write_bounded("fatw", b"PRUEBA  TXT", "PRUEBA.TXT", contenido) {
         serial_write("CHASEOS_RUST_FAT_WRITE_OK\n");
     }
 }

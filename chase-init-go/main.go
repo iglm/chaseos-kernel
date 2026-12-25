@@ -193,6 +193,23 @@
 // CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK, con el disparo
 // real probado encogiendo el arriendo guardado para
 // simular la llegada del T1.
+// Contrato de persistencia del registro (M-512): la
+// llamada 28 sin argumentos (rdi y rsi en 0; otro valor
+// devuelve -22 sin tocar el disco) escribe el registro
+// fechado entero (hasta 4096 bytes) en REGISTRO.TXT de
+// la raiz FAT12/16 acotada sobre virtio-blk, con diario
+// copia-al-escribir (datos en clusters libres nuevos,
+// cadena en todas las copias de la FAT, compromiso en el
+// directorio, liberacion de la cadena vieja y relectura
+// final byte a byte) y devuelve los bytes persistidos y
+// verificados, o 0 honesto sin disco, fuera del cerco o
+// con el registro vacio. Asi la constancia del init
+// sobrevive al reinicio. Limites: solo raiz 8.3
+// FAT12/16 sobre virtio-blk (NVMe/AHCI de solo lectura),
+// sin diario en disco ni fsck. Verificado desde anillo
+// 3 con CHASEOS_RUST_INIT_LOG_PERSIST_OK, con el
+// registro rotado casi lleno en cadena de varios
+// clusters y reescritura liberando la cadena anterior.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

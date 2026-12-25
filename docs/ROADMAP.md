@@ -1146,6 +1146,37 @@ aplique, prueba en hardware real declarada como tal.
    acotado; WiFi chip por chip sigue esperando hardware
    real.
 
+6au. ✅ M-512 persistencia del registro en disco
+   (2026-12-25): la llamada 28 sin argumentos escribe el
+   registro fechado entero (hasta 4096 bytes) en
+   REGISTRO.TXT de la raiz FAT12/16 acotada sobre
+   virtio-blk y devuelve los bytes persistidos y
+   verificados; argumento invalido -22 sin tocar el
+   disco, 0 honesto sin disco/fuera del cerco/vacio. La
+   escritura FAT acotada se generalizo a nombre y
+   contenido variables en cadena de hasta 8 clusters
+   con el mismo diario copia-al-escribir y cadena vieja
+   validada sin ciclos. Version de la ventanilla
+   `0x000C0028`. En QEMU anillo 0 persistio 62 bytes dos
+   veces, anillo 3 persistio desde su programa y la
+   repeticion del nucleo persistio el registro rotado
+   de 4030 bytes dos veces en 4 clusters; el anfitrion
+   verifico REGISTRO.TXT en cadena [4, 14, 19, 20] sobre
+   la imagen con ambas FAT coherentes. Marcador
+   `CHASEOS_RUST_INIT_LOG_PERSIST_OK`. Suite: 108
+   derivados, 107 exigibles, 1 exento ath9k, 1003
+   ticks/s, EFI 654336 bytes. Limites: solo raiz 8.3
+   FAT12/16 sobre virtio-blk (NVMe/AHCI solo lectura),
+   sin diario en disco ni fsck, el binario Go aun no
+   corre encima (sin ELF ni relocalizacion), sin hubs,
+   sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m512-init-registro-persistido-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para
+   este espacio de usuario (ELF/relocalizacion o formato
+   CHX ampliado) o leer REGISTRO.TXT al arrancar para
+   recuperar la constancia anterior; WiFi chip por chip
+   sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

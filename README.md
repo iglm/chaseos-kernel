@@ -2218,3 +2218,46 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m511-init-dhcp-temporizador-2026-12-25.log`.
+- **Persistencia del registro fechado en disco para el
+  init** (M-512, marcador
+  `CHASEOS_RUST_INIT_LOG_PERSIST_OK`, versión de la
+  ventanilla `0x000C0028`): la llamada 28 sin argumentos
+  escribe el registro fechado entero (hasta 4096 bytes)
+  en `REGISTRO.TXT` de la raíz FAT12/16 acotada sobre
+  virtio-blk y devuelve los bytes persistidos y
+  verificados; argumento distinto de cero devuelve -22
+  sin tocar el disco y sin disco, fuera del cerco o con
+  el registro vacío devuelve 0 honesto. La escritura FAT
+  acotada se generalizó de un archivo fijo de un cluster
+  a nombre y contenido variables en cadena de hasta 8
+  clusters, con el mismo diario copia-al-escribir (datos
+  en clusters libres nuevos, cadena en todas las copias
+  de la FAT, compromiso en el directorio, liberación de
+  la cadena vieja validada sin ciclos y relectura final
+  byte a byte siguiendo la cadena desde el directorio),
+  así que antes del compromiso el `REGISTRO.TXT`
+  anterior sigue intacto. En QEMU: anillo 0 persistió 62
+  bytes dos veces, el programa de anillo 3 persistió
+  desde su programa antes de salir 42 y la repetición
+  del núcleo, con el registro rotado casi lleno,
+  persistió 4030 bytes dos veces en cadena de 4
+  clusters (`usuario registro persistido bytes 4030
+  segunda 4030 argumento invalido devolvio -22`); el
+  anfitrión verificó además sobre la imagen del disco
+  `REGISTRO.TXT 4030 bytes en cadena [4, 14, 19, 20]`
+  con ambas FAT coherentes y HOLA.TXT intacto, y la
+  aserción vieja de «cluster 4 libre» se reemplazó por
+  esta verificación porque el registro reusa ese
+  cluster liberado. `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 108
+  marcadores derivados, 107 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 1003
+  ticks/s, EFI 654336 bytes. Límites honestos: solo
+  raíz 8.3 FAT12/16 sobre virtio-blk (NVMe/AHCI siguen
+  de solo lectura), sin diario en disco ni fsck, sin
+  `VIRTIO_BLK_F_FLUSH` la durabilidad física tras un
+  corte no se promete, el binario Go todavía no corre
+  encima (sin ELF ni relocalización), sin hubs, sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m512-init-registro-persistido-2026-12-25.log`.
