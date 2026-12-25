@@ -2808,3 +2808,59 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   encima; un solo CPU de usuario; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m552-tls-2026-12-25.log`.
+
+- **`mmap` anónimo estilo Linux** (M-555, marcador
+  `CHASEOS_RUST_LINUX_MMAP_OK`, versión de la ventanilla
+  `0x000C003E`): cuarta pieza de la capa mínima de llamadas
+  Linux que el runtime Go espera, tras la pila de M-548, la
+  entrada `syscall` de M-549 y el TLS de M-552. El tronco
+  `syscall` se extendió a los seis argumentos de Linux
+  (`rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9`, los tres últimos por
+  la pila Win64 del manejador) y el kernel atiende
+  `mmap` (9), `mprotect` (10) y `munmap` (11) sobre una
+  arena acotada: las páginas libres de la ventana de
+  usuario de 511 que quedan tras la imagen y la pila del
+  programa cargado, sin pisar ninguna de las dos, con
+  estado por página (asignada y protección) y hoja real
+  escrita y releída en cada cambio. `PROT_NONE` queda
+  supervisor (anillo 3 no la toca), `PROT_READ` queda
+  USER+NX sin escritura y `PROT_WRITE` USER+WRITABLE+NX
+  (en x86 escribir implica leer, declarado); `PROT_EXEC`
+  se rechaza -22 EINVAL porque la arena nunca ejecuta
+  (W^X). Asignación first-fit contigua declarada, páginas
+  siempre en cero al entregarlas también al reusar una
+  liberada, y los búferes de `write` pueden vivir en la
+  arena si cada página tocada está asignada y legible.
+  Errores exactos: longitud 0, sin `MAP_ANONYMOUS`,
+  dirección pista no nula o desplazamiento no cero dan
+  -22; `fd` distinto de -1 da -9 EBADF (sin respaldo en
+  archivo); pedir más que la arena da -12 ENOMEM;
+  `mprotect` sobre rango liberado da -12 y `munmap` sobre
+  liberado o desalineado da -22, más estrictos que Linux
+  y declarado. Al preparar el siguiente programa o las
+  páginas del planificador la arena se reinicia y sus
+  hojas vuelven a supervisor: nadie hereda páginas
+  ajenas. La prueba es `init-mmap/mmap.c` compilado en
+  cada corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  13896 bytes, clusters 3000 a 3013, código 2345, datos
+  224, entrada 5191; desde anillo 3 verifica mmap RW de
+  2 páginas en cero con escritura y relectura y `write(1)`
+  desde la arena, reserva `PROT_NONE` comprometida con
+  `mprotect` a RW en cero, página `PROT_READ` en cero,
+  los 7 casos malos con su -errno exacto, `munmap`
+  parcial, reuso first-fit de la página liberada en cero
+  pese a traer patrón, liberación total y sale 94 por
+  `exit_group` con 23 llamadas y cs puerta `0x0043`, con
+  TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 93/92/91/85/86/90 en la misma corrida. Suite:
+  124 marcadores derivados, 123 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 994
+  ticks/s, EFI 678400 bytes. Límites honestos: arena
+  acotada a lo que sobre de la ventana de 511 páginas
+  tras la imagen (la imagen Go completa dejaría poca
+  arena: agrandarla es trabajo futuro declarado), sin
+  `MAP_FIXED` ni respaldo en archivo, `futex` sigue
+  pendiente y el runtime Go todavía no corre encima; un
+  solo CPU de usuario; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m555-mmap-2026-12-25.log`.

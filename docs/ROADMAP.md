@@ -1637,6 +1637,49 @@ aplique, prueba en hardware real declarada como tal.
    futex minimo, una pieza verificable por corrida; WiFi
    chip por chip sigue esperando hardware real.
 
+6bl. ✅ M-555 mmap anonimo estilo Linux (2026-12-25):
+   cuarta pieza de la capa minima Linux para el runtime
+   Go, tras la pila de M-548, la entrada syscall de
+   M-549 y el TLS de M-552. Tronco syscall extendido a
+   los seis argumentos de Linux (r10/r8/r9 por la pila
+   Win64 del manejador). mmap (9), mprotect (10) y
+   munmap (11) sobre la arena de paginas libres de la
+   ventana de usuario de 511 tras la imagen y la pila,
+   sin pisar ninguna: estado por pagina, hoja escrita y
+   releida en cada cambio, PROT_NONE supervisor,
+   PROT_READ USER+NX, PROT_WRITE USER+WRITABLE+NX,
+   PROT_EXEC -22 por W^X, first-fit contiguo declarado,
+   cero al nacer y al reusar, buferes de write validos
+   en la arena pagina a pagina. Errores exactos: -22
+   longitud 0/sin MAP_ANONYMOUS/pista/desplazamiento,
+   -9 fd distinto de -1, -12 mas que la arena o
+   mprotect sobre liberado, -22 munmap sobre liberado o
+   desalineado (mas estrictos que Linux, declarado).
+   Arena reiniciada y hojas a supervisor al preparar el
+   siguiente programa o el planificador. MMAP.ELF
+   (init-mmap/mmap.c, -pie, 13896 bytes, clusters 3000
+   a 3013) verifica en anillo 3 mmap RW 2 paginas en
+   cero y write desde la arena, reserva PROT_NONE ->
+   mprotect RW en cero, PROT_READ en cero, 7 casos
+   malos con -errno exacto, munmap parcial, reuso
+   first-fit en cero y sale 94 por exit_group, 23
+   llamadas, cs puerta 0x0043; TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_MMAP_OK, version
+   0x000C003E. Suite: 124 derivados, 123 exigibles, 1
+   exento ath9k, 994 ticks/s, EFI 678400 bytes. Limites:
+   arena acotada a lo que sobre tras la imagen (con la
+   imagen Go completa quedaria poca: agrandar la
+   ventana es futuro declarado), sin MAP_FIXED ni
+   archivo, futex aun sin ofrecer, el runtime Go
+   todavia no corre, un solo CPU de usuario; sin WiFi
+   real todavia. Evidencia
+   evidencia/prueba-qemu-m555-mmap-2026-12-25.log.
+   Siguiente paso: futex minimo (202 WAIT/WAKE) o
+   agrandar la ventana/arena para la imagen Go, una
+   pieza verificable por corrida; WiFi chip por chip
+   sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

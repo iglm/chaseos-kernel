@@ -2924,11 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003D (etapa 12, revision 55:
-//     M-552 TLS estilo Linux (arch_prctl ARCH_SET_FS/
-//     ARCH_GET_FS con base FS por proceso), sobre la entrada
-//     syscall de M-549, la pila Linux de M-548 y la forma
-//     del binario Go PIE de M-547).
+//   3 version: devuelve 0x000C003E (etapa 12, revision 56:
+//     M-555 mmap anonimo estilo Linux (mmap/mprotect/munmap
+//     sobre la arena de la ventana de usuario, tronco
+//     syscall de seis argumentos), sobre el TLS de M-552,
+//     la entrada syscall de M-549 y la pila Linux de
+//     M-548).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3349,7 +3350,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003D;
+const SYSCALL_VERSION: u64 = 0x000C_003E;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3840,7 +3841,18 @@ fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
     } else {
         let start = USER_RANGE_START.load(Ordering::Relaxed);
         let end = USER_RANGE_END.load(Ordering::Relaxed);
-        start != 0 && arg1 >= start && buffer_end <= end
+        if start != 0 && arg1 >= start && buffer_end <= end {
+            return true;
+        }
+        // M-555: un bufer entero dentro de la arena mmap
+        // tambien vale, pagina a pagina, solo si cada
+        // pagina tocada esta asignada y con proteccion
+        // distinta de PROT_NONE: una pagina liberada o
+        // reservada sin comprometer no se lee ni se
+        // escribe por la ventanilla. Un bufer que cruce
+        // de la imagen a la arena se rechaza entero,
+        // declarado: debe caber en un solo rango.
+        mmap_buffer_ok(arg1, arg2)
     }
 }
 
@@ -5140,6 +5152,10 @@ extern "C" {
 //     proceso (PROC_FS_BASE): el planificador la guarda y
 //     restaura en cada cambio y al registrar/terminar un
 //     proceso vuelve a 0.
+//   9 mmap (M-555): anonimo privado sobre la arena de
+//     paginas libres de la ventana de usuario tras la
+//     imagen y la pila (ver la seccion mmap abajo);
+//     10 mprotect y 11 munmap sobre esa misma arena.
 //   otro numero: -38 ENOSYS, sin tumbar el programa.
 // Mecanismo: MSR STAR (nucleo 0x08/0x10, usuario base 0x30
 // para que sysret entregue SS 0x3B y CS 0x43 del par nuevo
@@ -5161,7 +5177,7 @@ extern "C" {
 // nucleo, nunca por sysret, que dejaria al nucleo en
 // anillo 3. Limites honestos: un solo CPU de usuario (los AP
 // no ejecutan programas ni tienen la entrada armada), sin
-// mmap/futex todavia y el runtime Go aun no corre.
+// futex todavia y el runtime Go aun no corre.
 #[repr(C)]
 struct LinuxPerCpu {
     kernel_rsp: u64, // gs:[0]: tope de pila de nucleo al entrar
@@ -5253,12 +5269,274 @@ unsafe fn linux_syscall_init() {
     LINUX_SYSCALL_READY.store(ok, Ordering::Relaxed);
 }
 
+// ---------------- mmap anonimo estilo Linux (M-555) ----------------
+// Cuarta pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549 y el
+// TLS de M-552: el runtime reserva su arena con
+// mmap(PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE)
+// y la compromete por trozos con mprotect(PROT_READ|
+// PROT_WRITE). La arena vive en las paginas libres de la
+// ventana de usuario de 511 (M-538) que quedan tras la
+// imagen y la pila del programa cargado: ni una pagina de
+// la imagen ni de la pila se toca, y al preparar el
+// siguiente programa (o las paginas del planificador) la
+// arena se reinicia y sus hojas vuelven a supervisor, asi
+// que nadie hereda paginas ajenas. Cada pagina de la arena
+// guarda asignada-o-no y su proteccion en un nibble
+// (bit 3 asignada, bits 0..2 PROT_READ/WRITE/EXEC); la
+// hoja real se escribe y se relee en cada cambio:
+// PROT_NONE queda supervisor (anillo 3 no la toca, el
+// nucleo si puede limpiarla), PROT_READ queda USER+NX sin
+// escritura y PROT_WRITE queda USER+WRITABLE+NX (en x86
+// escribir implica leer, declarado). PROT_EXEC se
+// rechaza -22: la arena nunca ejecuta (W^X). Asignacion
+// first-fit contigua declarada, paginas siempre en cero
+// al entregarlas tambien al reusar una liberada.
+// Limites honestos: sin MAP_FIXED ni direccion pista (una
+// direccion no nula devuelve -22), sin respaldo en
+// archivo (fd distinto de -1 devuelve -9 y desplazamiento
+// no cero -22), solo MAP_PRIVATE|MAP_ANONYMOUS con
+// MAP_NORESERVE y MAP_STACK tolerados, arena acotada a
+// lo que sobre de la ventana (pedir mas devuelve -12
+// ENOMEM) y munmap/mprotect exigen rango entero asignado
+// (munmap sobre liberado -22, mprotect sobre liberado
+// -12, mas estrictos que Linux y declarado). Sin futex
+// todavia: el runtime Go aun no corre.
+static MMAP_ARENA_BASE: AtomicU64 = AtomicU64::new(0);
+static MMAP_ARENA_PAGES: AtomicU64 = AtomicU64::new(0);
+// Nibble por pagina de arena: 511 paginas en 32 u64.
+static MMAP_PAGE_STATE: [AtomicU64; 32] =
+    [const { AtomicU64::new(0) }; 32];
+
+fn mmap_page_state(index: usize) -> u64 {
+    let word = MMAP_PAGE_STATE[index / 16].load(Ordering::Relaxed);
+    (word >> ((index % 16) * 4)) & 0xF
+}
+
+fn mmap_set_page_state(index: usize, state: u64) {
+    let slot = &MMAP_PAGE_STATE[index / 16];
+    let shift = (index % 16) * 4;
+    let word = slot.load(Ordering::Relaxed);
+    slot.store(
+        (word & !(0xFu64 << shift)) | ((state & 0xF) << shift),
+        Ordering::Relaxed,
+    );
+}
+
+// Reinicia la arena al preparar paginas de un programa
+// nuevo (base 0 y 0 paginas con el planificador): el
+// estado vuelve a libre y las hojas ya las cerro quien
+// prepara, asi que no queda nada heredable.
+fn mmap_reset(base: u64, pages: u64) {
+    MMAP_ARENA_BASE.store(base, Ordering::Relaxed);
+    MMAP_ARENA_PAGES.store(pages, Ordering::Relaxed);
+    for slot in MMAP_PAGE_STATE.iter() {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+// Escribe la hoja de una pagina de la arena segun su
+// proteccion y la verifica releyendola. La pagina libre
+// o PROT_NONE queda supervisor escribible con NX (el
+// nucleo la limpia al reusarla; anillo 3 no la toca).
+unsafe fn mmap_set_leaf(addr: u64, state: u64) -> bool {
+    let window = user_window_base();
+    if addr < window || addr >= window + (USER_WINDOW_PAGES as u64) * 4096 {
+        return false;
+    }
+    let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((window >> 12) & 0x1FF) as usize;
+    let index = code_index + ((addr - window) / 4096) as usize;
+    let cache_flags =
+        ptr::read_volatile(pte(pt, index)) & (PTE_PCD | PTE_PWT);
+    let prot = state & 0x7;
+    let flags = if state & 0x8 == 0 || prot == 0 {
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX | cache_flags
+    } else if prot & 2 != 0 {
+        PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX | cache_flags
+    } else {
+        PTE_PRESENT | PTE_USER | PTE_NX | cache_flags
+    };
+    ptr::write_volatile(pte(pt, index), addr | flags);
+    asm!("invlpg [{}]", in(reg) addr, options(nostack));
+    let leaf = ptr::read_volatile(pte(pt, index));
+    leaf & !(0xFFF | PTE_NX) == addr
+        && leaf
+            & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+            == flags & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+}
+
+// Bufer entero dentro de la arena con cada pagina tocada
+// asignada y legible (proteccion no nula). Lo usa
+// user_buffer_ok para write y demas ventanillas.
+fn mmap_buffer_ok(arg1: u64, arg2: u64) -> bool {
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed);
+    if base == 0 || pages == 0 || arg2 == 0 {
+        return false;
+    }
+    let end = match arg1.checked_add(arg2) {
+        Some(v) => v,
+        None => return false,
+    };
+    if arg1 < base || end > base + pages * 4096 {
+        return false;
+    }
+    let first = ((arg1 - base) / 4096) as usize;
+    let last = ((end - 1 - base) / 4096) as usize;
+    (first..=last).all(|i| {
+        let state = mmap_page_state(i);
+        state & 0x8 != 0 && state & 0x7 != 0
+    })
+}
+
+// Valida un rango de arena para mprotect/munmap: direccion
+// alineada a pagina, longitud no cero y rango entero
+// dentro de la arena. Devuelve (primera pagina, paginas).
+fn mmap_range(addr: u64, len: u64) -> Option<(usize, usize)> {
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed);
+    if base == 0 || len == 0 || addr % 4096 != 0 || addr < base {
+        return None;
+    }
+    let count = len.div_ceil(4096);
+    let first = (addr - base) / 4096;
+    if first + count > pages {
+        return None;
+    }
+    Some((first as usize, count as usize))
+}
+
+fn mmap_prot_ok(prot: u64) -> bool {
+    // Solo READ/WRITE/NONE: EXEC rompe W^X y cualquier
+    // otro bit es desconocido; ambos -EINVAL declarado.
+    prot & !0x3 == 0
+}
+
+unsafe fn linux_mmap(
+    addr: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+    fd: u64,
+    offset: u64,
+) -> u64 {
+    if len == 0 || !mmap_prot_ok(prot) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // Solo anonimo privado; MAP_NORESERVE y MAP_STACK se
+    // toleran (el runtime Go pide el primero), todo otro
+    // bit (MAP_FIXED incluido) se rechaza declarado.
+    let allowed = 0x02 | 0x20 | 0x4000 | 0x2_0000;
+    if flags & !allowed != 0 || flags & 0x22 != 0x22 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    if fd != u64::MAX {
+        return (-9i64) as u64; // -EBADF: sin archivo detras
+    }
+    if offset != 0 || addr != 0 {
+        return (-22i64) as u64; // -EINVAL: sin pista ni fijo
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed) as usize;
+    let count = len.div_ceil(4096) as usize;
+    if base == 0 || count > pages {
+        return (-12i64) as u64; // -ENOMEM: no cabe en la arena
+    }
+    // First-fit contiguo declarado.
+    let mut first = None;
+    let mut run = 0usize;
+    for i in 0..pages {
+        if mmap_page_state(i) & 0x8 == 0 {
+            run += 1;
+            if run == count {
+                first = Some(i + 1 - count);
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let first = match first {
+        Some(v) => v,
+        None => return (-12i64) as u64, // -ENOMEM: fragmentada
+    };
+    // En cero antes de entregar, tambien al reusar: las
+    // paginas libres estan supervisor escribibles.
+    for i in first..first + count {
+        let page = base + (i as u64) * 4096;
+        for j in 0..4096usize {
+            ptr::write_volatile((page as *mut u8).add(j), 0);
+        }
+    }
+    let state = 0x8 | prot;
+    for i in first..first + count {
+        mmap_set_page_state(i, state);
+        if !mmap_set_leaf(base + (i as u64) * 4096, state) {
+            // Hoja no verificada: deshacer y declarar.
+            for k in first..first + count {
+                mmap_set_page_state(k, 0);
+                mmap_set_leaf(base + (k as u64) * 4096, 0);
+            }
+            return (-12i64) as u64;
+        }
+    }
+    base + (first as u64) * 4096
+}
+
+unsafe fn linux_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
+    if !mmap_prot_ok(prot) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let (first, count) = match mmap_range(addr, len) {
+        Some(v) => v,
+        None => return (-22i64) as u64, // -EINVAL
+    };
+    if (first..first + count)
+        .any(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        return (-12i64) as u64; // -ENOMEM: rango no asignado
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let state = 0x8 | prot;
+    for i in first..first + count {
+        mmap_set_page_state(i, state);
+        if !mmap_set_leaf(base + (i as u64) * 4096, state) {
+            return (-12i64) as u64;
+        }
+    }
+    0
+}
+
+unsafe fn linux_munmap(addr: u64, len: u64) -> u64 {
+    let (first, count) = match mmap_range(addr, len) {
+        Some(v) => v,
+        None => return (-22i64) as u64, // -EINVAL
+    };
+    if (first..first + count)
+        .any(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        return (-22i64) as u64; // -EINVAL: ya liberado
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    for i in first..first + count {
+        mmap_set_page_state(i, 0);
+        if !mmap_set_leaf(base + (i as u64) * 4096, 0) {
+            return (-22i64) as u64;
+        }
+    }
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
     arg1: u64,
     arg2: u64,
     arg3: u64,
+    arg4: u64,
+    arg5: u64,
+    arg6: u64,
 ) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
     // CS que sysret entregara al volver: prueba de que la
@@ -5299,6 +5577,19 @@ extern "C" fn chase_linux_syscall_handler(
             }
             n
         }
+        9 => unsafe {
+            // mmap(addr, len, prot, flags, fd, offset):
+            // anonimo privado sobre la arena (M-555).
+            linux_mmap(arg1, arg2, arg3, arg4, arg5, arg6)
+        },
+        10 => unsafe {
+            // mprotect(addr, len, prot) sobre la arena.
+            linux_mprotect(arg1, arg2, arg3)
+        },
+        11 => unsafe {
+            // munmap(addr, len) sobre la arena.
+            linux_munmap(arg1, arg2)
+        },
         158 => {
             // arch_prctl(codigo, direccion): TLS por FS.
             match arg1 {
@@ -5380,14 +5671,23 @@ global_asm!(
     "push rdi", "push rsi", "push rdx",
     "push r8", "push r9", "push r10",
     // Argumentos Win64 del manejador Rust: rcx=num (rax),
-    // rdx=arg1 (rdi), r8=arg2 (rsi), r9=arg3 (rdx). Los
-    // originales ya quedaron guardados arriba.
+    // rdx=arg1 (rdi), r8=arg2 (rsi), r9=arg3 (rdx) y en
+    // pila arg4/arg5/arg6 desde los r10/r8/r9 guardados
+    // (M-555: mmap necesita los seis de Linux). Los
+    // originales ya quedaron guardados arriba: r10 en
+    // [rbp-88], r9 en [rbp-80] y r8 en [rbp-72].
     "mov r9, rdx",
     "mov r8, rsi",
     "mov rdx, rdi",
     "mov rcx, rax",
     "and rsp, -16",
-    "sub rsp, 32",
+    "sub rsp, 64",
+    "mov rax, [rbp - 88]",
+    "mov [rsp + 32], rax",
+    "mov rax, [rbp - 72]",
+    "mov [rsp + 40], rax",
+    "mov rax, [rbp - 80]",
+    "mov [rsp + 48], rax",
     "call chase_linux_syscall_handler",
     // Salida (60/231): igual que la llamada 4 de int 0x80.
     "cmp qword ptr [rip + chase_linux_exit], 0",
@@ -6367,7 +6667,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003d",
+    "cmp rax, 0x000c003e",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7863,6 +8163,13 @@ unsafe fn prepare_user_pages_plan(
     // todas las paginas del programa, ni una mas.
     USER_RANGE_START.store(page, Ordering::Relaxed);
     USER_RANGE_END.store(page + (total_pages as u64) * 4096, Ordering::Relaxed);
+    // M-555: la arena mmap es lo que sobre de la ventana
+    // tras la imagen y la pila; reiniciada en cada
+    // preparacion, con sus hojas ya en supervisor arriba.
+    mmap_reset(
+        page + (total_pages as u64) * 4096,
+        (USER_WINDOW_PAGES - total_pages) as u64,
+    );
     Some((
         page,
         leaves_user,
@@ -8257,6 +8564,9 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     }
     USER_RANGE_START.store(page, Ordering::Relaxed);
     USER_RANGE_END.store(page + 28672, Ordering::Relaxed);
+    // M-555: con planificador no hay arena mmap (sus
+    // paginas son de las rondas); cerrada y declarada.
+    mmap_reset(0, 0);
     Some(page)
 }
 
@@ -15653,6 +15963,14 @@ unsafe fn report_loader() {
     // -EINVAL en codigo desconocido y ARCH_SET_GS, limpia
     // la base a 0 y sale 93 por exit_group.
     let tls_elf = loader_run(b"TLS.ELF");
+    // M-555: MMAP.ELF (init-mmap/mmap.c, -pie) reserva y
+    // compromete memoria anonima con mmap/mprotect/munmap
+    // desde anillo 3 con los seis argumentos de Linux,
+    // verifica cero al nacer y al reusar, PROT_NONE ->
+    // RW, PROT_READ, -EINVAL/-EBADF/-ENOMEM exactos en
+    // los casos malos, munmap parcial y sale 94 por
+    // exit_group.
+    let mmap_elf = loader_run(b"MMAP.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15789,6 +16107,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_TLS_OK\n");
     } else {
         print("cargador: la verificacion TLS Linux no paso, sin OK\n");
+    }
+    // M-555: el marcador mmap solo sale si MMAP.ELF salio
+    // 94 (mmap/mprotect/munmap anonimos verificados en
+    // anillo 3) y el nucleo sigue vivo en la version
+    // nueva.
+    if mmap_elf == Ok(94) && alive_version == SYSCALL_VERSION {
+        print("cargador: mmap Linux anonimo mmap/mprotect/munmap verificado, arena tras la imagen\n");
+        serial_write("CHASEOS_RUST_LINUX_MMAP_OK\n");
+    } else {
+        print("cargador: la verificacion mmap Linux no paso, sin OK\n");
     }
 }
 
