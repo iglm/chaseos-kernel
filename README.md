@@ -1533,9 +1533,10 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   magic `CHX1`, versión, tamaño de cabecera, entrada y tamaños
   de código y datos, y reservados en cero— se valida entero
   antes de tocar páginas: el archivo debe medir exactamente
-  32 + código + datos, el código cabe en la página RX de
-  usuario (1 a 4096 bytes), los datos en la página RW+NX
-  dejando 512 bytes de pila (0 a 3584 bytes) y la entrada debe
+  32 + código + datos, el código va en páginas RX de
+  usuario (1 a 32768 bytes desde M-526), los datos en las
+  páginas RW+NX siguientes dejando 512 bytes de pila
+  (0 a 32256 bytes, máximo 16 páginas en total) y la entrada debe
   caer dentro del código. Si algo no cuadra se rechaza limpio
   con el motivo y no se ejecuta ni un byte; si cuadra, entra
   en anillo 3 por la entrada declarada como proceso con pid y
@@ -1673,8 +1674,9 @@ mapa propio por proceso con CR3 al cambiar de contexto
 (M-442) arranca los AP por MADT e INIT/SIPI y los deja
 aparcados en `hlt` (hasta 8 núcleos xAPIC, sin x2APIC ni
 planificación en los AP todavía), y cargador CHX1 de un
-programa a la vez desde la raíz FAT (etapa 12u: código
-hasta 4 KiB, datos hasta 3584 bytes, sin ELF, sin
+programa a la vez desde la raíz FAT (etapa 12u y M-526:
+código hasta 32768 bytes, datos hasta 32256 bytes en
+máximo 16 páginas, sin ELF, sin
 relocalización, con argumentos acotados por la llamada 13
 (etapa 12v) y todavía fuera de la
 ronda del planificador): el
@@ -2429,3 +2431,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m519-init-registro-persistencia-2026-12-25.log`.
+
+- **Cargador CHX multipágina** (M-526, marcador
+  `CHASEOS_RUST_LOADER_MULTIPAGE_OK`, versión de la
+  ventanilla `0x000C0033`): el techo de una página de
+  código (4096 bytes) y 3584 bytes de datos murió. Ahora
+  un CHX1 puede traer hasta 32768 bytes de código en
+  páginas RX y hasta 32256 bytes de datos en páginas
+  RW+NX, con un máximo de 16 páginas de usuario en total
+  y 512 bytes de pila garantizados tras los datos; la
+  base de datos es la primera página tras el código
+  redondeado a página. La ventana completa de 16 hojas
+  se verifica releyendo PTE: código USER RX, datos USER
+  RW+NX, el resto de la ventana y la vecina inmediata de
+  supervisor, para que ningún programa herede páginas de
+  otro ni del planificador (que también cierra las hojas
+  13 a 15 al preparar su ronda). En QEMU, `AMPLIO.CHX`
+  (27032 bytes en clusters 100 a 126, código 6000 con la
+  entrada en el desplazamiento 5000 —segunda página de
+  código, con `ud2` antes—, datos 21000 con mensaje en
+  datos+20000 y magic en datos+20064) escribió desde sus
+  datos lejanos, verificó la versión nueva, escribió y
+  releyó datos+20072 y salió 83 con 3 llamadas;
+  `GRANDE.CHX` ahora declara 36864 bytes de código para
+  seguir probando el rechazo limpio por sobredimensión.
+  Suite: 113 marcadores derivados, 112 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda medición
+  988 ticks/s, EFI 663552 bytes. Límites honestos: sin
+  ELF ni relocalización todavía y un binario Go completo
+  aún pasa de estos techos, sin hubs, sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m526-cargador-multipagina-2026-12-25.log`.

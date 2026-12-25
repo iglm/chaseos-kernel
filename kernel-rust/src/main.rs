@@ -2912,8 +2912,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0032 (etapa 12, revision 44:
-//     M-519 con estado de persistencia del registro).
+//   3 version: devuelve 0x000C0033 (etapa 12, revision 45:
+//     M-526 con cargador CHX multipagina: codigo y datos
+//     en varias paginas W^X para acercar el init compilado).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3334,7 +3335,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0032;
+const SYSCALL_VERSION: u64 = 0x000C_0033;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5960,7 +5961,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0032",
+    "cmp rax, 0x000c0033",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7226,31 +7227,44 @@ unsafe fn enable_nxe() -> bool {
 // aislamiento que el hardware no este aplicando.
 // Etapa 12u (M-442): la misma preparacion sirve para los
 // programas incrustados y para el cargador CHX1, que pasa el
-// codigo y los datos leidos del disco. Codigo de 1 a 4096
-// bytes (la pagina RX entera) y datos de hasta 3584 bytes:
-// los 512 bytes altos de la pagina RW+NX quedan de pila, asi
-// un segmento de datos maximo nunca pisa el marco de entrada.
+// codigo y los datos leidos del disco. M-526 la amplio a
+// varias paginas (ver limites dentro de la funcion): los
+// programas incrustados siguen en 1+1 paginas y el cargador
+// puede entregar codigo y datos de un binario reducido.
 // Todo se valida antes de tocar una sola PTE.
 unsafe fn prepare_user_pages_from(
     code: *const u8,
     code_len: usize,
     data: *const u8,
     data_len: usize,
-) -> Option<(u64, bool, bool, bool)> {
-    if code.is_null() || code_len == 0 || code_len > 4096 || data_len > 3584 {
+) -> Option<(u64, bool, bool, bool, u64)> {
+    // M-526: multipagina. Codigo 1..=32768 bytes (hasta 8
+    // paginas RX) y datos 0..=32256 (hasta 8 paginas RW+NX),
+    // con un maximo de 16 paginas de usuario en total y 512
+    // bytes de pila garantizados tras los datos: un programa
+    // compilado reducido ya no muere en la pagina unica de
+    // 4 KiB, aunque el binario Go completo todavia no cabe
+    // (sin ELF ni relocalizacion, limite declarado).
+    if code.is_null() || code_len == 0 || code_len > 32768 || data_len > 32256 {
         return None;
     }
     if data_len > 0 && data.is_null() {
         return None;
     }
+    let code_pages = code_len.div_ceil(4096);
+    let data_pages = (data_len + 512).div_ceil(4096).max(1);
+    let total_pages = code_pages + data_pages;
+    if total_pages > 16 {
+        return None;
+    }
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
-    // Base util alineada a 8192 dentro de la reserva de 12288:
-    // las dos paginas caen siempre en la misma pagina de 2 MiB.
+    // Base util alineada a 8192 dentro de la reserva: las 16
+    // paginas caen siempre en la misma pagina de 2 MiB.
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 12288 > raw + 32768 || page >= 512 * GIB {
+    if page + 16 * 4096 > raw + 131072 || page >= 512 * GIB {
         return None;
     }
     if !enable_nxe() {
@@ -7266,7 +7280,9 @@ unsafe fn prepare_user_pages_from(
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
     let code_index = ((page >> 12) & 0x1FF) as usize;
-    let data_index = code_index + 1; // alineacion 8192: nunca 512
+    if code_index + 16 >= 512 {
+        return None; // la ventana y su vecina no caben en la tabla
+    }
     if pde & PTE_HUGE != 0 {
         let base2m = page & !0x1F_FFFF;
         let flags = pde & (PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_PWT);
@@ -7281,24 +7297,22 @@ unsafe fn prepare_user_pages_from(
     } else if pde & !0xFFF != pt as u64 {
         return None; // ya partida por otro: no tocar
     }
-    // Copiar con el codigo todavia escribible de supervisor:
-    // en la segunda corrida la hoja ya es RX y, con CR0.WP,
-    // ni anillo 0 podria reescribirla. Se abre solo para la
-    // copia, se tira la TLB y al final quedan los permisos
-    // W^X definitivos, tambien con TLB tirada.
+    // Copiar con las paginas todavia escribibles de supervisor:
+    // en la segunda corrida las hojas de codigo ya son RX y,
+    // con CR0.WP, ni anillo 0 podria reescribirlas. Se abre
+    // solo para la copia, se tira la TLB y al final quedan los
+    // permisos W^X definitivos, tambien con TLB tirada.
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    ptr::write_volatile(
-        pte(pt, code_index),
-        page | PTE_PRESENT | PTE_WRITABLE | cache_flags,
-    );
-    ptr::write_volatile(
-        pte(pt, data_index),
-        page + 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
-    );
+    for i in 0..16usize {
+        ptr::write_volatile(
+            pte(pt, code_index + i),
+            page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
+        );
+    }
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..8192usize {
+    for i in 0..total_pages * 4096 {
         ptr::write_volatile((page as *mut u8).add(i), 0);
     }
     for i in 0..code_len {
@@ -7307,64 +7321,66 @@ unsafe fn prepare_user_pages_from(
     }
     for i in 0..data_len {
         let byte = ptr::read_volatile(data.add(i));
-        ptr::write_volatile((page as *mut u8).add(4096 + i), byte);
+        ptr::write_volatile((page as *mut u8).add(code_pages * 4096 + i), byte);
     }
-    // Permisos finales W^X (etapa 12d): codigo USER RX (sin
-    // WRITABLE, sin NX: se ejecuta, no se escribe) y datos
-    // USER RW+NX (se escribe y es la pila, no se ejecuta).
-    ptr::write_volatile(
-        pte(pt, code_index),
-        page | PTE_PRESENT | PTE_USER | cache_flags,
-    );
-    ptr::write_volatile(
-        pte(pt, data_index),
-        page + 4096 | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags,
-    );
-    // Etapa 12l: la tercera hoja pudo quedar USER como datos
-    // del segundo proceso del planificador; al volver a un
-    // solo programa se cierra a supervisor para que la vecina
-    // vuelva a ser vecina de verdad.
-    // Etapa 12n: tambien la cuarta hoja (datos del tercer
-    // proceso) vuelve a supervisor al volver a un programa.
-    for extra in 1..6usize {
-        if data_index + extra < 512 {
-            ptr::write_volatile(
-                pte(pt, data_index + extra),
-                page + 4096 + (extra as u64) * 4096
-                    | PTE_PRESENT
-                    | PTE_WRITABLE
-                    | cache_flags,
-            );
-        }
+    // Permisos finales W^X: paginas de codigo USER RX (sin
+    // WRITABLE, sin NX) y paginas de datos/pila USER RW+NX.
+    // El resto de la ventana de 16 (hojas que pudo dejar
+    // abiertas el planificador o un programa amplio anterior)
+    // vuelve a supervisor: nadie hereda paginas ajenas.
+    for i in 0..16usize {
+        let flags = if i < code_pages {
+            PTE_PRESENT | PTE_USER | cache_flags
+        } else if i < total_pages {
+            PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags
+        } else {
+            PTE_PRESENT | PTE_WRITABLE | cache_flags
+        };
+        ptr::write_volatile(
+            pte(pt, code_index + i),
+            page + (i as u64) * 4096 | flags,
+        );
     }
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    // Y fuera cualquier traduccion vieja de las dos paginas.
-    asm!("invlpg [{}]", in(reg) page, options(nostack));
-    asm!("invlpg [{}]", in(reg) page + 4096, options(nostack));
-    let code_leaf = ptr::read_volatile(pte(pt, code_index));
-    let data_leaf = ptr::read_volatile(pte(pt, data_index));
-    let neighbor_index = if data_index == 511 { 509 } else { data_index + 1 };
-    let neighbor = ptr::read_volatile(pte(pt, neighbor_index));
-    // Etapa 12c: registrar el rango que la llamada escribir
-    // exigira a anillo 3: ahora las dos paginas (8192 bytes).
+    for i in 0..16u64 {
+        asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
+    }
+    // Verificacion releyendo cada hoja de la ventana y la
+    // vecina inmediata, que debe seguir de supervisor.
+    let mut leaves_user = true;
+    let mut wx_ok = true;
+    for i in 0..16usize {
+        let leaf = ptr::read_volatile(pte(pt, code_index + i));
+        if i < code_pages {
+            leaves_user &= leaf & PTE_USER != 0;
+            wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+                == (PTE_PRESENT | PTE_USER);
+        } else if i < total_pages {
+            leaves_user &= leaf & PTE_USER != 0;
+            wx_ok &= leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+                == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX);
+        } else {
+            wx_ok &= leaf & PTE_USER == 0;
+        }
+    }
+    let neighbor = ptr::read_volatile(pte(pt, code_index + total_pages));
+    // Rango que las llamadas con bufer exigiran a anillo 3:
+    // todas las paginas del programa, ni una mas.
     USER_RANGE_START.store(page, Ordering::Relaxed);
-    USER_RANGE_END.store(page + 8192, Ordering::Relaxed);
-    let wx_ok = code_leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
-        == (PTE_PRESENT | PTE_USER)
-        && data_leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
-            == (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX);
+    USER_RANGE_END.store(page + (total_pages as u64) * 4096, Ordering::Relaxed);
     Some((
         page,
-        code_leaf & PTE_USER != 0 && data_leaf & PTE_USER != 0,
+        leaves_user,
         neighbor & PTE_USER == 0,
         wx_ok,
+        page + (total_pages as u64) * 4096,
     ))
 }
 
 // Programas incrustados de siempre (kind: 0 normal, 1 fallo
 // de pagina, 2 instruccion invalida): sin segmento de datos,
 // su mensaje viaja dentro del codigo como hasta la 12t.
-unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
+unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool, u64)> {
     let (start, end) = if kind == 1 {
         (
             ptr::addr_of!(chase_user_fault_start) as u64,
@@ -7382,12 +7398,10 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool)> {
         )
     };
     let len = (end - start) as usize;
-    // Tope = la pagina de codigo RX de 4 KiB entera
-    // (prepare_user_pages_from ya lo exige); el programa
-    // normal paso de 2048 bytes al sumar las verificaciones
-    // de las llamadas 19 y 20 (M-502) y el tope viejo lo
-    // rechazaba como si faltara paginacion.
-    if len == 0 || len > 4096 {
+    // El programa incrustado sigue cabiendo en una pagina de
+    // codigo; si un dia crece, prepare_user_pages_from ya
+    // acepta hasta 32768 bytes en varias paginas (M-526).
+    if len == 0 || len > 32768 {
         return None;
     }
     prepare_user_pages_from(start as *const u8, len, ptr::null(), 0)
@@ -7430,7 +7444,11 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
         return None; // prepare_user_pages ya partio la pagina
     }
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    for i in 0..13usize {
+    // 13 hojas del planificador y cierre de las 3 restantes de
+    // la ventana de 16: un programa amplio del cargador
+    // (M-526) pudo dejarlas USER y ningun proceso de la ronda
+    // debe heredar ese alias identidad a datos ajenos.
+    for i in 0..16usize {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
@@ -8378,7 +8396,7 @@ unsafe fn report_sched_preempt6() {
 }
 
 unsafe fn report_user() {
-    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages(0) {
+    let (page, leaves_user, neighbor_supervisor, wx_ok, _stack_top) = match prepare_user_pages(0) {
         Some(v) => v,
         None => {
             print("usuario: sin paginacion propia o sin NX en la CPU no se entra a anillo 3, sin OK\n");
@@ -8438,7 +8456,7 @@ unsafe fn report_user() {
     // 139 por #PF de usuario (error 0x7, cr2 = su pagina de
     // codigo, cs 0x2b) y el nucleo debe seguir vivo: se
     // comprueba pidiendo la version por int 0x80 despues.
-    let (fault_page, _, _, _) = match prepare_user_pages(1) {
+    let (fault_page, _, _, _, _) = match prepare_user_pages(1) {
         Some(v) => v,
         None => {
             print("usuario fallo: no se pudo repreparar paginas, sin OK\n");
@@ -8484,7 +8502,7 @@ unsafe fn report_user() {
     // proposito. Debe morir solo con 132 por #UD de usuario
     // (vector 6, cs 0x2b, rip en su pagina) y el nucleo debe
     // seguir vivo: se comprueba pidiendo la version despues.
-    let (ud_page, _, _, _) = match prepare_user_pages(2) {
+    let (ud_page, _, _, _, _) = match prepare_user_pages(2) {
         Some(v) => v,
         None => {
             print("usuario ud: no se pudo repreparar paginas, sin OK\n");
@@ -13905,19 +13923,22 @@ unsafe fn report_fat_write() {
 //   desplazamiento 4:  version u32, hoy solo 1
 //   desplazamiento 8:  tamano de cabecera u32, hoy solo 32
 //   desplazamiento 12: entrada u32, desplazamiento dentro del codigo
-//   desplazamiento 16: tamano de codigo u32, de 1 a 4096 bytes
-//   desplazamiento 20: tamano de datos u32, de 0 a 3584 bytes
+//   desplazamiento 16: tamano de codigo u32, de 1 a 32768 bytes
+//   desplazamiento 20: tamano de datos u32, de 0 a 32256 bytes
 //   desplazamiento 24: reservado u32, debe ser 0
 //   desplazamiento 28: reservado u32, debe ser 0
 // Tras la cabecera van el codigo y despues los datos, sin
 // huecos: el tamano del archivo debe ser exactamente
-// 32 + codigo + datos. El codigo se copia a la pagina RX de
-// usuario y los datos a la pagina RW+NX (los 512 bytes altos
-// quedan de pila); se entra en anillo 3 por la entrada
-// declarada, como proceso con pid, y solo conoce la ABI
-// int 0x80. Sin ELF ni relocalizacion; argumentos acotados por la llamada 13 (etapa 12v): el
+// 32 + codigo + datos. M-526: el codigo se copia a paginas
+// RX de usuario y los datos a las paginas RW+NX siguientes
+// (maximo 16 paginas en total, 512 bytes de pila tras los
+// datos; la base de datos es la primera pagina tras el
+// codigo redondeado a pagina); se entra en anillo 3 por la
+// entrada declarada, como proceso con pid, y solo conoce la
+// ABI int 0x80. Sin ELF ni relocalizacion todavia: el
 // binario debe ser independiente de posicion (direccionarse
-// con rip y con su base de pagina, como hace PROG.CHX).
+// con rip y con su base de pagina, como hace PROG.CHX), pero
+// ya no muere en 4 KiB de codigo como antes de M-526.
 // Todo se valida antes de tocar paginas o de registrar el
 // proceso: un archivo malo se rechaza limpio con el motivo,
 // no se ejecuta ni un byte suyo y el nucleo sigue en la
@@ -13930,8 +13951,8 @@ unsafe fn report_fat_write() {
 // (139/132) porque entra por el mismo lanzador.
 
 const LOADER_HEADER: usize = 32;
-const LOADER_MAX_CODE: usize = 4096;
-const LOADER_MAX_DATA: usize = 3584;
+const LOADER_MAX_CODE: usize = 32768;
+const LOADER_MAX_DATA: usize = 32256;
 const LOADER_BUF_SIZE: usize = LOADER_HEADER + LOADER_MAX_CODE + LOADER_MAX_DATA;
 // Argumentos del programa cargado (etapa 12v, M-443): los fija
 // loader_run antes de entrar a anillo 3 y los limpia al salir,
@@ -14163,6 +14184,9 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
     if data_size > LOADER_MAX_DATA {
         return Err("tamano de datos fuera de rango");
     }
+    if code_size.div_ceil(4096) + (data_size + 512).div_ceil(4096).max(1) > 16 {
+        return Err("codigo y datos pasan de 16 paginas de usuario");
+    }
     if entry >= code_size {
         return Err("entrada fuera del codigo");
     }
@@ -14230,7 +14254,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         }
     };
     let base = ptr::addr_of!(LOADER_BUF) as *const u8;
-    let (page, leaves_user, neighbor_supervisor, wx_ok) = match prepare_user_pages_from(
+    let (page, leaves_user, neighbor_supervisor, wx_ok, stack_top) = match prepare_user_pages_from(
         base.add(LOADER_HEADER),
         header.code_size,
         base.add(LOADER_HEADER + header.code_size),
@@ -14279,7 +14303,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
     print("cargador: proceso pid ");
     print_u64(pid);
     print(" registrado, entrando a anillo 3\n");
-    let exit_code = chase_enter_user(page + header.entry as u64, page + 8192);
+    let exit_code = chase_enter_user(page + header.entry as u64, stack_top);
     LOADER_ARGS_LEN.store(0, Ordering::Relaxed);
     proc_finish(exit_code);
     let after = SYSCALL_COUNT.load(Ordering::Relaxed);
@@ -14322,6 +14346,14 @@ unsafe fn report_loader() {
     // de RAM: si el programa imprimiera otra sugerencia o
     // saliera con otro codigo, no hay marcador.
     let init = loader_run(b"INIT.CHX chase-init");
+    // M-526: AMPLIO.CHX prueba el cargador multipagina de
+    // verdad: su entrada vive en la segunda pagina de codigo
+    // (desplazamiento 5000, con ud2 antes), su mensaje y su
+    // magic viven pasados los 20000 bytes de datos y sale 83
+    // solo si escribio desde ahi, verifico la version nueva,
+    // escribio y releyo datos lejanos y su pila quedo tras
+    // los datos sin pisarlos.
+    let amplio = loader_run(b"AMPLIO.CHX");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -14347,6 +14379,7 @@ unsafe fn report_loader() {
         && grande == Err("tamano de codigo fuera de rango")
         && prog == Ok(77)
         && init == Ok(init_esperado)
+        && amplio == Ok(83)
         && alive_version == SYSCALL_VERSION;
     if ok {
         serial_write("CHASEOS_RUST_LOADER_OK\n");
@@ -14358,6 +14391,10 @@ unsafe fn report_loader() {
         // llamada 14 le dio la RAM y la sugerencia impresa
         // coincide con los umbrales de chase-init-go.
         serial_write("CHASEOS_RUST_INIT_CHX_OK\n");
+        // M-526: AMPLIO.CHX solo sale 83 si el codigo de la
+        // segunda pagina ejecuto y los datos pasados los
+        // 20000 bytes se leyeron y escribieron en anillo 3.
+        serial_write("CHASEOS_RUST_LOADER_MULTIPAGE_OK\n");
     } else {
         print("cargador: alguna verificacion no paso, sin OK\n");
     }

@@ -273,8 +273,20 @@
 // de cerrar solo si hace falta, sin persistir por si
 // acaso ni perder constancia por no saber. Verificado
 // desde anillo 3 con CHASEOS_RUST_INIT_LOG_DIRTY_OK.
+// Contrato del cargador multipagina (M-526): el CHX1 que
+// lance este init ya puede traer hasta 32768 bytes de
+// codigo en paginas RX y hasta 32256 bytes de datos en
+// paginas RW+NX, con un maximo de 16 paginas de usuario y
+// 512 bytes de pila tras los datos; la base de datos es la
+// primera pagina tras el codigo redondeado a pagina y la
+// version de la ventanilla es 0x000C0033. Antes el techo
+// era una pagina de codigo y 3584 bytes de datos. Probado
+// en QEMU con AMPLIO.CHX (entrada en la segunda pagina de
+// codigo, datos pasados los 20000 bytes, salida 83) y
+// marcador CHASEOS_RUST_LOADER_MULTIPAGE_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
-// este espacio de usuario (sin ELF ni relocalizacion todavia).
+// este espacio de usuario (sin ELF ni relocalizacion todavia,
+// y un Go completo aun pasa de estos techos).
 package main
 
 import (

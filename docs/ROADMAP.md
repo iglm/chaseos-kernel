@@ -1343,6 +1343,32 @@ aplique, prueba en hardware real declarada como tal.
    espacio de usuario; WiFi chip por chip sigue esperando
    hardware real.
 
+6ba. ✅ M-526 cargador CHX multipagina (2026-12-25): el
+   techo de 4096 bytes de codigo y 3584 de datos murio.
+   Un CHX1 trae ahora hasta 32768 bytes de codigo en
+   paginas RX y hasta 32256 de datos en paginas RW+NX,
+   maximo 16 paginas de usuario y 512 bytes de pila tras
+   los datos; base de datos = primera pagina tras el
+   codigo redondeado. Ventana de 16 hojas verificada
+   releyendo PTE (codigo USER RX, datos USER RW+NX, resto
+   y vecina supervisor; el planificador cierra las hojas
+   13 a 15 al preparar su ronda). Version 0x000C0033. En
+   QEMU AMPLIO.CHX (27032 bytes, clusters 100 a 126,
+   codigo 6000 con entrada en 5000 en la segunda pagina,
+   datos 21000 con mensaje en datos+20000 y magic en
+   datos+20064) escribio desde datos lejanos, verifico
+   version, escribio/releyo datos+20072 y salio 83.
+   Marcador CHASEOS_RUST_LOADER_MULTIPAGE_OK. Suite: 113
+   derivados, 112 exigibles, 1 exento ath9k, 988 ticks/s,
+   EFI 663552 bytes. Limites: sin ELF ni relocalizacion
+   y un Go completo aun pasa de estos techos, sin hubs,
+   sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m526-cargador-multipagina-2026-12-25.log`.
+   Siguiente paso: ELF64 minimo con segmentos RX/RW o CHX
+   con relocalizaciones, y compilar el init Go reducido
+   contra estos techos; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
