@@ -1426,6 +1426,33 @@ aplique, prueba en hardware real declarada como tal.
    el init Go reducido; WiFi chip por chip sigue
    esperando hardware real.
 
+6bd. ✅ M-534 cargador ELF64 ET_DYN estatico con
+   relocalizaciones (2026-12-25): PT_DYNAMIC unico dentro
+   de un PT_LOAD RW validado etiqueta por etiqueta
+   (DT_NEEDED/DT_JMPREL/PT_INTERP y etiquetas desconocidas
+   rechazados limpios: sin enlazado dinamico), hasta 64
+   R_X86_64_RELATIVE sin simbolo con destino alineado en
+   RW, valor dentro de la imagen y sin destinos repetidos,
+   aplicadas con la direccion real de carga antes de los
+   permisos W^X. Version 0x000C0036. En QEMU INITPIE.ELF
+   compilado en cada corrida con cc -static-pie desde
+   init-pie/pie.c (14192 bytes, clusters 170 a 183,
+   codigo+rodata 1410, datos 440, entrada 4106, 2
+   relocalizaciones) verifico punteros a .rodata y a
+   funcion relocalizados contra rip, BSS en cero, .data,
+   version, argumentos y RAM, y salio 86. Marcador
+   CHASEOS_RUST_LOADER_ELF_PIE_OK. Suite: 116 derivados,
+   115 exigibles, 1 exento ath9k, 1001 ticks/s, EFI
+   671744 bytes. Limites: sin enlazado dinamico ni
+   simbolos, el Go completo aun pasa de los techos y
+   todavia no corre encima, sin hubs, sin WiFi real
+   todavia. Evidencia
+   `evidencia/prueba-qemu-m534-elf-pie-relocalizaciones-2026-12-25.log`.
+   Siguiente paso: ampliar techos/ventana o compilar el
+   init Go reducido contra ellos ahora que RELATIVE ya no
+   es el freno; WiFi chip por chip sigue esperando
+   hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

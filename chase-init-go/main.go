@@ -274,24 +274,31 @@
 // acaso ni perder constancia por no saber. Verificado
 // desde anillo 3 con CHASEOS_RUST_INIT_LOG_DIRTY_OK.
 // Contrato del cargador multipagina (M-526) y ELF64
-// (M-528/M-533): el programa que lance este init puede ser
-// un CHX1 o un ELF64 ET_EXEC x86-64 de herramienta real,
+// (M-528/M-533/M-534): el programa que lance este init
+// puede ser un CHX1, un ELF64 ET_EXEC x86-64 de
+// herramienta real o un ET_DYN estatico (-static-pie) con
+// PT_DYNAMIC validado sin DT_NEEDED ni DT_JMPREL y hasta
+// 64 relocalizaciones R_X86_64_RELATIVE aplicadas con la
+// direccion real de carga,
 // con hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni
 // por pagina mezclada), segmentos GNU de solo lectura y
 // BSS en cero, hasta 32768 bytes de codigo+rodata y 32256
 // de datos, con imagen mas pila en 16 paginas de usuario
 // como maximo. La imagen conserva la distribucion relativa
 // de sus segmentos: el programa se direcciona con rip
-// (-fpie), sin relocalizaciones ni enlazado dinamico
-// todavia, y la version de la ventanilla es 0x000C0035.
+// (-fpie), sin enlazado dinamico todavia, y la version de
+// la ventanilla es 0x000C0036.
 // Probado en QEMU con AMPLIO.CHX (salida 83,
 // CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
 // 84, CHASEOS_RUST_LOADER_ELF_OK) e INITELF.ELF compilado
 // con cc desde init-elf/init.c (salida 85,
-// CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK).
+// CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK) e INITPIE.ELF
+// -static-pie desde init-pie/pie.c (salida 86,
+// CHASEOS_RUST_LOADER_ELF_PIE_OK).
 // El binario Go todavia no corre encima: falta compilarlo
-// para este espacio de usuario sin relocalizaciones y bajo
-// estos techos, y un Go completo aun pasa de ellos.
+// para este espacio de usuario bajo estos techos (las
+// relocalizaciones RELATIVE ya no son el freno), y un Go
+// completo aun pasa de ellos.
 package main
 
 import (

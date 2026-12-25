@@ -2912,10 +2912,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0035 (etapa 12, revision 47:
-//     M-533 con cargador ELF64 de herramienta real: varios
-//     PT_LOAD R/RX/RW y segmentos GNU de solo lectura,
-//     distribucion relativa conservada y BSS en cero).
+//   3 version: devuelve 0x000C0036 (etapa 12, revision 48:
+//     M-534 con cargador ELF64 ET_DYN estatico y
+//     relocalizaciones R_X86_64_RELATIVE validadas, sobre
+//     el ELF de herramienta real de M-533).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3336,7 +3336,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0035;
+const SYSCALL_VERSION: u64 = 0x000C_0036;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5962,7 +5962,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0035",
+    "cmp rax, 0x000c0036",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7286,7 +7286,7 @@ unsafe fn prepare_user_pages_inner(
         (code, 0usize, code_copy_len),
         (data, code_pages * 4096, data_copy_len),
     ];
-    prepare_user_pages_plan(&copies, &page_kinds, total_pages)
+    prepare_user_pages_plan(&copies, &[], &page_kinds, total_pages)
 }
 
 // M-533: plan generico de paginas de usuario. Cada copia es
@@ -7300,6 +7300,7 @@ unsafe fn prepare_user_pages_inner(
 // los permisos finales se verifican releyendo cada hoja.
 unsafe fn prepare_user_pages_plan(
     copies: &[(*const u8, usize, usize)],
+    relocs: &[(usize, usize)],
     page_kinds: &[u8; 16],
     total_pages: usize,
 ) -> Option<(u64, bool, bool, bool, u64)> {
@@ -7311,6 +7312,18 @@ unsafe fn prepare_user_pages_plan(
             return None;
         }
         if dest.checked_add(len).map_or(true, |end| end > total_pages * 4096) {
+            return None;
+        }
+    }
+    // M-534: relocalizaciones RELATIVE ya validadas por el
+    // cargador ELF: (destino en la ventana, desplazamiento
+    // del valor desde la base). Se revalidan aqui antes de
+    // tocar una PTE, como todo el plan.
+    for &(dest, valor) in relocs {
+        if dest % 8 != 0
+            || dest.checked_add(8).map_or(true, |end| end > total_pages * 4096)
+            || valor >= total_pages * 4096
+        {
             return None;
         }
     }
@@ -7382,6 +7395,17 @@ unsafe fn prepare_user_pages_plan(
             let byte = ptr::read_volatile(src.add(i));
             ptr::write_volatile((page as *mut u8).add(dest + i), byte);
         }
+    }
+    // M-534: aplicar las relocalizaciones con las paginas
+    // todavia escribibles de supervisor, antes de los
+    // permisos W^X definitivos: el valor es la direccion
+    // real de carga (base de la ventana + desplazamiento),
+    // nunca la vaddr del archivo.
+    for &(dest, valor) in relocs {
+        ptr::write_volatile(
+            (page as *mut u8).add(dest) as *mut u64,
+            page + valor as u64,
+        );
     }
     // Permisos finales W^X por clase de pagina; el resto de
     // la ventana de 16 vuelve a supervisor: nadie hereda
@@ -14010,9 +14034,13 @@ unsafe fn report_fat_write() {
 // <= 32768, datos <= 32256, imagen + pila <= 16 paginas) y
 // entrada dentro de un RX. La imagen conserva la
 // distribucion relativa de sus PT_LOAD en la ventana de
-// usuario: el programa debe direccionarse con rip (-fpie),
-// sin relocalizaciones ni enlazado dinamico todavia; las
-// vaddr ELF no son su direccion de carga. Limites honestos:
+// usuario: el programa debe direccionarse con rip (-fpie);
+// las vaddr ELF no son su direccion de carga. M-534: tambien
+// un ELF64 ET_DYN estatico (-static-pie) con su PT_DYNAMIC
+// validado entero (sin DT_NEEDED ni DT_JMPREL: eso seria
+// enlazado dinamico) y hasta 64 relocalizaciones
+// R_X86_64_RELATIVE aplicadas con la direccion real de
+// carga antes de fijar los permisos W^X. Limites honestos:
 // un programa cargado a la vez
 // (reusa el par de paginas de usuario, no entra a la ronda
 // del planificador todavia), solo raiz 8.3 de FAT12/16 de
@@ -14053,6 +14081,13 @@ struct LoaderHeader {
     // CHX1 quedan vacios y manda el camino de siempre.
     elf_copies: [(usize, usize, usize); 8],
     elf_copy_count: usize,
+    // M-534: relocalizaciones R_X86_64_RELATIVE ya validadas
+    // (destino y valor, ambos desplazamientos en la ventana)
+    // y si el ELF es ET_DYN estatico. En CHX1 y ET_EXEC
+    // quedan vacias/falso.
+    elf_relocs: [(usize, usize); 64],
+    elf_reloc_count: usize,
+    elf_es_dyn: bool,
     elf_page_kinds: [u8; 16],
     elf_total_pages: usize,
 }
@@ -14323,6 +14358,9 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
         es_elf: false,
         elf_copies: [(0, 0, 0); 8],
         elf_copy_count: 0,
+        elf_relocs: [(0, 0); 64],
+        elf_reloc_count: 0,
+        elf_es_dyn: false,
         elf_page_kinds: [0; 16],
         elf_total_pages: 0,
     })
@@ -14369,8 +14407,12 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             return Err("relleno de identificacion ELF distinto de cero");
         }
     }
-    if loader_u16(16) != 2 {
-        return Err("tipo ELF no es ET_EXEC");
+    // M-534: ET_EXEC (2) de siempre o ET_DYN (3) estatico
+    // (-static-pie) con relocalizaciones RELATIVE validadas
+    // abajo. Ningun otro tipo.
+    let e_type = loader_u16(16);
+    if e_type != 2 && e_type != 3 {
+        return Err("tipo ELF no es ET_EXEC ni ET_DYN");
     }
     if loader_u16(18) != 62 {
         return Err("maquina ELF no es x86-64");
@@ -14405,10 +14447,45 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     // (offset, vaddr, filesz, memsz, flags) de cada PT_LOAD.
     let mut loads = [(0u64, 0u64, 0u64, 0u64, 0u32); 8];
     let mut load_count = 0usize;
+    // M-534: PT_DYNAMIC unico del ET_DYN estatico
+    // (offset, vaddr, filesz); se valida tras los PT_LOAD.
+    let mut dynamic: Option<(u64, u64, u64)> = None;
     for i in 0..phnum {
         let off = (phoff + i * 56) as usize;
         let p_type = loader_u32(off);
         let flags = loader_u32(off + 4);
+        if p_type == 2 {
+            // PT_DYNAMIC: solo en ET_DYN estatico, uno solo,
+            // entradas de 16 bytes dentro del archivo. Su
+            // contenido se valida entero mas abajo: sin
+            // NEEDED ni JMPREL no hay enlazado dinamico, solo
+            // relocalizaciones RELATIVE del propio binario.
+            if e_type != 3 {
+                return Err("PT_DYNAMIC en ELF que no es ET_DYN");
+            }
+            if dynamic.is_some() {
+                return Err("mas de un PT_DYNAMIC ELF");
+            }
+            if flags != 6 {
+                return Err("PT_DYNAMIC ELF no es RW");
+            }
+            let d_offset = loader_u64(off + 8);
+            let d_vaddr = loader_u64(off + 16);
+            let d_filesz = loader_u64(off + 32);
+            let d_memsz = loader_u64(off + 40);
+            if d_filesz == 0 || d_filesz % 16 != 0 || d_filesz != d_memsz {
+                return Err("tamano PT_DYNAMIC ELF no valido");
+            }
+            match d_offset.checked_add(d_filesz) {
+                Some(end) if end <= file_size as u64 => {}
+                _ => return Err("PT_DYNAMIC ELF fuera del archivo"),
+            }
+            dynamic = Some((d_offset, d_vaddr, d_filesz));
+            continue;
+        }
+        if p_type == 3 {
+            return Err("ELF con interprete PT_INTERP no soportado");
+        }
         if p_type != 1 {
             // No cargables que una herramienta real emite y
             // que no piden nada al cargador: notas, propiedad
@@ -14546,6 +14623,137 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     if !entry_ok {
         return Err("entrada ELF fuera del segmento RX");
     }
+    // M-534: ET_DYN estatico. Exige su PT_DYNAMIC dentro de
+    // un PT_LOAD RW y solo acepta las etiquetas que emite
+    // -static-pie sin dependencias: cualquier NEEDED, JMPREL,
+    // REL o etiqueta desconocida se rechaza limpio, porque
+    // eso ya seria enlazado dinamico de verdad. Las unicas
+    // relocalizaciones son R_X86_64_RELATIVE (tipo 8, sin
+    // simbolo) con destino alineado dentro de un PT_LOAD RW
+    // y valor dentro de la imagen; maximo 64, sin destinos
+    // repetidos. Todo se valida antes de tocar paginas.
+    let mut relocs = [(0usize, 0usize); 64];
+    let mut reloc_count = 0usize;
+    if e_type == 3 {
+        let (d_offset, d_vaddr, d_filesz) = match dynamic {
+            Some(v) => v,
+            None => return Err("ET_DYN sin PT_DYNAMIC"),
+        };
+        let dyn_en_rw = loads.iter().any(|&(off, vaddr, filesz, _, flags)| {
+            flags == 6
+                && d_vaddr >= vaddr
+                && d_vaddr + d_filesz <= vaddr + filesz
+                && d_offset == off + (d_vaddr - vaddr)
+        });
+        if !dyn_en_rw {
+            return Err("PT_DYNAMIC fuera de un PT_LOAD RW");
+        }
+        let mut rela_vaddr: Option<u64> = None;
+        let mut rela_sz: u64 = 0;
+        let mut rela_count_tag: Option<u64> = None;
+        let mut vio_nulo = false;
+        for i in 0..(d_filesz / 16) {
+            let off = (d_offset + i * 16) as usize;
+            let tag = loader_u64(off) as i64;
+            let valor = loader_u64(off + 8);
+            match tag {
+                0 => {
+                    vio_nulo = true;
+                    break;
+                }
+                // STRTAB, SYMTAB, STRSZ, DEBUG, FLAGS,
+                // FLAGS_1, GNU_HASH: metadatos del propio
+                // binario, no piden nada al cargador.
+                5 | 6 | 10 | 21 | 30 | 0x6fff_fffb | 0x6fff_fef5 => {}
+                11 => {
+                    if valor != 24 {
+                        return Err("SYMENT dinamico ELF no es 24");
+                    }
+                }
+                7 => {
+                    if rela_vaddr.is_some() {
+                        return Err("mas de un DT_RELA ELF");
+                    }
+                    rela_vaddr = Some(valor);
+                }
+                8 => rela_sz = valor,
+                9 => {
+                    if valor != 24 {
+                        return Err("RELAENT dinamico ELF no es 24");
+                    }
+                }
+                0x6fff_fff9 => rela_count_tag = Some(valor),
+                1 => return Err("ELF dinamico con DT_NEEDED no soportado"),
+                23 => return Err("ELF dinamico con DT_JMPREL no soportado"),
+                _ => return Err("etiqueta dinamica ELF no soportada"),
+            }
+        }
+        if !vio_nulo {
+            return Err("PT_DYNAMIC ELF sin DT_NULL");
+        }
+        if rela_sz % 24 != 0 {
+            return Err("DT_RELASZ ELF no es multiplo de 24");
+        }
+        let total_rela = (rela_sz / 24) as usize;
+        if total_rela > 64 {
+            return Err("demasiadas relocalizaciones ELF");
+        }
+        if let Some(conteo) = rela_count_tag {
+            if conteo != total_rela as u64 {
+                return Err("DT_RELACOUNT ELF no coincide con DT_RELASZ");
+            }
+        }
+        if total_rela > 0 {
+            let rela_vaddr = match rela_vaddr {
+                Some(v) => v,
+                None => return Err("DT_RELASZ ELF sin DT_RELA"),
+            };
+            // La tabla RELA vive en el archivo dentro de un
+            // PT_LOAD: se traduce vaddr a offset por el
+            // segmento que la contiene entera.
+            let rela_offset = loads.iter().find_map(|&(off, vaddr, filesz, _, _)| {
+                if rela_vaddr >= vaddr && rela_vaddr + rela_sz <= vaddr + filesz {
+                    Some(off + (rela_vaddr - vaddr))
+                } else {
+                    None
+                }
+            });
+            let rela_offset = match rela_offset {
+                Some(v) => v,
+                None => return Err("tabla RELA ELF fuera de los PT_LOAD"),
+            };
+            for i in 0..total_rela {
+                let off = (rela_offset as usize) + i * 24;
+                let r_offset = loader_u64(off);
+                let r_info = loader_u64(off + 8);
+                let r_addend = loader_u64(off + 16) as i64;
+                if r_info & 0xFFFF_FFFF != 8 || r_info >> 32 != 0 {
+                    return Err("relocalizacion ELF no es RELATIVE sin simbolo");
+                }
+                if r_addend < 0
+                    || (r_addend as u64) < image_base
+                    || (r_addend as u64) >= max_end
+                {
+                    return Err("valor de relocalizacion ELF fuera de la imagen");
+                }
+                let destino_en_rw = loads.iter().any(|&(_, vaddr, _, memsz, flags)| {
+                    flags == 6
+                        && r_offset >= vaddr
+                        && r_offset + 8 <= vaddr + memsz
+                });
+                if r_offset % 8 != 0 || !destino_en_rw {
+                    return Err("destino de relocalizacion ELF fuera de un RW");
+                }
+                let destino = (r_offset - image_base) as usize;
+                if relocs[..reloc_count].iter().any(|&(d, _)| d == destino) {
+                    return Err("destino de relocalizacion ELF repetido");
+                }
+                relocs[reloc_count] =
+                    (destino, (r_addend as u64 - image_base) as usize);
+                reloc_count += 1;
+            }
+        }
+    }
     Ok(LoaderHeader {
         entry: (entry - image_base) as usize,
         code_off: 0,
@@ -14557,6 +14765,9 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         es_elf: true,
         elf_copies: copies,
         elf_copy_count: load_count,
+        elf_relocs: relocs,
+        elf_reloc_count: reloc_count,
+        elf_es_dyn: e_type == 3,
         elf_page_kinds: page_kinds,
         elf_total_pages: total_pages,
     })
@@ -14633,6 +14844,7 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         }
         prepare_user_pages_plan(
             &copias[..header.elf_copy_count],
+            &header.elf_relocs[..header.elf_reloc_count],
             &header.elf_page_kinds,
             header.elf_total_pages,
         )
@@ -14667,11 +14879,16 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
     print_u64(header.data_size as u64);
     print(" entrada ");
     print_u64(header.entry as u64);
-    print(if header.es_elf {
+    print(if header.elf_es_dyn {
+        " formato ELF64 ET_DYN relocalizaciones "
+    } else if header.es_elf {
         " formato ELF64"
     } else {
         " formato CHX1"
     });
+    if header.elf_es_dyn {
+        print_u64(header.elf_reloc_count as u64);
+    }
     print(" pagina RX ");
     print_hex(page, 16);
     print("\n");
@@ -14761,6 +14978,15 @@ unsafe fn report_loader() {
     // conservada. Verifica BSS en cero, .data, mensaje en
     // .rodata, version nueva, argumentos y RAM, y sale 85.
     let initelf = loader_run(b"INITELF.ELF chase-init");
+    // M-534: INITPIE.ELF es el mismo ensayo compilado como
+    // PIE estatico (init-pie/pie.c, -static-pie): ET_DYN con
+    // PT_DYNAMIC y relocalizaciones R_X86_64_RELATIVE para
+    // su puntero a .rodata y su puntero a funcion. Solo sale
+    // 86 si el cargador aplico las relocalizaciones con la
+    // direccion real de carga: sin aplicarlas, los punteros
+    // valdrian su vaddr del archivo y la comparacion contra
+    // la direccion rip fallaria.
+    let initpie = loader_run(b"INITPIE.ELF chase-init");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -14822,6 +15048,14 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_ELF_TOOLCHAIN_OK\n");
     } else {
         print("cargador: la verificacion ELF compilado no paso, sin OK\n");
+    }
+    // M-534: el marcador PIE solo sale si el ET_DYN estatico
+    // salio 86 (punteros relocalizados verificados en anillo
+    // 3) y el nucleo sigue vivo en la version nueva.
+    if initpie == Ok(86) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_ELF_PIE_OK\n");
+    } else {
+        print("cargador: la verificacion ELF PIE no paso, sin OK PIE\n");
     }
 }
 

@@ -2527,3 +2527,40 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m533-elf-herramienta-real-2026-12-25.log`.
+
+- **Cargador ELF64 ET_DYN estático con relocalizaciones**
+  (M-534, marcador `CHASEOS_RUST_LOADER_ELF_PIE_OK`, versión
+  de la ventanilla `0x000C0036`): el cargador ya acepta un
+  PIE estático (`gcc -static-pie`), es decir un ELF64
+  `ET_DYN` con su `PT_DYNAMIC` dentro de un `PT_LOAD` RW,
+  validado etiqueta por etiqueta: `DT_NEEDED` y `DT_JMPREL`
+  se rechazan limpios porque eso ya sería enlazado
+  dinámico de verdad, igual que `PT_INTERP`, cualquier
+  etiqueta desconocida, un `DT_RELACOUNT` que no coincida
+  o más de 64 relocalizaciones. Las únicas
+  relocalizaciones aceptadas son `R_X86_64_RELATIVE` sin
+  símbolo, con destino alineado a 8 dentro de un segmento
+  RW, valor dentro de la imagen y sin destinos repetidos;
+  se aplican con la dirección real de carga mientras las
+  páginas aún son escribibles de supervisor, antes de
+  fijar los permisos W^X definitivos. La prueba es
+  `init-pie/pie.c`, el mismo ensayo del init compilado en
+  cada corrida con `cc -nostdlib -static-pie -Os -fpie
+  -fno-plt -Wl,-z,separate-code` (14192 bytes, clusters
+  170 a 183, código+rodata 1410, datos 440, entrada en el
+  desplazamiento 4106, 2 relocalizaciones): verifica en
+  anillo 3 que su puntero a `.rodata` y su puntero a
+  función guardados en datos quedaron relocalizados
+  —comparados contra la dirección que da el
+  direccionamiento con `rip`, así que sin relocalizar
+  valdrían su vaddr del archivo y fallaría—, además de
+  BSS en cero, `.data`, versión nueva, argumentos
+  `chase-init` y RAM usable, y salió 86. Suite: 116
+  marcadores derivados, 115 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 1001 ticks/s,
+  EFI 671744 bytes. Límites honestos: sin enlazado
+  dinámico ni símbolos (solo RELATIVE), el binario Go
+  completo todavía no corre encima (pasa de los techos),
+  sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m534-elf-pie-relocalizaciones-2026-12-25.log`.
