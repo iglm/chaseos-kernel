@@ -754,6 +754,30 @@ aplique, prueba en hardware real declarada como tal.
    ampliado), rotacion o persistencia del registro en
    disco acotado, o la ventanilla de red para el init;
    WiFi chip por chip sigue esperando hardware real.
+6ah. ✅ M-498 rotacion del registro fechado del init
+   (2026-12-24): si una linea nueva no cabe entera en los
+   4096 bytes, el nucleo descarta lineas completas mas
+   viejas hasta que quepa (nunca una cortada a medias) y
+   cuenta las descartadas, en vez de devolver `-28`
+   perdiendo lo nuevo; `registro` muestra las rotadas
+   fuera. Version de la ventanilla `0x000C001B`. En QEMU:
+   80 lineas numeradas largas por la llamada 16 sin
+   rechazos, guardadas 31, bytes 3999, rotadas fuera 51,
+   ultima (079) entera y primera (000) fuera, empieza en
+   `[` y termina en salto; `registro`: lineas 32, bytes
+   4061 de 4096, rotadas fuera 51. Marcador
+   `CHASEOS_RUST_INIT_LOG_ROTATE_OK`. Suite: 95 derivados,
+   94 exigibles, 1 exento ath9k, 961 ticks/s. Limites:
+   registro solo en memoria sin disco todavia, el binario
+   Go aun no corre encima (sin ELF ni relocalizacion),
+   sin hubs, sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m498-init-log-rotate-2026-12-24.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), persistencia del registro en disco acotado,
+   o la ventanilla de red para el init; WiFi chip por chip
+   sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

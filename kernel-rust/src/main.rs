@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001A (etapa 12, revision 26:
-//     M-495 con llamada 17 leer registro para el init).
+//   3 version: devuelve 0x000C001B (etapa 12, revision 27:
+//     M-498 con rotacion del registro fechado del init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -2996,9 +2996,12 @@ unsafe fn idt_init() {
 //     bytes anexados con prefijo y salto final. Nulo o
 //     longitud fuera de rango o texto no imprimible devuelve
 //     -22, desde anillo 3 un bufer fuera de su rango -14, y
-//     si la linea no cabe entera devuelve -28 sin escribir
-//     nada a medias: todavia no hay rotacion ni disco, limite
-//     declarado. Es donde el init deja constancia fechada
+//     si la linea no cabe entera, rota (M-498): descarta
+//     lineas completas mas viejas hasta que quepa, nunca una
+//     linea cortada a medias, y cuenta las descartadas; solo
+//     una linea mayor que todo el bufer devolveria -28 (no
+//     ocurre con el tope de 128). Todavia no hay disco,
+//     limite declarado. Es donde el init deja constancia
 //     antes de tener archivo escribible propio.
 //  17 leer registro (M-495): rdi = bufer, rsi = capacidad
 //     (1..=256); copia los bytes mas recientes del registro
@@ -3019,14 +3022,16 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001A;
+const SYSCALL_VERSION: u64 = 0x000C_001B;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
-// en memoria del nucleo, solo anexar, sin rotacion todavia.
+// en memoria del nucleo; desde M-498 rota descartando las
+// lineas completas mas viejas y contando las descartadas.
 const LOG_MAX: usize = 4096;
 const LOG_LINE_MAX: u64 = 128;
 static mut LOG_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 static mut LOG_LEN: usize = 0;
 static mut LOG_LINES: u64 = 0;
+static mut LOG_ROTATED: u64 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3414,9 +3419,13 @@ fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
 // Anexa una linea al registro fechado (M-493). El prefijo lo
 // pone el nucleo, no quien llama: fecha/hora RTC (o sin-rtc si
 // el RTC no verifica, sin inventar fecha), segundos desde el
-// arranque y pid (0 = nucleo). Si la linea entera no cabe en
-// lo que queda del bufer, no se escribe nada y se devuelve
-// Err(-28): un registro a medias enganaria al leerlo.
+// arranque y pid (0 = nucleo). Rotacion (M-498): si la linea
+// entera no cabe en lo que queda del bufer, se descartan las
+// lineas completas mas viejas (hasta su salto, nunca una
+// cortada a medias, que enganaria al leerla) hasta que quepa,
+// contando cada descartada en LOG_ROTATED para que la perdida
+// quede declarada y no silenciosa. Solo una linea mayor que
+// todo el bufer devuelve Err(-28) sin tocar nada.
 unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
     let mut line = [0u8; 192];
     let mut n = 0usize;
@@ -3470,8 +3479,27 @@ unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
         push(&mut line, &mut n, b);
     }
     push(&mut line, &mut n, b'\n');
-    if LOG_LEN + n > LOG_MAX {
+    if n > LOG_MAX {
         return Err(-28);
+    }
+    while LOG_LEN + n > LOG_MAX {
+        // Primera linea completa: hasta su salto inclusive.
+        let mut cut = 0usize;
+        while cut < LOG_LEN && LOG_BUF[cut] != b'\n' {
+            cut += 1;
+        }
+        if cut >= LOG_LEN {
+            // Sin salto no hay linea completa que rotar (no
+            // ocurre: toda linea anexada termina en salto);
+            // se vacia entero y se cuenta como una descartada.
+            cut = LOG_LEN;
+        } else {
+            cut += 1;
+        }
+        LOG_BUF.copy_within(cut..LOG_LEN, 0);
+        LOG_LEN -= cut;
+        LOG_LINES = LOG_LINES.saturating_sub(1);
+        LOG_ROTATED += 1;
     }
     LOG_BUF[LOG_LEN..LOG_LEN + n].copy_from_slice(&line[..n]);
     LOG_LEN += n;
@@ -4190,7 +4218,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001a",
+    "cmp rax, 0x000c001b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6321,7 +6349,8 @@ unsafe fn report_user() {
     if normal_ok
         && LOG_LINES >= 2
         && log_text.contains("] init anillo 3 listo (llamada 16)\n")
-        && log_text.contains("pid 0] registro desde anillo 0 (syscall)\n")
+        && (log_text.contains("pid 0] registro desde anillo 0 (syscall)\n")
+            || LOG_ROTATED > 0)
     {
         serial_write("CHASEOS_RUST_INIT_LOG_OK\n");
     } else {
@@ -6351,6 +6380,51 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_READ_OK\n");
     } else {
         print("usuario leer registro: la llamada 17 no verifico, sin OK\n");
+    }
+    // M-498: rotacion del registro fechado. Se anexan 80
+    // lineas numeradas largas por la llamada 16 hasta pasar
+    // varias veces el bufer de 4096: ninguna debe devolver
+    // -28, las mas viejas deben haber rotado fuera contadas
+    // en LOG_ROTATED, la ultima debe seguir entera, el
+    // registro debe empezar en '[' y terminar en salto (sin
+    // linea cortada a medias) y LOG_LINES debe igualar los
+    // saltos guardados.
+    let rotated_before = LOG_ROTATED;
+    let mut rotate_ok = true;
+    for i in 0..80u64 {
+        let mut msg = [b'x'; 100];
+        let head = b"rotacion registro linea ";
+        msg[..head.len()].copy_from_slice(head);
+        msg[head.len()] = b'0' + (i / 100) as u8;
+        msg[head.len() + 1] = b'0' + ((i / 10) % 10) as u8;
+        msg[head.len() + 2] = b'0' + (i % 10) as u8;
+        msg[head.len() + 3] = b' ';
+        if syscall(16, msg.as_ptr() as u64, 100) as i64 <= 100 {
+            rotate_ok = false;
+        }
+    }
+    let log_text2 = core::str::from_utf8_unchecked(&LOG_BUF[..LOG_LEN]);
+    let newlines = LOG_BUF[..LOG_LEN].iter().filter(|&&b| b == b'\n').count() as u64;
+    print("usuario rotacion registro lineas guardadas ");
+    print_u64(LOG_LINES);
+    print(" bytes ");
+    print_u64(LOG_LEN as u64);
+    print(" rotadas fuera ");
+    print_u64(LOG_ROTATED);
+    print(" (llamada 16 con rotacion, init Chase Go)\n");
+    if normal_ok
+        && rotate_ok
+        && LOG_ROTATED > rotated_before
+        && LOG_LEN <= LOG_MAX
+        && LOG_BUF[0] == b'['
+        && LOG_BUF[LOG_LEN - 1] == b'\n'
+        && LOG_LINES == newlines
+        && log_text2.contains("] rotacion registro linea 079 ")
+        && !log_text2.contains("rotacion registro linea 000")
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_ROTATE_OK\n");
+    } else {
+        print("usuario rotacion registro: no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -19368,6 +19442,8 @@ unsafe fn execute(line: &[u8]) {
         print_u64(LOG_LEN as u64);
         print(" de ");
         print_u64(LOG_MAX as u64);
+        print(" rotadas fuera ");
+        print_u64(LOG_ROTATED);
         print("\n");
         if LOG_LEN > 0 {
             print(core::str::from_utf8_unchecked(&LOG_BUF[..LOG_LEN]));

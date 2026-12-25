@@ -23,9 +23,15 @@
 // arranque y pid puesto por el nucleo; devuelve los bytes
 // anexados con prefijo, -22 si el texto no es imprimible o
 // la longitud sale de rango, -14 si el bufer sale del rango
-// del proceso y -28 si la linea no cabe entera (sin rotacion
-// ni disco todavia). El comando `registro` lo relee.
-// Verificada desde anillo 3 con CHASEOS_RUST_INIT_LOG_OK.
+// del proceso. Si la linea no cabe entera, el nucleo rota
+// (M-498): descarta las lineas completas mas viejas hasta
+// que quepa, contando las descartadas (el comando `registro`
+// muestra cuantas rotaron fuera); nunca queda una linea
+// cortada a medias y la perdida no es silenciosa. Sin disco
+// todavia: al apagar se pierde. El comando `registro` lo
+// relee. Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_LOG_OK y la rotacion con
+// CHASEOS_RUST_INIT_LOG_ROTATE_OK.
 // Contrato de lectura del registro (M-495): la llamada 17
 // leer registro copia la cola final mas reciente (capacidad
 // 1 a 256 bytes) al bufer del proceso y devuelve el total

@@ -1785,3 +1785,27 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   encima (sin ELF ni relocalización), sin hubs, sin WiFi
   real todavía. Evidencia
   `evidencia/prueba-qemu-m495-init-log-read-2026-12-24.log`.
+- **Rotación del registro fechado del init** (M-498,
+  marcador `CHASEOS_RUST_INIT_LOG_ROTATE_OK`, versión de la
+  ventanilla `0x000C001B`): cuando una línea nueva no cabe
+  entera en el registro acotado de 4096 bytes, el núcleo ya
+  no devuelve `-28` perdiendo lo nuevo; descarta las líneas
+  completas más viejas hasta que quepa, nunca una línea
+  cortada a medias, y cuenta cada descartada para que la
+  pérdida quede declarada. El comando `registro` muestra
+  cuántas rotaron fuera. En QEMU se anexaron 80 líneas
+  numeradas largas por la llamada 16 sin ningún rechazo:
+  `usuario rotacion registro lineas guardadas 31 bytes 3999
+  rotadas fuera 51`, la última línea (079) quedó entera, la
+  primera (000) ya no está, el registro empieza en `[` y
+  termina en salto, y `registro` mostró `lineas 32 bytes
+  4061 de 4096 rotadas fuera 51`. `chase-init-go` documenta
+  el contrato (`go vet` y `go test` verdes). Suite: 95
+  marcadores derivados, 94 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 961 ticks/s.
+  Límites honestos: el registro sigue solo en memoria (se
+  pierde al apagar, sin persistencia en disco todavía), el
+  binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía.
+  Evidencia
+  `evidencia/prueba-qemu-m498-init-log-rotate-2026-12-24.log`.

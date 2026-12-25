@@ -1,0 +1,1262 @@
+   Compiling chaseos-kernel v0.4.0 (/home/hatch/workspace/chaseos-kernel/kernel-rust)
+warning: variable does not need to be mutable
+   --> src/wifi_red.rs:283:9
+    |
+283 |     let mut verificar = |cond: bool, r: &mut ResultadoRed| {
+    |         ----^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> src/main.rs:3432:9
+     |
+3432 |     let mut push = |line: &mut [u8; 192], n: &mut usize, b: u8| {
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src/main.rs:3436:9
+     |
+3436 |     let mut push_num = |line: &mut [u8; 192], n: &mut usize, mut v: u64, width: usize| {
+     |         ----^^^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: enum `BarKind` is never used
+   --> src/iwlwifi.rs:248:10
+    |
+248 | pub enum BarKind {
+    |          ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `decode_bar0` is never used
+   --> src/iwlwifi.rs:256:8
+    |
+256 | pub fn decode_bar0(bar0: u32, bar1: u32) -> Option<(u64, BarKind)> {
+    |        ^^^^^^^^^^^
+
+warning: function `firmware_api_version` is never used
+   --> src/iwlwifi.rs:292:8
+    |
+292 | pub fn firmware_api_version(info: &DeviceInfo, file_name: &str) -> Option<u32> {
+    |        ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `pnvm_name_ok` is never used
+   --> src/iwlwifi.rs:311:8
+    |
+311 | pub fn pnvm_name_ok(info: &DeviceInfo, file_name: &str) -> bool {
+    |        ^^^^^^^^^^^^
+
+warning: constant `UCODE_TLV_MAGIC` is never used
+   --> src/iwlwifi.rs:329:11
+    |
+329 | pub const UCODE_TLV_MAGIC: u32 = 0x0a4c_5749;
+    |           ^^^^^^^^^^^^^^^
+
+warning: constant `UCODE_HEADER_LEN` is never used
+   --> src/iwlwifi.rs:331:11
+    |
+331 | pub const UCODE_HEADER_LEN: usize = 88;
+    |           ^^^^^^^^^^^^^^^^
+
+warning: enum `FirmwareError` is never used
+   --> src/iwlwifi.rs:334:10
+    |
+334 | pub enum FirmwareError {
+    |          ^^^^^^^^^^^^^
+
+warning: struct `UcodeHeader` is never constructed
+   --> src/iwlwifi.rs:342:12
+    |
+342 | pub struct UcodeHeader {
+    |            ^^^^^^^^^^^
+
+warning: function `le32` is never used
+   --> src/iwlwifi.rs:351:4
+    |
+351 | fn le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    |    ^^^^
+
+warning: function `parse_ucode_header` is never used
+   --> src/iwlwifi.rs:356:8
+    |
+356 | pub fn parse_ucode_header(bytes: &[u8]) -> Result<UcodeHeader, FirmwareError> {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: struct `Tlv` is never constructed
+   --> src/iwlwifi.rs:376:12
+    |
+376 | pub struct Tlv<'a> {
+    |            ^^^
+
+warning: struct `TlvIter` is never constructed
+   --> src/iwlwifi.rs:384:12
+    |
+384 | pub struct TlvIter<'a> {
+    |            ^^^^^^^
+
+warning: associated function `new` is never used
+   --> src/iwlwifi.rs:390:12
+    |
+389 | impl<'a> TlvIter<'a> {
+    | -------------------- associated function in this implementation
+390 |     pub fn new(bytes: &'a [u8]) -> Result<Self, FirmwareError> {
+    |            ^^^
+
+warning: enum `Stage` is never used
+   --> src/iwlwifi.rs:449:10
+    |
+449 | pub enum Stage {
+    |          ^^^^^
+
+warning: struct `BringUp` is never constructed
+   --> src/iwlwifi.rs:471:12
+    |
+471 | pub struct BringUp {
+    |            ^^^^^^^
+
+warning: associated items `new`, `stage`, `advance`, `can_scan`, and `wifi_working` are never used
+   --> src/iwlwifi.rs:476:12
+    |
+475 | impl BringUp {
+    | ------------ associated items in this implementation
+476 |     pub fn new() -> Self {
+    |            ^^^
+...
+482 |     pub fn stage(&self) -> Stage {
+    |            ^^^^^
+...
+488 |     pub fn advance(&mut self, next: Stage) -> Result<(), Stage> {
+    |            ^^^^^^^
+...
+507 |     pub fn can_scan(&self) -> bool {
+    |            ^^^^^^^^
+...
+512 |     pub fn wifi_working(&self) -> bool {
+    |            ^^^^^^^^^^^^
+
+warning: creating a mutable reference to mutable static
+    --> src/main.rs:3499:9
+     |
+3499 |         LOG_BUF.copy_within(cut..LOG_LEN, 0);
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable reference to mutable static
+     |
+     = note: mutable references to mutable statics are dangerous; it's undefined behavior if any other pointer to the static is used or if any other reference is created for the static while the mutable reference lives
+     = help: use a type that relies on "interior mutability" instead; to read more on this, visit <https://doc.rust-lang.org/reference/interior-mutability.html>
+     = note: for more information, see <https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html>
+     = note: `#[warn(static_mut_refs)]` (part of `#[warn(rust_2024_compatibility)]`) on by default
+
+warning: `chaseos-kernel` (bin "chaseos-kernel") generated 20 warnings (run `cargo fix --bin "chaseos-kernel" -p chaseos-kernel` to apply 3 suggestions)
+    Finished `release` profile [optimized] target(s) in 9.70s
+imagen FAT16 de prueba: datos en sector 161 HOLA.TXT 1500 bytes clusters 2->5, PROG.CHX 1358 bytes clusters 12->15, INIT.CHX 2153 bytes clusters 16->17->18
+nvme.img 16 MiB marca CHASEOS-NVME-M442
+ahci.img 16 MiB marca CHASEOS-AHCI-M442
+comando tecleado por teclado USB HID ejecutado en chase>
+caps lock USB: mayusculas, LED SET_REPORT y vuelta a minusculas verificados
+num/scroll lock USB: digitos numericos, LED combinados y salida larga con scroll congelado verificados
+repeticion USB: x mantenida produjo ristra de 72 x
+raton USB en indice de monitor 4
+movimiento y clic enviados al raton USB por el monitor
+teclado USB vivo tras desconexion en caliente del raton: eco tras-raton-fuera ejecutado
+raton USB reconectado en indice de monitor 5
+movimiento y clic enviados al raton USB reconectado por el monitor
+teclado USB vivo tras reconexion en caliente del raton: eco tras-raton-vuelto ejecutado
+boton version celda 8 41 objetivo 150 747 cursor 680 440
+clic USB sobre boton [version]: resaltado y version ejecutada de verdad
+doble clic: boton version celda 8 41 objetivo 150 747 cursor 150 747
+doble clic USB sobre boton [version]: una activacion marcada doble, version ejecutada una vez
+arrastre: boton version celda 8 41 objetivo 150 747 cursor 150 747
+arrastre USB desde [version]: distancia px 112 movimientos con boton 2 clics cancelados 1 version no ejecutada por el arrastre
+teclas de consola enviadas por monitor PS/2
+teclas enviadas por el teclado USB reconectado en caliente
+qemu-system-x86_64: terminating on signal 15 from pid 21696 (sh)
+Traceback (most recent call last):
+  File "<stdin>", line 30, in <module>
+  File "<stdin>", line 24, in recv_exact
+EOFError
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x4,0x0): Not Found
+BdsDxe: failed to load Boot0002 "UEFI QEMU NVMe Ctrl CHASEM442 1" from PciRoot(0x0)/Pci(0x7,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00): Not Found
+BdsDxe: failed to load Boot0003 "UEFI QEMU HARDDISK QM00013 " from PciRoot(0x0)/Pci(0x8,0x0)/Sata(0x0,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0004 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0004 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+ChaseOS nucleo hibrido etapa 11b
+Rust no_std, cero crates, Chase init.
+paginacion propia instalada cr3=0x000000000d6dd000 ventanas altas=0
+smp: MADT verificado, nucleos 2 bsp apic_id 0 lapic MADT 0x00000000fee00000 lapic MSR 0x00000000fee00000
+smp ap en linea: indice 1 apic_id 1 (leido de su LAPIC), trampolin 0x8000, queda en hlt seguro
+smp: AP en linea 1 de 1 (trampolin 0x8000 vector 8, INIT/SIPI por ICR)
+CHASEOS_RUST_SMP_OK
+ChaseOS nucleo hibrido etapa 11b
+Sin Linux ni Windows debajo: Rust habla con el hardware,
+Chase es el init. Escribe ayuda y pulsa Enter.
+Consola GOP: scroll, colores ANSI, historial con flechas.
+regiones del mapa: 125
+RAM usable MiB: 198
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+CHASEOS_RUST_EXIT_BOOT_OK
+CHASEOS_RUST_BOOT_OK
+[36mchase> [0mCHASEOS_RUST_TERMINAL_OK
+cursor
+cursor GOP visible 16x17 en x=652 y=407 de 1280x800, movimientos aplicados 1, veces limitado por borde 0, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 106/106 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0mcursor
+cursor GOP visible 16x17 en x=772 y=487 de 1280x800, movimientos aplicados 2, veces limitado por borde 0, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 106/106 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0mcursor
+cursor GOP visible 16x17 en x=1279 y=799 de 1280x800, movimientos aplicados 5, veces limitado por borde 5, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 1/1 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0mcursor
+cursor GOP visible 16x17 en x=0 y=0 de 1280x800, movimientos aplicados 11, veces limitado por borde 8, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 106/106 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0mcursor
+cursor GOP visible 16x17 en x=640 y=400 de 1280x800, movimientos aplicados 14, veces limitado por borde 8, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 106/106 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0mayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  disco     disco virtio-blk: lee sector 0 por DMA
+  fat       FAT12/16 solo lectura: raiz y HOLA.TXT
+  nvme      disco NVMe fisico solo lectura: Identify y bloque 0
+  ahci      disco SATA/AHCI solo lectura: IDENTIFY y sector 0
+  fatw      FAT escritura acotada: PRUEBA.TXT con diario datos/FAT/directorio
+  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS A/AAAA/CNAME
+  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP
+  wifi      WiFi M-444: pila 802.11 + deteccion ath9k/MT7921/Intel (sin hardware real todavia)
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
+  excepcion prueba IDT propia con int3
+  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
+  temporizador ticks APIC por interrupcion
+  teclado   teclado PS/2 por IRQ1 y su contador
+  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones
+  cursor    cursor GOP visible: posicion, pixeles y fondo verificados
+  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]
+  portapapeles texto copiado al arrastrar el raton USB sobre la consola (Ctrl-V pega, Ctrl-X corta la linea)
+  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS
+  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal
+  syscall   puerta int 0x80: escribir, ticks, version, errores
+  registro  registro fechado del init (llamada 16, acotado en memoria)
+  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio
+  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados
+  cargador  prueba CHX1 desde FAT: rechazos limpios y PROG.CHX en anillo 3 (sale 77)
+  cargar <archivo> [argumentos]  carga un binario CHX1 de la raiz FAT y lo ejecuta en anillo 3 con argumentos (llamada 13)
+  calibrar  mide APIC contra RTC y fija 1000 Hz
+  smp       nucleos MADT y AP arrancados por INIT/SIPI
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  consola   consola GOP: scroll, colores ANSI, borrado, historial
+  limpiar   limpia la pantalla (tambien Ctrl-L)
+  flechas   arriba/abajo historial, izquierda/derecha cursor
+  reiniciar / apagar
+[36mchase> [0minit
+Chase init (PID 1 conceptual) supervisa:
+  consola GOP + serial COM1 ... ok
+  teclado PS/2 por IRQ1 ....... ok (comando teclado)
+  raton PS/2 por IRQ12 ........ ok (comando raton)
+  cursor GOP visible .......... ok (comando cursor)
+  asignador de memoria ........ ok
+  GDT propia (0x08/0x10) ...... ok
+  paginacion propia 4 GiB ..... comando paginacion
+  IDT propia (int3) ........... ok
+  temporizador APIC (IRQ) ..... ok
+  calibracion APIC vs RTC ..... comando calibrar
+  reloj RTC + escaneo PCI ..... ok
+  disco virtio-blk legacy ..... comando disco
+  disco NVMe fisico ........... comando nvme (solo lectura, M-442)
+  disco SATA/AHCI ............. comando ahci (solo lectura, M-442)
+  FAT12/16 solo lectura ....... comando fat
+  FAT escritura acotada ....... comando fatw (PRUEBA.TXT, diario simple)
+  red virtio-net legacy ....... comando red (ARP + ping + DHCP + TCP + DNS)
+  red intel e1000/e1000e ...... comando e1000 (MAC + anillos RX/TX + ARP + ping)
+  audio AC97 .................. comando audio (salida + microfono)
+  usb xhci .................... comando usb (enumeracion EP0)
+  syscall int 0x80 ............ comando syscall (escribir/ticks/version)
+  entropia virtio-rng/CPU ..... comando rng (llamada 12)
+  agente Chase en Go .......... espera espacio de usuario
+CHASEOS_RUST_INIT_OK
+[36mchase> [0mmemoria
+regiones del mapa: 125
+RAM usable MiB: 198
+region mayor MiB: 163
+arena del nucleo MiB: 64 usados KiB: 0
+[36mchase> [0masignador
+asignador: 1 MiB reservado, patron verificado byte a byte: OK
+CHASEOS_RUST_ALLOC_OK
+[36mchase> [0mcpu
+CPU fabricante: AuthenticAMD
+[36mchase> [0msmp
+smp MADT nucleos 2 bsp apic_id 0 lapic MADT 0x00000000fee00000
+smp AP en linea 1 de 1 mascara 0x0002 trampolin 0x8000 vector 8 INIT/SIPI, AP en hlt seguro
+CHASEOS_RUST_SMP_OK
+[36mchase> [0mpci
+pci 0:0.0 vendedor 0x8086 dispositivo 0x29c0 clase 0x0600 intel
+pci 0:1.0 vendedor 0x1234 dispositivo 0x1111 clase 0x0300 qemu-vga
+pci 0:2.0 vendedor 0x1af4 dispositivo 0x1005 clase 0x00ff virtio
+pci 0:3.0 vendedor 0x1af4 dispositivo 0x1000 clase 0x0200 virtio
+pci 0:4.0 vendedor 0x1af4 dispositivo 0x1001 clase 0x0100 virtio
+pci 0:5.0 vendedor 0x8086 dispositivo 0x2415 clase 0x0401 intel
+pci 0:6.0 vendedor 0x1b36 dispositivo 0x000d clase 0x0c03
+pci 0:7.0 vendedor 0x1b36 dispositivo 0x0010 clase 0x0108
+pci 0:8.0 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:9.0 vendedor 0x8086 dispositivo 0x100e clase 0x0200 intel
+pci 0:31.0 vendedor 0x8086 dispositivo 0x2918 clase 0x0601 intel
+pci 0:31.2 vendedor 0x8086 dispositivo 0x2922 clase 0x0106 intel
+pci 0:31.3 vendedor 0x8086 dispositivo 0x2930 clase 0x0c05 intel
+dispositivos PCI encontrados: 13
+CHASEOS_RUST_PCI_OK
+[36mchase> [0mreloj
+reloj RTC: 2026-12-25 04:22:25 UTC (segun CMOS)
+CHASEOS_RUST_RTC_OK
+[36mchase> [0mdrivers
+drivers propios hoy: serial COM1, GOP, teclado PS/2 IRQ1, raton PS/2 IRQ12 con cursor GOP visible, RTC, PCI, CPUID, GDT, paginacion, APIC, virtio-blk legacy (disco), FAT12/16 lectura (fat) y escritura acotada con diario (fatw), virtio-net legacy ARP+ICMP+DHCP+TCP+DNS (red), intel e1000/e1000e ARP+ICMP por anillos DMA (e1000), audio AC97 salida+microfono DMA con IRQ PCI (audio), NVMe solo lectura (nvme), SATA/AHCI solo lectura (ahci), USB xHCI enumeracion EP0 + teclado HID persistente a la terminal (usb), virtio-rng legacy + RDRAND/RDSEED (rng), consola GOP con scroll/ANSI/historial (consola), SMP MADT INIT/SIPI con AP aparcados (smp), cargador CHX1 desde FAT (cargador/cargar)
+siguientes: TLS, FAT general (nombres, subdirectorios, varios clusters), USB bulk y raton HID, escritura NVMe/AHCI con diario, HDA, Wi-Fi chip por chip
+sin promesa falsa: Wi-Fi llega chip por chip; impresora fuera de lo basico
+[36mchase> [0mdisco
+disco virtio-blk legacy pci 0:4.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71007ed4
+sector 0 leido por DMA, usado idx 1 bytes 513 marca "CHASEOS-DISCO-ETAPA9" en desplazamiento 62
+CHASEOS_RUST_VIRTIO_BLK_OK
+[36mchase> [0mfat
+disco virtio-blk legacy pci 0:4.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71007ed4
+fat16 solo lectura: sectores/cluster 2 FAT en sector 1 raiz en sector 129 datos en sector 161 clusters 16303
+  CHASEOS (etiqueta de volumen)
+  HOLA.TXT cluster 2 bytes 1500
+  LEEME.TXT cluster 3 bytes 62
+  PROG.CHX cluster 12 bytes 1358
+  MALO.CHX cluster 10 bytes 48
+  GRANDE.CHX cluster 11 bytes 48
+  INIT.CHX cluster 16 bytes 2153
+contenido HOLA.TXT: "CHASEOS-FAT-ETAPA9B hola desde el kernel propio de ChaseOS. primer cluster del archivo, leido po"
+fat: HOLA.TXT leido 1500 de 1500 bytes en 2 clusters, entradas raiz 6
+CHASEOS_RUST_FAT_OK
+[36mchase> [0mfatw
+disco virtio-blk legacy pci 0:4.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71007ed4
+fatw: escritura acotada fat16 PRUEBA.TXT 77 bytes, copias FAT 2, flush virtio si
+fatw: diario datos->FAT->directorio, cluster nuevo 4, cluster viejo 0
+fatw: fase 1 datos escritos y releidos, flush ok
+fatw: fase 2 FAT marcadas y releidas, flush ok
+fatw: fase 3 directorio comprometido, flush ok
+fatw: PRUEBA.TXT creado cluster 4 bytes 77 releido y verificado, HOLA.TXT intacto si
+CHASEOS_RUST_FAT_WRITE_OK
+[36mchase> [0mfatw
+disco virtio-blk legacy pci 0:4.0 io 0x6500 capacidad MiB 16 cola 256 host-features 0x71007ed4
+fatw: escritura acotada fat16 PRUEBA.TXT 77 bytes, copias FAT 2, flush virtio si
+fatw: diario datos->FAT->directorio, cluster nuevo 6, cluster viejo 4
+fatw: fase 1 datos escritos y releidos, flush ok
+fatw: fase 2 FAT marcadas y releidas, flush ok
+fatw: fase 3 directorio comprometido, flush ok
+fatw: fase 4 cluster viejo liberado
+fatw: PRUEBA.TXT reescrito cluster 6 bytes 77 releido y verificado, HOLA.TXT intacto si
+CHASEOS_RUST_FAT_WRITE_OK
+[36mchase> [0mnvme
+nvme pci 0:7.0 bar0 0x000000c000000000 version 1.4.0 mqes 2048 dstrd 0
+nvme modelo "QEMU NVMe Ctrl" serie "CHASEM442" namespaces 256
+nvme namespace 1 bloques 32768 bytes por bloque 512 capacidad MiB 16
+nvme bloque 0 leido por DMA, marca "CHASEOS-NVME-M442" en desplazamiento 62
+nvme controladores 1 verificados 1
+CHASEOS_RUST_NVME_OK
+[36mchase> [0mahci
+ahci pci 0:8.0 abar 0x00000000810a1000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00013" sectores 32768 bytes por sector 512 capacidad MiB 16
+ahci sector 0 leido por DMA, bytes 512 marca "CHASEOS-AHCI-M442" en desplazamiento 62
+ahci pci 0:31.2 abar 0x00000000810a0000 puertos 6 slots 32 pi 0x0000003f
+ahci puerto 0 ssts 0x00000113 firma 0x00000101
+ahci modelo "QEMUHARDDISK" serie "QM00001" sectores 1032192 bytes por sector 512 capacidad MiB 504
+ahci sector 0 leido por DMA, bytes 512 marca no encontrada
+ahci: la lectura del sector 0 no verifico o sin marca de prueba
+ahci controladores 2 discos 2 verificados 1
+CHASEOS_RUST_AHCI_OK
+[36mchase> [0me1000
+red intel e1000 pci 0:9.0 dispositivo 0x100e mmio 0x81080000 mac 52:54:00:12:34:57 fuente eeprom eeprom coincide si enlace si velocidad Mb/s 1000 anillos rx 32 tx 32 estado 0x80080783
+e1000 arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx descriptor 0 dd si
+e1000 arp respuesta: 10.0.2.2 esta en 52:55:0a:00:02:02, rx bytes 64 descriptor 0
+e1000 icmp echo enviado a 10.0.2.2, tx descriptor 1 dd si
+e1000 icmp echo respuesta de 10.0.2.2, rx bytes 74 descriptor 1
+CHASEOS_RUST_E1000_OK
+[36mchase> [0mwifi
+wifi M-444 unificado: pila 802.11, familias y red simulada
+wifi pila 802.11 comun: gestion, escaneo, asociacion, WPA2 4 vias, CCMP
+wifi sin driver de chipset todavia: AP simulado en memoria, no hardware real
+wifi WPA3-SAE detectado y declarado no implementado todavia
+wifi autoprueba verificaciones 17/17
+wifi pila 802.11 verificada: beacon/probe/auth/assoc, escaneo activo, WPA2 TK/GTK y CCMP coinciden
+CHASEOS_RUST_WIFI80211_OK
+wifi ath9k escuela: no encontrada en PCI (QEMU no emula ath9k)
+sin promesa falsa: deteccion, registros, DMA y escaneo probados
+en harness host (drivers/ath9k-host); falta hardware real e inivals
+wifi mt7921: tarjetas mediatek encontradas 0
+wifi mt7921: sin tarjeta en este equipo (QEMU no la emula);
+deteccion lista, firmware y escaneo esperan hardware real
+CHASEOS_RUST_WIFI_MT7921_SCAN_OK
+wifi intel: tarjetas iwlwifi encontradas 0
+wifi intel: sin tarjeta en este equipo (QEMU no la emula);
+clasificacion lista, firmware y escaneo esperan hardware real
+CHASEOS_RUST_WIFI_INTEL_SCAN_OK
+wifi red simulada: traduccion 802.11 a Ethernet y DHCP DORA
+wifi red verificaciones 20/20
+wifi dhcp simulado: ip 192.168.50.15 puerta 192.168.50.1 dns 192.168.50.1 arriendo s 86400
+wifi red verificada solo en simulacion: falta chipset real
+CHASEOS_RUST_WIFI_RED_OK
+wifi integracion verificada en QEMU/simulacion, sin WiFi real todavia
+CHASEOS_RUST_WIFI_M444_OK
+[36mchase> [0mred
+red virtio-net legacy pci 0:3.0 io 0x6640 mac 52:54:00:12:34:56 colas rx 256 tx 256 host-features 0x79bf8064
+arp enviado broadcast: quien tiene 10.0.2.2, dile a 10.0.2.15, tx usado bytes 0
+arp respuesta: 10.0.2.2 esta en 52:55:0a:00:02:02, rx usado bytes 74
+icmp echo enviado a 10.0.2.2 desde 10.0.2.15 id 0x4348 secuencia 1, tx usado bytes 0
+icmp echo respuesta de 10.0.2.2, rx usado bytes 84
+dhcp discover broadcast udp 68->67 xid 0x43484350, tx usado si
+dhcp oferta: ip 10.0.2.15 mascara 255.255.255.0 puerta 10.0.2.2 dns 10.0.2.3 servidor 10.0.2.2 arriendo s 86400
+dhcp request broadcast pidiendo la ip ofertada, tx usado si
+dhcp ack: ip 10.0.2.15 confirmada por servidor 10.0.2.2 arriendo s 86400
+tcp syn a 10.0.2.100:80 desde 10.0.2.15 puerto 0x4348 seq 0x43485450, tx usado si
+tcp syn-ack verificado: ack es nuestro seq+1, seq servidor 0x00000001
+tcp ack+get http enviado, bytes 33, tx usado si
+tcp segmento flags 0x18 seq 0x00000002 ack 0x43485472 datos 102
+tcp fin+ack de cierre enviado tras la marca
+tcp segmento flags 0x10 seq 0x00000068 ack 0x43485473 datos 0
+tcp respuesta http: bytes datos 102 marca si cierre verificado si
+dns cache: sin entrada vigente A example.com, consulta por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53
+dns consulta A tx usado si
+dns respuesta: example.com -> 93.184.215.14 ttl s 2 respuestas 1
+dns cache: guardado A example.com ttl s 2 vence tick 2900 ocupacion 1/8
+dns cache: segunda consulta A example.com resuelta desde cache -> 93.184.215.14 ttl restante s 2 aciertos 1 sin trama UDP (tx sin cambio)
+dns cache: esperando vencimiento por ticks APIC hasta tick 2900
+dns cache: entrada A vencida por ticks en tick 2901 desalojos 1, tercera consulta sale por UDP
+dns consulta A example.com a 10.0.2.3 udp 0x4344->53 tras vencimiento
+dns respuesta tras vencimiento: example.com -> 93.184.215.14 ttl s 2
+dns consulta AAAA example.com a 10.0.2.3 udp 0x4344->53
+dns consulta AAAA tx usado si
+dns respuesta AAAA: example.com -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl s 120 respuestas 1 nombre comprimido verificado
+dns cache: guardado AAAA example.com ocupacion 2/8
+dns cache: segunda consulta AAAA example.com resuelta desde cache -> 2001:0db8:4344:0000:0000:0000:0000:0001 ttl restante s 120 aciertos 1 sin trama UDP
+dns consulta A alias.example.com a 10.0.2.3 udp 0x4344->53 cname
+dns consulta A alias.example.com tx usado si
+dns cname: alias.example.com -> example.com (1 salto) resuelto A -> 93.184.215.14 ttl s 120 respuestas 2 alias cacheado
+dns cache: guardado A alias.example.com ttl efectivo s 120 vence tick 14910 ocupacion 3/8
+dns cache: segunda consulta A alias.example.com resuelta desde cache -> 93.184.215.14 ttl restante s 120 aciertos 1 sin trama UDP (tx sin cambio)
+dns consulta A solo.example.com a 10.0.2.3 udp 0x4344->53 cname-solo
+dns cname re-consulta: respuesta solo CNAME sin registro final -> destino.example.com (1 salto acumulado), nueva consulta A al mismo servidor
+dns consulta A solo.example.com tx usado si
+dns cname re-consulta: solo.example.com -> destino.example.com (1 salto, 1 re-consulta) resuelto A -> 93.184.215.15 ttl efectivo s 60 respuestas 1 solo cacheado
+dns cache: guardado A solo.example.com ttl efectivo s 60 vence tick 8916 ocupacion 4/8
+dns cache: segunda consulta A solo.example.com resuelta desde cache -> 93.184.215.15 ttl restante s 60 aciertos 1 sin trama UDP (tx sin cambio)
+dns consulta A perdida.example.com a 10.0.2.3 udp 0x4344->53 reintento
+dns reintento: sin respuesta valida a perdida.example.com (intento 1 de 3), reenviando consulta A al mismo servidor con id nuevo
+dns consulta A perdida.example.com tx usado si
+dns reintento: perdida.example.com resuelto A -> 93.184.215.16 ttl s 45 respuestas 1 reintentos 1 perdida cacheada
+dns cache: guardado A perdida.example.com ttl s 45 vence tick 7720 ocupacion 5/8
+dns cache: segunda consulta A perdida.example.com resuelta desde cache -> 93.184.215.16 ttl restante s 45 aciertos 1 sin trama UDP (tx sin cambio)
+CHASEOS_RUST_VIRTIO_NET_OK
+CHASEOS_RUST_ICMP_OK
+CHASEOS_RUST_DHCP_OK
+CHASEOS_RUST_TCP_OK
+CHASEOS_RUST_DNS_OK
+CHASEOS_RUST_DNS_CACHE_OK
+CHASEOS_RUST_DNS_CNAME_OK
+CHASEOS_RUST_DNS_CNAME_CACHE_OK
+CHASEOS_RUST_DNS_CNAME_REQUERY_OK
+CHASEOS_RUST_DNS_RETRY_OK
+[36mchase> [0mtareas
+tareas cooperativas, 9 rodajas:
+  rodaja 1: tarea reloj paso 1
+  rodaja 2: tarea memoria paso 1
+  rodaja 3: tarea consola paso 1
+  rodaja 4: tarea reloj paso 2
+  rodaja 5: tarea memoria paso 2
+  rodaja 6: tarea consola paso 2
+  rodaja 7: tarea reloj paso 3
+  rodaja 8: tarea memoria paso 3
+  rodaja 9: tarea consola paso 3
+CHASEOS_RUST_TASKS_OK
+[36mchase> [0mgdt
+gdtr limite 55 base 0x000000000d6198a0
+selectores cs=0x0008 ds=0x0010 ss=0x0010 tr=0x0018
+descriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 IST1 #DF / usuario 0x2b-0x33
+CHASEOS_RUST_GDT_OK
+[36mchase> [0mpaginacion
+paginacion x86-64 propia: PML4/PDPT/PD, paginas de 2 MiB identidad
+cr3 0x000000000d6dd000 cr0 0x0000000080010033 cr4 0x0000000000000668
+0-3 GiB RAM cacheable, 3-4 GiB MMIO PCD|PWT (sin cache)
+framebuffer GOP 0x0000000080000000 bajo 4 GiB, cubierto por identidad, ventanas altas 1
+CHASEOS_RUST_PAGING_OK
+[36mchase> [0mteclado
+teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara 0xf9 esclavo 0x30 mascara 0xef
+interrupciones de teclado contadas: 1, ultimo scancode 0xfa, descartadas por anillo lleno: 0, espurias PIC: 0
+CHASEOS_RUST_PS2_IRQ_OK
+[36mchase> [0mraton
+raton PS/2 por IRQ12 vector 52, PIC esclavo 0x30 mascara 0xef
+interrupciones de raton contadas: 103, paquetes completos: 34, desplazamiento acumulado dx=772 dy=-487, botones (izq/der/centro bits): 0, bytes init/ACK descartados: 1
+bytes init: 0xfa 0xfa irq: 0xfa 0x28 0x0c 0xf9 0x09 0x00 0x00 0x08 0x00 0x00 0x28 0x78 0xb0 0x28 0x7f 0x81
+CHASEOS_RUST_PS2_MOUSE_OK
+[36mchase> [0mcursor
+cursor GOP visible 16x17 en x=640 y=400 de 1280x800, movimientos aplicados 14, veces limitado por borde 8, botones 0, movimientos por raton USB 0 dx aplicado 0 dy aplicado 0
+cursor pixeles verificados releyendo GOP: 106/106 si, fondo restaurado verificado: si, limites pantalla verificados: si
+CHASEOS_RUST_CURSOR_OK
+[36mchase> [0maudio
+audio AC97 pci 0:5.0 vendedor 8086 dispositivo 0x2415 nam 0x6000 nabm 0x6400
+audio AC97 irq pci linea 10 pin 1 vector 50 pic maestro mascara 0xf9 esclavo mascara 0xeb elcr 0x00/0x04 armada si
+codec listo si glob_sta 0x00000100 id_extendido 0x0809 vendedor_codec 0x8384 0x7600
+volumen maestro 0x0a0a pcm 0x0808 microfono 0x0000 ganancia_grabacion 0x0a0a fuente microfono
+tasas dac 48000 adc 48000 Hz
+pcm salida dma: 4800 cuadros estereo 16 bits tono 440 Hz estado 0x000f fin de buffer si
+pcm salida irq: interrupciones dma salida 1 delta 1 total 1
+microfono captura dma: 4800 cuadros estado 0x000f rms 0 maximo 0 muestras_no_cero 0 (nivel medido; silencio sin fuente es valido)
+audio AC97 irq: salida 1 delta 1 entrada 1 delta 1 total 2 ajenas 0
+CHASEOS_RUST_AC97_OK
+CHASEOS_RUST_AC97_IRQ_OK
+[36mchase> [0musb
+usb xhci pci 0:6.0 vendedor 0x1b36 dispositivo 0x000d clase 0x0c0330 bar0 0x000000c000004000
+xhci bar0 tamano sondeado 0x00004000 mascara 0xffffc004
+xhci bar0 candidato 0x00000000c0000000
+xhci bar0 releido 0xc0000004 cap0 en candidato 0x01000040
+xhci bar0 reubicado bajo 4 GiB: 0x000000c000004000 -> 0x00000000c0000000 verificado por registros de capacidad
+xhci capacidad: version 0x0100 caplen 64 puertos 8 ranuras 64 interrupciones 16 contexto 32 bytes scratchpad 0 ac64 1
+xhci operacion: usbcmd 0x00000001 usbsts 0x00000000 dcbaap 0x0000000001781000 crcr 0x0000000001781080
+xhci puerto 5 conectado velocidad HS portsc 0x00000e03 habilitado si
+xhci evento cambio de puerto 5 codigo 1
+xhci enable slot codigo 1 ranura 1
+xhci address device codigo 1 ranura 1 direccion usb 1 estado ranura 2
+usb descriptor dispositivo codigo 1 bytes 18 usb 0x0200 clase 0 sub 0 proto 0 paquete0 64 vendedor 0x0627 producto 0x0001 configuraciones 1
+usb descriptor configuracion total 34 interfaces 1 valor 1 interfaz0 clase 3 sub 1 proto 1 endpoints 1
+usb enumerado: puerto 5 ranura 1 direccion 1 vendedor 0x0627 producto 0x0001 clase interfaz 3 set_configuration 1 codigo 1
+usb hid endpoint interrupcion IN 0x81 dci 3 paquete 8 intervalo descriptor 7 intervalo xhci 6
+xhci configure endpoint hid codigo 1 ranura 1
+usb hid set_idle codigo 1
+usb hid set_protocol boot codigo 1
+usb hid: esperando tecla por endpoint de interrupcion
+usb hid informe boot: modificadores 0x00 tecla codigo 0x0b bytes 8
+usb hid tecla verificada: codigo 0x0b letra h modificadores 0x00 (informe real por interrupcion)
+usb raton puerto 6 velocidad HS habilitado si\nxhci evento cambio de puerto 6 codigo 1
+usb raton descriptor configuracion total 34 interfaz0 clase 3 proto 2 vendedor 0x0627 producto 0x0001\nusb raton endpoint interrupcion IN 0x81 dci 3 paquete 4 intervalo xhci 6\nusb raton hid persistente: puerto 6 ranura 2 direccion 2, informe boot encolado (mueve el raton y repite usb)
+usb hid irq xhci linea 11 pin 1 vector 81 armada si (MSI/INTx, despierta la terminal)
+usb hid persistente: teclado USB conectado a la terminal chase> (IRQ xHCI despierta, anillo de eventos se consume al despertar; sondeo de respaldo)
+CHASEOS_RUST_XHCI_OK
+CHASEOS_RUST_USB_HID_OK
+[36mchase> [0msyscall
+syscall int 0x80 vector 128 puerta DPL3, ABI rax=numero rdi/rsi=args
+syscall escribir: hola desde la puerta int 0x80
+syscall escribir devolvio bytes 48 de 48
+syscall ticks APIC 3418
+syscall version 0x000c001b
+syscall desconocida 999 devolvio -38
+syscall escribir longitud invalida devolvio -22
+syscall dormir 20 ticks devolvio 20
+syscall dormir invalido devolvio -22
+syscall pid desde anillo 0 devolvio 0
+syscall estado pid 0 devolvio -22
+syscall estado pid inventado devolvio -3
+syscall esperar pid 0 devolvio -22
+syscall esperar pid inventado devolvio -3
+syscall prioridad desde anillo 0 devolvio 0
+syscall prioridad ajustar desde anillo 0 devolvio -22
+syscall ticks cpu desde anillo 0 devolvio 0
+syscall argumentos desde anillo 0 devolvio 0
+syscall sistema RAM usable MiB 198 region mayor MiB 163 arena MiB 64 arena usada KiB 14 regiones 125 selector invalido devolvio -22 (llamada 14, para el init de Chase Go)
+syscall reloj fecha AAAAMMDD 20261225 hora HHMMSS 42236 segundos desde arranque 3 selector invalido devolvio -22 (llamada 15, fecha/hora RTC y arranque)
+syscall registro anexado bytes 62 lineas 1 longitud invalida devolvio -22 no imprimible devolvio -22 (llamada 16, registro fechado del init)
+syscall leer registro total bytes 62 copiados 62 capacidad invalida devolvio -22 (llamada 17, cola final del registro del init)
+syscall ceder desde anillo 0 devolvio 0
+syscall llamadas contadas 0 -> 32 (desde anillo 0; anillo 3 en el comando usuario)
+CHASEOS_RUST_SYSCALL_OK
+[36mchase> [0mrng
+entropia del nucleo: virtio-rng + RDSEED/RDRAND si CPUID anuncia + ticks/TSC/RTC
+rng llamada 1 (32 bytes): 2063b95433c70c09a5fdf62365d5e53628bb0befad3e004491ed965e8893252f
+rng llamada 2 (32 bytes): d80f1c1edbe3d29a2012acf8e107f705e8175f5c3e57d9643b3e43fa58e41b54
+rng bytes distintos entre llamadas: si, devueltos 32 y 32
+rng limites: longitud 0 devolvio -22, 257 devolvio -22, nulo devolvio -22
+rng interno u64: 0x1a9bd9934787caa0 y 0x65d6afaec306bbc8
+rng desplazamiento ASLR ejemplo (256 paginas): 114688 bytes, alineado a pagina: si (servicio listo; la base de usuario aun es fija)
+rng fuente virtio-rng legacy pci 0:2.0 io 0x6660 cola 8 bytes DMA totales 320
+rng fuente CPU: RDRAND anunciado exitos 20, RDSEED anunciado exitos 20
+rng mezcla debil ticks/TSC/RTC siempre; resiembras 5 bytes entregados 88
+rng calidad: fuente fuerte presente y re-siembra en cada entrega
+CHASEOS_RUST_RNG_OK
+[36mchase> [0musuario
+usuario anillo 3: codigo RX pagina 4 KiB 0x000000000d66e000 datos RW+NX 0x000000000d66f000 cs=0x002b ss=0x0033, resto supervisor
+usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si
+usuario proceso pid 1 registrado, entrando a anillo 3
+usuario anillo 3: hola por int 0x80
+usuario salio codigo 42 llamadas 372887 cs puerta 0x002b
+usuario punteros fuera de rango devolvieron -14 verificados
+usuario datos RW+NX escritos y releidos desde anillo 3
+usuario dormir 50 ticks verificado desde anillo 3
+CHASEOS_RUST_USER_RING3_OK
+CHASEOS_RUST_USER_PTR_OK
+CHASEOS_RUST_USER_NX_OK
+CHASEOS_RUST_USER_SLEEP_OK
+
+#PF de usuario error 0x0000000000000007 rip 0x000000000d66e00d cr2 0x000000000d66e000: programa terminado, nucleo sigue
+usuario fallo de pagina recuperado: programa terminado codigo 139 error 0x0007 cr2 0x000000000d66e000 cs 0x002b
+usuario nucleo vivo tras #PF de usuario: version 0x000c001b
+CHASEOS_RUST_USER_PF_OK
+
+#UD de usuario error 0x0000000000000000 rip 0x000000000d66e000: programa terminado, nucleo sigue
+usuario instruccion invalida recuperada: programa terminado codigo 132 vector 6 cs 0x002b
+usuario nucleo vivo tras #UD de usuario: version 0x000c001b
+CHASEOS_RUST_USER_UD_OK
+usuario tabla de procesos (pid estado salida llamadas):
+  pid 1 estado 2 salida 42 llamadas 372887
+  pid 2 estado 2 salida 139 llamadas 0
+  pid 3 estado 2 salida 132 llamadas 0
+CHASEOS_RUST_USER_PID_OK
+usuario estado pid 1 empaquetado 0x000000020000002a
+usuario estado pid 2 empaquetado 0x000000020000008b
+usuario estado pid 3 empaquetado 0x0000000200000084
+CHASEOS_RUST_USER_STATE_OK
+usuario esperar pid 1 devolvio salida 42
+usuario esperar pid 2 devolvio salida 139
+usuario esperar pid 3 devolvio salida 132
+CHASEOS_RUST_USER_WAIT_OK
+usuario ceder pid 1 cesiones 2 (otros 0/0)
+CHASEOS_RUST_USER_YIELD_OK
+usuario prioridad pid 1 prioridad 3 (nacio 1, ajustada a 3 por llamada 10)
+CHASEOS_RUST_USER_PRIO_SET_OK
+usuario ticks cpu pid 1 ticks 30 (contados en anillo 3, llamada 11)
+CHASEOS_RUST_USER_CPU_TICKS_OK
+usuario sistema RAM usable MiB 198 region mayor MiB 163 arena MiB 64 (llamada 14 verificada en anillo 3, init Chase Go)
+CHASEOS_RUST_INIT_SYSINFO_OK
+usuario reloj fecha AAAAMMDD 20261225 hora HHMMSS 42238 segundos desde arranque 3 (llamada 15 verificada en anillo 3, init Chase Go)
+CHASEOS_RUST_INIT_CLOCK_OK
+usuario registro lineas 2 bytes 123 (llamada 16 verificada en anillo 3, init Chase Go)
+CHASEOS_RUST_INIT_LOG_OK
+usuario leer registro total bytes 123 cola corta 16 truncamiento declarado si si (llamada 17 verificada en anillo 3, init Chase Go)
+CHASEOS_RUST_INIT_LOG_READ_OK
+usuario rotacion registro lineas guardadas 31 bytes 3999 rotadas fuera 51 (llamada 16 con rotacion, init Chase Go)
+CHASEOS_RUST_INIT_LOG_ROTATE_OK
+usuario aslr bases codigo/datos 0x000000a339f6b000/0x000000a339f94000 0x0000008dcc4ac000/0x0000008dcc5ca000 0x000000ff415ef000/0x000000ff414e3000 0x000000c31303b000/0x000000c313074000 0x000000f5fe268000/0x000000f5fe3de000 0x00000080bdee6000/0x00000080bde14000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario planificador: pid 4 corriendo, pid 5 listo, alternando por ceder
+ABABABusuario planificador orden ABABAB cambios 5
+usuario planificador salidas 41/43 cesiones 2/2 llamadas 6/6
+CHASEOS_RUST_USER_SCHED_OK
+usuario mapa propio cr3 0x000000000d717000 / 0x000000000d718000 cambios cr3 5
+CHASEOS_RUST_USER_MAP_OK
+usuario codigo propio fisico 0x000000000d675000 / 0x000000000d676000 direccion virtual aslr rx
+CHASEOS_RUST_USER_CODE_OK
+usuario aslr A codigo 0x000000a339f6b000 datos 0x000000a339f94000 B codigo 0x0000008dcc4ac000 datos 0x0000008dcc5ca000
+CHASEOS_RUST_ASLR_OK
+usuario aslr bases codigo/datos 0x000000ba9ae14000/0x000000ba9aea2000 0x000000cabf1cf000/0x000000cabf11e000 0x000000b006296000/0x000000b0063d9000 0x000000dcd4fbf000/0x000000dcd4f40000 0x000000aa5ca7c000/0x000000aa5ca52000 0x0000008f82839000/0x0000008f8291b000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario preempcion: pid 6 corriendo, pid 7 listo, quantum 10 ticks sin ceder
+CDCDCDusuario preempcion orden CDCDCD preempciones 6 cambios 7
+usuario preempcion salidas 45/47 cesiones 0/0
+CHASEOS_RUST_USER_PREEMPT_OK
+usuario aslr bases codigo/datos 0x000000ab2d63a000/0x000000ab2d681000 0x0000008f99ee8000/0x0000008f99fd5000 0x000000f56b0b5000/0x000000f56b119000 0x000000d3bc1fc000/0x000000d3bc1ce000 0x000000a81e718000/0x000000a81e61b000 0x000000cf70093000/0x000000cf70164000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario preempcion3: pids 8/9/10 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+CHASEOS_RUST_USER_PREEMPT3_OK
+usuario aslr bases codigo/datos 0x000000b0603d3000/0x000000b06038e000 0x000000f6825c2000/0x000000f6825c6000 0x0000009158805000/0x0000009158886000 0x000000b33a94a000/0x000000b33a848000 0x000000c5c5688000/0x000000c5c56c2000 0x000000b1880c6000/0x000000b1880f7000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario preempcion3: pids 11/12/13 en ronda, quantum 10 ticks sin ceder
+CDECDECDEusuario preempcion3 orden CDECDECDE preempciones 6 cambios 8
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 40 D 25 E 30
+CHASEOS_RUST_USER_PRIO_OK
+usuario aslr bases codigo/datos 0x000000cf9ca73000/0x000000cf9ca33000 0x000000c0b755d000/0x000000c0b753a000 0x000000f250713000/0x000000f2506b6000 0x000000b163534000/0x000000b163414000 0x000000a25f863000/0x000000a25f88b000 0x000000bd62c04000/0x000000bd62c3d000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario preempcion3: pids 14/15/16 en ronda, quantum 10 ticks sin ceder
+CCDECDEDEusuario preempcion3 orden CCDECDEDE preempciones 5 cambios 7
+usuario preempcion3 salidas 45/47/49 cesiones 0/0/0
+usuario ronda ticks cpu C 40 D 35 E 40
+usuario envejecimiento 4/1/1 espera maxima 60 impulsos 2 ticks cpu C 40 D 35 E 40
+CHASEOS_RUST_USER_AGING_OK
+usuario aslr bases codigo/datos 0x000000be37049000/0x000000be37105000 0x00000089d82af000/0x00000089d82ff000 0x000000e0adf28000/0x000000e0adf9f000 0x000000b7ebb12000/0x000000b7ebbf8000 0x0000009e34a06000/0x0000009e34bbd000 0x0000008df1de8000/0x0000008df1cc8000 entropia rng del nucleo + rdtsc+rtc+ticks fuerte
+usuario ronda6: pids 17/18/19/20/21/22 en ronda, quantum 10 ticks sin ceder
+CDEFGHCDEFGHCDEFGHusuario ronda6 orden CDEFGHCDEFGHCDEFGH preempciones 12 cambios 17 impulsos envejecimiento 13
+usuario ronda6 cr3 0x000000000d717000..0x000000000d71c000 codigo fisico 0x000000000d675000..0x000000000d67a000 direccion virtual aslr rx, datos propios
+usuario ronda6 salidas 45/47/49/51/53/55 cesiones 0/0/0/0/0/0
+usuario ronda6 verificacion orden 1 procesos 1 propios 1 ultima salida 55
+CHASEOS_RUST_USER_SCHED6_OK
+[36mchase> [0musuario
+usuario anillo 3: codigo RX pagina 4 KiB 0x000000000d66e000 datos RW+NX 0x000000000d66f000 cs=0x002b ss=0x0033, resto supervisor
+usuario NX: EFER.NXE si, W^X verificado releyendo PTE: si
+usuario proceso pid 23 registrado, entrando a anillo 3
+usuario anillo 3: hola por int 0x80
+usuario salio codigo 99 llamadas 321929 cs puerta 0x002b
+usuario punteros fuera de rango devolvieron -14 verificados
+usuario datos RW+NX escritos y releidos desde anillo 3
+usuario dormir 50 ticks verificado desde anillo 3
+usuario: alguna verificacion no paso, sin OK
+[36mchase> [0mregistro
+registro fechado: lineas 32 bytes 4061 de 4096 rotadas fuera 51
+[20261225 042238 +3s pid 0] rotacion registro linea 049 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 050 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 051 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 052 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 053 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 054 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 055 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 056 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 057 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 058 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 059 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 060 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 061 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 062 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 063 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 064 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 065 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 066 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 067 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 068 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 069 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 070 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 071 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 072 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 073 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 074 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 075 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 076 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 077 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 078 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042238 +3s pid 0] rotacion registro linea 079 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[20261225 042246 +4s pid 23] init anillo 3 listo (llamada 16)
+[36mchase> [0mcargador
+cargador: MALO.CHX rechazado limpio: magic no es CHX1, sin ejecutar
+cargador: GRANDE.CHX rechazado limpio: tamano de codigo fuera de rango, sin ejecutar
+cargador: PROG.CHX bytes 1358 codigo 246 datos 1080 entrada 16 pagina RX 0x000000000d66e000
+cargador: argumentos 10 bytes: chase-init (llamada 13)
+cargador: proceso pid 24 registrado, entrando a anillo 3
+cargador: programa desde FAT en anillo 3
+cargador: PROG.CHX salio codigo 77 llamadas 5 cs puerta 0x002b
+cargador: INIT.CHX bytes 2153 codigo 585 datos 1536 entrada 16 pagina RX 0x000000000d66e000
+cargador: argumentos 10 bytes: chase-init (llamada 13)
+cargador: proceso pid 25 registrado, entrando a anillo 3
+init CHX1: argumentos chase-init
+init CHX1: sugerencia equipo humilde: solo herramientas locales o API propia; modelo local no recomendado
+cargador: INIT.CHX salio codigo 78 llamadas 7 cs puerta 0x002b
+cargador: init CHX1 RAM usable MiB 198 salida esperada 78 (argumentos llamada 13 + RAM llamada 14 + sugerencia)
+cargador: nucleo vivo tras cargar desde FAT: version 0x000c001b
+CHASEOS_RUST_LOADER_OK
+CHASEOS_RUST_LOADER_ARGS_OK
+CHASEOS_RUST_INIT_CHX_OK
+[36mchase> [0mcargar PROG.CHX
+cargador: PROG.CHX bytes 1358 codigo 246 datos 1080 entrada 16 pagina RX 0x000000000d66e000
+cargador: argumentos 0 bytes (llamada 13)
+cargador: proceso pid 26 registrado, entrando a anillo 3
+cargador: programa desde FAT en anillo 3
+cargador: PROG.CHX salio codigo 99 llamadas 5 cs puerta 0x002b
+[36mchase> [0mtemporizador
+temporizador APIC base 0x00000000fee00000 vector 32 periodico, cuenta inicial 10144083 Hz estimados 1014408300, cuenta actual 9557375
+ticks APIC: 4429 -> 4432 (delta 3)
+CHASEOS_RUST_APIC_TIMER_OK
+[36mchase> [0mcalibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 99 (cuenta actual 10144083, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 1004264 aplicada al APIC
+bus APIC estimado: 1004 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+[36mchase> [0mcalibrar
+calibrando APIC contra RTC: esperando dos cambios de segundo...
+ticks APIC por segundo RTC: 961 (cuenta actual 1004264, divisor 1)
+cuenta inicial calibrada para 1000 Hz: 965097 aplicada al APIC
+bus APIC estimado: 965 MHz aprox
+CHASEOS_RUST_APIC_CALIB_OK
+[36mchase> [0mexcepcion
+idtr limite 4095 base 0x000000000d6da588 handler 0x000000000d5d178c
+int3 atendida por IDT propia: contador 0 -> 1
+CHASEOS_RUST_IDT_OK
+[36mchase> [0meco hola-chaseos-hibrido
+hola-chaseos-hibrido
+[36mchase> [0mversion
+ChaseOS nucleo hibrido etapa 12v argumentos CHX1 + consola GOP: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,
+USB xHCI con enumeracion por EP0,
+con microfono por DMA, puerta syscall int 0x80 y primer
+programa en anillo 3 con punteros validados y NX W^X, SMP
+por MADT con INIT/SIPI y AP aparcados en hlt, cargador
+CHX1 de programas desde la raiz FAT, sin
+Linux ni Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+[36mchase> [0mCHASEOS_RUST_USB_HID_TERMINAL_OK
+eco usb-terminal
+usb-terminal
+[36mchase> [0musb hid caps lock si, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+ECO CAPS
+CAPS
+[36mchase> [0musb hid caps lock no, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+eco caps-off
+caps-off
+[36mchase> [0musb hid caps lock no, num lock si, scroll lock no, LED por SET_REPORT codigo 1
+eco num-78
+num-78
+[36mchase> [0musb hid caps lock no, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+usb hid caps lock no, num lock no, scroll lock si, LED por SET_REPORT codigo 1
+ayuda
+comandos:
+  ayuda     esta lista
+  init      Chase init y sus servicios
+  memoria   RAM real y asignador propio
+  asignador prueba de memoria (1 MiB)
+  cpu       fabricante segun CPUID
+  pci       escaneo PCI propio
+  reloj     fecha y hora RTC
+  drivers   drivers propios y siguientes
+  disco     disco virtio-blk: lee sector 0 por DMA
+  fat       FAT12/16 solo lectura: raiz y HOLA.TXT
+  nvme      disco NVMe fisico solo lectura: Identify y bloque 0
+  ahci      disco SATA/AHCI solo lectura: IDENTIFY y sector 0
+  fatw      FAT escritura acotada: PRUEBA.TXT con diario datos/FAT/directorio
+  red       virtio-net: MAC, ARP, ping ICMP, DHCP, TCP HTTP y DNS A/AAAA/CNAME
+  e1000     intel e1000/e1000e: MAC, anillos RX/TX, ARP y ping ICMP
+  wifi      WiFi M-444: pila 802.11 + deteccion ath9k/MT7921/Intel (sin hardware real todavia)
+  tareas    planificador cooperativo
+  gdt       GDT propia y selectores vivos
+  paginacion tablas PML4/PDPT/PD propias y CR3 vivo
+  excepcion prueba IDT propia con int3
+  fallo     prueba excepcion #UD: diagnostico y detiene el nucleo
+  temporizador ticks APIC por interrupcion
+  teclado   teclado PS/2 por IRQ1 y su contador
+  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones
+  cursor    cursor GOP visible: posicion, pixeles y fondo verificados
+  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]
+  portapapeles texto copiado al arrastrar el raton USB sobre la consola (Ctrl-V pega, Ctrl-X corta la linea)
+  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS
+  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal
+  syscall   puerta int 0x80: escribir, ticks, version, errores
+  registro  registro fechado del init (llamada 16, acotado en memoria)
+  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio
+  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados
+  cargador  prueba CHX1 desde FAT: rechazos limpios y PROG.CHX en anillo 3 (sale 77)
+  cargar <archivo> [argumentos]  carga un binario CHX1 de la raiz FAT y lo ejecuta en anillo 3 con argumentos (llamada 13)
+  calibrar  mide APIC contra RTC y fija 1000 Hz
+  smp       nucleos MADT y AP arrancados por INIT/SIPI
+  eco <txt> repite el texto
+  version   que es este sistema
+  quien     para quien existe
+  consola   consola GOP: scroll, colores ANSI, borrado, historial
+  limpiar   limpia la pantalla (tambien Ctrl-L)
+  flechas   arriba/abajo historial, izquierda/derecha cursor
+  reiniciar / apagar
+[36mchase> [0meco scroll-congelado
+scroll-congelado
+[36mchase> [0musb hid scroll lock: 52 lineas retenidas repetidas en pantalla al apagar
+usb hid caps lock no, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+usb hid caps lock no, num lock no, scroll lock si, LED por SET_REPORT codigo 1
+usb hid scroll lock: 1 lineas retenidas repetidas en pantalla al apagar
+usb hid caps lock no, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+xxxxxxxxxxxxx
+[31mcomando no conocido: xxxxxxxxxxxxx[0m
+Escribe ayuda.
+[36mchase> [0musb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 91, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 6 ranura 2, informes 4, dx total 30, dy total 30, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 2, dx aplicado 30 de 30, dy aplicado 30 de 30, posicion x=670 y=430, pixeles cursor 106/106
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton clic consola: encolados 0, activados 0, ignorados 0, dobles encolados 0, dobles activados 0, ventana doble ticks 700
+usb raton arrastre consola: completados 0, clics cancelados por arrastre 0, umbral px 24, ultima distancia px 0
+usb raton seleccion consola: copias 0, bytes en portapapeles 0, tope bytes 512
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 0
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 179 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0m
+usb raton desconectado en caliente: puerto 6, teclado USB sigue vivo (teclea y repite usb)
+[36mchase> [0meco tras-raton-fuera
+tras-raton-fuera
+[36mchase> [0musb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 112, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 6 ranura 2, informes 4, dx total 30, dy total 30, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 2, dx aplicado 30 de 30, dy aplicado 30 de 30, posicion x=670 y=430, pixeles cursor 106/106
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton desconexion en caliente: puerto 6 retirado, teclado USB vivo si, teclas tras desconexion 21, cursor pixeles 106/106
+CHASEOS_RUST_USB_MOUSE_HOTUNPLUG_OK
+usb raton clic consola: encolados 0, activados 0, ignorados 0, dobles encolados 0, dobles activados 0, ventana doble ticks 700
+usb raton arrastre consola: completados 0, clics cancelados por arrastre 0, umbral px 24, ultima distancia px 0
+usb raton seleccion consola: copias 0, bytes en portapapeles 0, tope bytes 512
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 0
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 222 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0m
+usb raton reconectado en caliente: puerto 7 con CCS, re-enumerando solo el raton
+[36mchase> [0musb raton reconexion: ranura vieja 2 liberada con disable slot codigo 1
+usb raton puerto 7 velocidad HS habilitado si\n
+usb: cambio en puerto ajeno 7, teclado y raton siguen
+usb raton descriptor configuracion total 34 interfaz0 clase 3 proto 2 vendedor 0x0627 producto 0x0001\nusb raton endpoint interrupcion IN 0x81 dci 3 paquete 4 intervalo xhci 6\nusb raton hid persistente: puerto 7 ranura 2 direccion 2, informe boot encolado (mueve el raton y repite usb)
+usb raton reconectado en caliente: puerto 7 ranura 2 re-enumerado sin re-enumerar el teclado (mueve el raton y repite usb)
+[36mchase> [0meco tras-raton-vuelto
+tras-raton-vuelto
+[36mchase> [0musb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 134, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 8, dx total 40, dy total 40, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 6, dx aplicado 40 de 40, dy aplicado 40 de 40, posicion x=680 y=440, pixeles cursor 106/106
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 4, teclas tras reconexion 22, cursor pixeles 106/106
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 0, activados 0, ignorados 0, dobles encolados 0, dobles activados 0, ventana doble ticks 700
+usb raton arrastre consola: completados 0, clics cancelados por arrastre 0, umbral px 24, ultima distancia px 0
+usb raton seleccion consola: copias 0, bytes en portapapeles 0, tope bytes 512
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 0
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 272 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0mbotones
+botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas, cancela el clic y copia el texto seleccionado al portapapeles (comando portapapeles)
+[30;43m[ayuda][0m [30;43m[version][0m [30;43m[reloj][0m [30;43m[limpiar][0m
+boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=680 y=440
+[36mchase> [0m
+clic consola: boton [version] celda col 12 fila 41 activado por raton USB, resaltado verificado si, activados 1
+ChaseOS nucleo hibrido etapa 12v argumentos CHX1 + consola GOP: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,
+USB xHCI con enumeracion por EP0,
+con microfono por DMA, puerta syscall int 0x80 y primer
+programa en anillo 3 con punteros validados y NX W^X, SMP
+por MADT con INIT/SIPI y AP aparcados en hlt, cargador
+CHX1 de programas desde la raiz FAT, sin
+Linux ni Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+[36mchase> [0mCHASEOS_RUST_USB_MOUSE_CLICK_OK
+usb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 134, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 21, dx total -490, dy total 347, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 17, dx aplicado -490 de -490, dy aplicado 347 de 347, posicion x=150 y=747, pixeles cursor 106/106
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 17, teclas tras reconexion 22, cursor pixeles 106/106
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 1, activados 1, ignorados 0, dobles encolados 0, dobles activados 0, ventana doble ticks 700
+CHASEOS_RUST_USB_MOUSE_CLICK_OK
+usb raton arrastre consola: completados 0, clics cancelados por arrastre 0, umbral px 24, ultima distancia px 0
+usb raton seleccion consola: copias 0, bytes en portapapeles 0, tope bytes 512
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 0
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 285 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0mbotones
+botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas, cancela el clic y copia el texto seleccionado al portapapeles (comando portapapeles)
+[30;43m[ayuda][0m [30;43m[version][0m [30;43m[reloj][0m [30;43m[limpiar][0m
+boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747
+[36mchase> [0m
+doble clic consola: boton [version] celda col 12 fila 41 activado por raton USB, resaltado verificado si, activados 2, doble clic intervalo ticks 311 de ventana 700, dobles activados 1
+ChaseOS nucleo hibrido etapa 12v argumentos CHX1 + consola GOP: Rust no_std, cero crates,
+paginacion 4 GiB, teclado IRQ1, disco virtio-blk, FAT solo
+lectura, red virtio-net con ARP, ping, DHCP, TCP y DNS, audio AC97,
+USB xHCI con enumeracion por EP0,
+con microfono por DMA, puerta syscall int 0x80 y primer
+programa en anillo 3 con punteros validados y NX W^X, SMP
+por MADT con INIT/SIPI y AP aparcados en hlt, cargador
+CHX1 de programas desde la raiz FAT, sin
+Linux ni Windows debajo. Chase init en terminal;
+el agente Go vivira encima con espacio de usuario.
+[36mchase> [0mCHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK
+usb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 134, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 25, dx total -490, dy total 347, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 17, dx aplicado -490 de -490, dy aplicado 347 de 347, posicion x=150 y=747, pixeles cursor 106/106
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 21, teclas tras reconexion 22, cursor pixeles 106/106
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 2, activados 2, ignorados 0, dobles encolados 1, dobles activados 1, ventana doble ticks 700
+CHASEOS_RUST_USB_MOUSE_CLICK_OK
+CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK
+usb raton arrastre consola: completados 0, clics cancelados por arrastre 0, umbral px 24, ultima distancia px 0
+usb raton seleccion consola: copias 0, bytes en portapapeles 0, tope bytes 512
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 0
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 289 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0mbotones
+botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas, cancela el clic y copia el texto seleccionado al portapapeles (comando portapapeles)
+[30;43m[ayuda][0m [30;43m[version][0m [30;43m[reloj][0m [30;43m[limpiar][0m
+boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747
+[36mchase> [0m
+arrastre consola: desde x=150 y=747 hasta x=250 y=799 dx 100 dy 52 distancia px 112, movimientos con boton 2, umbral px 24, celdas resaltadas verificadas si, arrastres completados 1, clics cancelados por arrastre 1
+seleccion consola: texto copiado al portapapeles bytes 113, copias 1, texto "sion] [reloj] [limpiar] | boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747 | chase>"
+[36mchase> [0mCHASEOS_RUST_USB_MOUSE_SELECT_OK
+CHASEOS_RUST_USB_MOUSE_DRAG_OK
+usb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 134, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 29, dx total -390, dy total 407, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 19, dx aplicado -390 de -390, dy aplicado 407 de 407, posicion x=250 y=799, pixeles cursor 1/1
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 25, teclas tras reconexion 22, cursor pixeles 1/1
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 3, activados 2, ignorados 0, dobles encolados 1, dobles activados 1, ventana doble ticks 700
+CHASEOS_RUST_USB_MOUSE_CLICK_OK
+CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK
+usb raton arrastre consola: completados 1, clics cancelados por arrastre 1, umbral px 24, ultima distancia px 112
+CHASEOS_RUST_USB_MOUSE_DRAG_OK
+usb raton seleccion consola: copias 1, bytes en portapapeles 113, tope bytes 512
+CHASEOS_RUST_USB_MOUSE_SELECT_OK
+usb raton pegado consola: pegados 0, ultimo pegado bytes 0, tope linea bytes 128
+terminal corte consola: cortes 0, ultimo corte bytes 0, bytes en portapapeles 113
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 293 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0mportapapeles
+portapapeles consola: bytes 113, copias 1, texto "sion] [reloj] [limpiar] | boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747 | chase>"
+[36mchase> [0m
+pegado portapapeles: bytes insertados 113 de 113, truncado no, pegados 1, linea bytes 113
+CHASEOS_RUST_USB_MOUSE_PASTE_OK
+[36mchase> [0msion] [reloj] [limpiar] | boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747 | chase>[K
+corte portapapeles: bytes cortados 113, cortes 1, bytes en portapapeles 113, linea bytes 0
+CHASEOS_RUST_TERMINAL_CUT_OK
+[36mchase> [0m[Kportapapeles
+portapapeles consola: bytes 113, copias 2, texto "sion] [reloj] [limpiar] | boton version en celda col 8 fila 41, objetivo x=150 y=747, cursor x=150 y=747 | chase>"
+[36mchase> [0m
+usb teclado desconectado en caliente: puerto 5, raton USB y cursor siguen vivos (mueve el raton y repite usb)
+[36mchase> [0musb
+usb hid persistente: teclado USB retirado en caliente, raton USB sigue vivo
+usb hid teclas entregadas a la terminal: 134, errores contados: 0
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 8, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 32, dx total -375, dy total 422, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 21, dx aplicado -375 de -375, dy aplicado 422 de 422, posicion x=265 y=799, pixeles cursor 1/1
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 28, teclas tras reconexion 22, cursor pixeles 1/1
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 3, activados 2, ignorados 0, dobles encolados 1, dobles activados 1, ventana doble ticks 700
+CHASEOS_RUST_USB_MOUSE_CLICK_OK
+CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK
+usb raton arrastre consola: completados 1, clics cancelados por arrastre 1, umbral px 24, ultima distancia px 112
+CHASEOS_RUST_USB_MOUSE_DRAG_OK
+usb raton seleccion consola: copias 2, bytes en portapapeles 113, tope bytes 512
+CHASEOS_RUST_USB_MOUSE_SELECT_OK
+usb raton pegado consola: pegados 1, ultimo pegado bytes 113, tope linea bytes 128
+CHASEOS_RUST_USB_MOUSE_PASTE_OK
+terminal corte consola: cortes 1, ultimo corte bytes 113, bytes en portapapeles 113
+CHASEOS_RUST_TERMINAL_CUT_OK
+usb teclado desconexion en caliente: puerto 5 retirado, raton USB vivo si, informes raton tras desconexion teclado 3, cursor pixeles 1/1
+CHASEOS_RUST_USB_HID_HOTUNPLUG_OK
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 297 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0mecox  borrado-ok
+borrado-ok
+[36mchase> [0meco historial-uno
+historial-uno
+[36mchase> [0meco historial-dos
+historial-dos
+[36mchase> [0m[36mchase> [0meco historial-dos[K[36mchase> [0meco historial-uno[K[36mchase> [0meco historial-dos[K
+historial-dos
+[36mchase> [0meco curor[D[D[36mchase> [0meco cursor[K[2D
+cursor
+[36mchase> [0mconsola
+[0mconsola GOP 106x44 celdas, celda 12x18 px, scrolls previos 912
+[31mROJO [32mVERDE [33mAMARILLO [34mAZUL [35mMAGENTA [36mCIAN[0m
+[41m fondo-rojo [42m fondo-verde [44m fondo-azul [1;37m negrita [0m
+consola ansi colores ok (SGR 30-37/40-47, negrita, reinicio)
+borrado: XYZok retroceso; 12345[5D[Kok ESC[K
+consola borrado ok (retroceso y ESC[K verificados por pixel)
+consola scroll linea 0
+consola scroll linea 1
+consola scroll linea 2
+consola scroll linea 3
+consola scroll linea 4
+consola scroll linea 5
+consola scroll linea 6
+consola scroll linea 7
+consola scroll linea 8
+consola scroll linea 9
+consola scroll linea 10
+consola scroll linea 11
+consola scroll linea 12
+consola scroll linea 13
+consola scroll linea 14
+consola scroll linea 15
+consola scroll linea 16
+consola scroll linea 17
+consola scroll linea 18
+consola scroll linea 19
+consola scroll linea 20
+consola scroll linea 21
+consola scroll linea 22
+consola scroll linea 23
+consola scroll linea 24
+consola scroll linea 25
+consola scroll linea 26
+consola scroll linea 27
+consola scroll linea 28
+consola scroll linea 29
+consola scroll linea 30
+consola scroll linea 31
+consola scroll linea 32
+consola scroll linea 33
+consola scroll linea 34
+consola scroll linea 35
+consola scroll linea 36
+consola scroll linea 37
+consola scroll linea 38
+consola scroll linea 39
+consola scroll linea 40
+consola scroll linea 41
+consola scroll linea 42
+consola scroll linea 43
+consola scroll linea 44
+consola scroll linea 45
+consola scroll linea 46
+consola scroll linea 47
+consola scroll ok desplazamientos 48
+[31mROJO [32mVERDE [33mAMARILLO [34mAZUL [35mMAGENTA [36mCIAN[0m
+consola historial entradas 16 arriba si abajo si ejecutado si
+[36mchase> [0m[32mconsola GOP completa verificada[0m
+CHASEOS_RUST_CONSOLE_OK
+[36mchase> [0mteclado
+teclado PS/2 por IRQ1 vector 41, PIC maestro 0x28 mascara 0xf9 esclavo 0x30 mascara 0xeb
+interrupciones de teclado contadas: 167, ultimo scancode 0x9c, descartadas por anillo lleno: 0, espurias PIC: 0
+CHASEOS_RUST_PS2_IRQ_OK
+[36mchase> [0m[36mchase> [0m
+usb teclado reconectado en caliente: puerto 8 con CCS, re-enumerando solo el teclado
+[36mchase> [0musb teclado reconexion: ranura vieja 1 liberada con disable slot codigo 1
+usb teclado puerto 8 velocidad HS habilitado si\n
+usb: cambio en puerto ajeno 8, teclado y raton siguen
+usb teclado descriptor configuracion total 34 interfaz0 clase 3 proto 1 vendedor 0x0627 producto 0x0001\nusb teclado endpoint interrupcion IN 0x81 dci 3 paquete 8 intervalo xhci 6\nusb hid caps lock no, num lock no, scroll lock no, LED por SET_REPORT codigo 1
+usb teclado hid persistente: puerto 8 ranura 1 direccion 1, informe boot encolado (teclea y repite usb)
+usb teclado reconectado en caliente: puerto 8 ranura 1 re-enumerado sin re-enumerar el raton (teclea y repite usb)
+[36mchase> [0meco tras-teclado-vuelto
+tras-teclado-vuelto
+[36mchase> [0m[36mchase> [0musb
+usb hid persistente: teclado USB conectado a la terminal chase>
+usb hid teclas entregadas a la terminal: 158, errores contados: 11
+usb hid caps lock no, alternancias 2, LED SET_REPORT verificados 9, errores LED 0
+CHASEOS_RUST_USB_HID_CAPS_OK
+usb hid num lock no, alternancias 2, scroll lock no, alternancias 4
+CHASEOS_RUST_USB_HID_LOCKS_OK
+usb hid scroll lock efecto: 53 lineas retenidas sin desplazar la consola GOP (serial intacto), congelamiento verificado si
+CHASEOS_RUST_USB_HID_SCROLL_LOCK_OK
+usb hid scroll lock repeticion: 53 lineas repetidas en pantalla al apagar, no guardadas por tope 0, verificada si
+CHASEOS_RUST_USB_HID_SCROLL_REPLAY_OK
+usb raton hid persistente: puerto 7 ranura 2, informes 35, dx total -365, dy total 432, botones vistos 1, errores 0
+CHASEOS_RUST_USB_MOUSE_OK
+usb raton cursor GOP: movimientos USB aplicados 23, dx aplicado -365 de -365, dy aplicado 432 de 432, posicion x=275 y=799, pixeles cursor 1/1
+CHASEOS_RUST_USB_MOUSE_CURSOR_OK
+usb raton reconexion en caliente: puerto 7 re-enumerado sin re-enumerar el teclado, informes tras reconexion 31, teclas tras reconexion 46, cursor pixeles 1/1
+CHASEOS_RUST_USB_MOUSE_HOTPLUG_OK
+usb raton clic consola: encolados 3, activados 2, ignorados 0, dobles encolados 1, dobles activados 1, ventana doble ticks 700
+CHASEOS_RUST_USB_MOUSE_CLICK_OK
+CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK
+usb raton arrastre consola: completados 1, clics cancelados por arrastre 1, umbral px 24, ultima distancia px 112
+CHASEOS_RUST_USB_MOUSE_DRAG_OK
+usb raton seleccion consola: copias 2, bytes en portapapeles 113, tope bytes 512
+CHASEOS_RUST_USB_MOUSE_SELECT_OK
+usb raton pegado consola: pegados 1, ultimo pegado bytes 113, tope linea bytes 128
+CHASEOS_RUST_USB_MOUSE_PASTE_OK
+terminal corte consola: cortes 1, ultimo corte bytes 113, bytes en portapapeles 113
+CHASEOS_RUST_TERMINAL_CUT_OK
+usb teclado reconexion en caliente: puerto 8 re-enumerado sin re-enumerar el raton, teclas tras reconexion 24, informes raton tras reconexion teclado 3, raton USB vivo si, cursor pixeles 1/1
+CHASEOS_RUST_USB_HID_HOTPLUG_OK
+usb hid repeticion automatica: 12 repeticiones de tecla mantenida (retardo 500 ms, intervalo 100 ms)
+CHASEOS_RUST_USB_HID_REPEAT_OK
+usb hid irq xhci linea 11 pin 1 vector 81 interrupciones 350 ajenas 0
+CHASEOS_RUST_USB_HID_IRQ_OK
+[36mchase> [0m[36mchase> [0mfallo
+disparando #UD a proposito...
+
+EXCEPCION CPU vector 6 error 0x0000000000000000 rip 0x000000000d5f1b19
+CHASEOS_RUST_EXCEPTION_OK
+nucleo detenido con diagnostico; reinicia el equipo.
+cursor GOP screendump verificado: blancos 65 caja 653,409->773,489 fondo anterior restaurado si posiciones serial verificadas si
+cursor GOP por raton USB screendump verificado: blancos 65 caja 641,402->671,432 desplazamiento neto 30,30 fondo anterior restaurado si
+desconexion en caliente raton USB screendump verificado: cursor sigue visible caja 671,432 blancos 65, teclado USB tecleo tras la desconexion
+reconexion en caliente raton USB screendump verificado: cursor caja 671,432->681,442 desplazamiento neto 10,10, teclado USB tecleo tras la reconexion
+clic USB sobre boton de consola screendump verificado: pixeles verdes de resaltado 1377, version ejecutada por clic
+doble clic USB sobre boton de consola screendump verificado: pixeles cian de resaltado 1377, una activacion marcada doble
+arrastre USB sobre consola screendump verificado: pixeles naranjas de celdas recorridas 1620, clic cancelado
+segunda medicion tras calibrar: 961 ticks/s (meta 1000)
+servidor DNS local recibio las consultas del kernel (ultima: A perdida.example.com, el reintento M-448)
+conteo DNS por la red: A, A tras vencimiento, AAAA, A-CNAME alias, A-SOLO cname pelado, A-DESTINO re-consulta, A-PERDIDA dejada caer + reintento (aciertos de cache sin trama)
+servidor TCP local recibio: GET / HTTP/1.0
+anfitrion: PRUEBA.TXT en cluster 6 verificado en la imagen, FAT x2 coherentes, HOLA.TXT intacto
+PRUEBA QEMU OK: nucleo hibrido M-498 (rotacion del registro fechado del init: descarta lineas completas mas viejas contadas en vez de -28, ultima entera, sin linea cortada, verificada tras anillo 3) sobre M-495 (llamada 17 leer registro para el init: cola final acotada 1..=256, devuelve total con truncamiento declarado, rechazos -22/-14 sin copiar, verificada en anillo 3) sobre M-493 (llamada 16 registro fechado para el init: linea imprimible acotada con prefijo fecha/hora RTC, arranque y pid, rechazos -22/-14 sin anexar, comando registro relee, verificada en anillo 3) sobre M-491 (llamada 15 reloj para el init: fecha RTC AAAAMMDD, hora HHMMSS, segundos desde arranque, selector invalido -22, RTC fuera de rango -5, verificada en anillo 3) sobre M-490 (init CHX1 de prueba: argumentos llamada 13 + RAM llamada 14 + sugerencia segun umbrales de chase-init-go, salida por tramo verificada por el nucleo) sobre M-489 (llamada 14 sistema para el init de Chase Go: RAM usable, region mayor, arena y regiones del mapa UEFI por selector, selector invalido -22, verificada en anillo 3) sobre M-488 (cortar la linea al portapapeles con Ctrl-X, copia completa acotada y limpieza sin ejecutar, texto releido con portapapeles) sobre M-485 (pegar portapapeles en la linea con Ctrl-V, insercion en el cursor acotada a 128 bytes con truncado declarado, sin ejecutar) sobre M-483 (seleccion de texto con el arrastre USB copiada al portapapeles del kernel de 512 bytes, comando portapapeles muestra el texto copiado desde el punto de arranque) sobre M-482 (arrastre del raton HID USB con boton izquierdo mantenido: umbral 24 px, clic de arranque cancelado sin ejecutar el boton, celdas naranjas verificadas por pixel y PPM) sobre M-481 (doble clic del raton HID USB sobre botones de la consola GOP: ventana 700 ticks APIC, una activacion marcada doble, resaltado cian verificado por pixel y PPM) sobre M-473/M-480 (reconexion en caliente del teclado HID USB sin re-enumerar el raton) sobre M-468 (desconexion en caliente del teclado HID USB sin tumbar raton USB ni cursor GOP) sobre M-467 (clic del raton HID USB sobre botones de la consola GOP: panel, resaltado verificado por pixel y comando ejecutado) sobre M-466 (reconexion en caliente del raton HID USB) sobre M-465 (desconexion en caliente del raton HID USB sin tumbar teclado ni cursor) sobre M-464 (raton USB mueve cursor GOP) sobre M-462 (raton HID USB segundo dispositivo/puerto persistente, informes boot dx/dy/botones) sobre M-459 (repeticion en pantalla de lineas retenidas al apagar scroll lock) sobre M-456 (efecto scroll lock: congela desplazamiento GOP, lineas retenidas contadas, serial intacto) sobre M-455 (num/scroll lock USB HID con LED combinados y teclado numerico) sobre M-454 (repeticion automatica tecla USB HID mantenida) sobre M-453 (caps lock USB HID con LED SET_REPORT) sobre M-452 (IRQ xHCI MSI-X del teclado USB HID) sobre M-451 (teclado USB HID persistente a la terminal) sobre M-449 (informe USB HID por interrupcion) sobre M-448 (reintento DNS acotado ante respuesta perdida) sobre M-447 (re-consulta recursiva CNAME acotada) sobre M-446 (alias CNAME cacheado con TTL efectivo) sobre M-445 (DNS CNAME acotado) sobre etapa 12v M-443 (argumentos CHX1 llamada 13) y 12u M-442 (usb xhci, SMP -smp 2, IRQ AC97, cache DNS, fatw, rng, aslr, ronda6, cargador, cursor, consola, nvme/ahci/e1000) y WiFi M-444 integrado sin WiFi real todavia
+ANSI en serial: rojo, verde, prompt cian y reinicio presentes
+captura GOP 1280x800 pixeles por color: {'rojo': 288, 'verde': 2610, 'amarillo': 65097, 'azul': 315, 'magenta': 594, 'cian': 1224}
+captura GOP: los 6 colores ANSI visibles en pantalla
