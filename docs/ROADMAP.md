@@ -628,7 +628,7 @@ aplique, prueba en hardware real declarada como tal.
    ejecutar. En QEMU: 113 bytes cortados, 1 corte, línea en
    0 y texto releído con `portapapeles`. Marcador
    `CHASEOS_RUST_TERMINAL_CUT_OK`. Suite: 89 derivados, 88
-   exigibles, 1 exento ath9k, 1005 ticks/s. Límites: sin
+   exigibles, 1 exento ath9k, 1000 ticks/s. Límites: sin
    hubs, sin WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
    Siguiente paso: init reducido de Chase Go en espacio de
@@ -690,7 +690,7 @@ aplique, prueba en hardware real declarada como tal.
    `-22`, verificado tambien desde anillo 3 antes de
    salir 42; `chase-init-go` documenta el contrato.
    Marcador `CHASEOS_RUST_INIT_CLOCK_OK`. Suite: 92
-   derivados, 91 exigibles, 1 exento ath9k, 1005 ticks/s,
+   derivados, 91 exigibles, 1 exento ath9k, 1000 ticks/s,
    EFI 616960 bytes. Limites: fecha y hora son dos
    lecturas (a medianoche pueden diferir de dia), RTC de
    solo lectura, sin zona horaria (UTC segun CMOS), el
@@ -742,7 +742,7 @@ aplique, prueba en hardware real declarada como tal.
    nucleo, y el nucleo exigio la cola corta de 16 exacta
    con total 185; `chase-init-go` documenta el contrato.
    Marcador `CHASEOS_RUST_INIT_LOG_READ_OK`. Suite: 94
-   derivados, 93 exigibles, 1 exento ath9k, 1005 ticks/s,
+   derivados, 93 exigibles, 1 exento ath9k, 1000 ticks/s,
    EFI 622080 bytes. Limites: solo cola final acotada sin
    paginar, registro solo en memoria sin rotacion ni
    disco, el binario Go aun no corre encima (sin ELF ni
@@ -1243,6 +1243,38 @@ aplique, prueba en hardware real declarada como tal.
    CHX ampliado) para que importe y persista el registro
    el mismo al arrancar y cerrar; WiFi chip por chip
    sigue esperando hardware real.
+
+6ax. ✅ M-518 estadisticas del registro para el init
+   (2026-12-25): la llamada 31 con rsi en 0 (otro valor
+   o selector desconocido -22 sin cambiar nada) entrega
+   de solo lectura el estado del registro fechado en
+   memoria: 0 bytes guardados, 1 lineas guardadas, 2
+   lineas rotadas fuera desde el arranque (perdida
+   contada, incluida la rotacion al importar), 3 bytes
+   importados en este arranque, 4 capacidad 4096 y 5
+   bytes libres. El init sabe cuanta constancia guarda,
+   cuanta perdio y cuanto espacio queda antes de
+   persistir (28) o anexar (16), sin consola ni contar
+   la cola de la 17; no toca el disco. Version de la
+   ventanilla `0x000C0031`. En QEMU anillo 0 leyo 124
+   bytes, 2 lineas, 0 rotadas, 62 importados, 3972
+   libres tras importar, anillo 3 exigio capacidad y
+   suma guardados+libres antes de salir 42, y la
+   repeticion del nucleo exigio cada selector contra el
+   registro rotado de 4030 bytes (31 lineas, 52 rotadas,
+   66 libres). Marcador
+   `CHASEOS_RUST_INIT_LOG_STATS_OK`. Suite: 111
+   derivados, 110 exigibles, 1 exento ath9k, 1000
+   ticks/s, EFI 661504 bytes. Limites: solo memoria, el
+   binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m518-init-registro-estadisticas-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para
+   este espacio de usuario (ELF/relocalizacion o formato
+   CHX ampliado) para que importe, estadistique y
+   persista el registro el mismo al arrancar y cerrar;
+   WiFi chip por chip sigue esperando hardware real.
 
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.

@@ -243,6 +243,21 @@
 // init carga la constancia anterior al arrancar antes de
 // anexar la suya. Verificado desde anillo 3 con
 // CHASEOS_RUST_INIT_LOG_IMPORT_OK, sin duplicar.
+// Contrato de estadisticas del registro (M-518): la
+// llamada 31 con rsi en 0 (otro valor o selector
+// desconocido devuelve -22 sin cambiar nada) entrega de
+// solo lectura el estado del registro fechado en
+// memoria: selector 0 bytes guardados, 1 lineas
+// guardadas, 2 lineas rotadas fuera desde el arranque
+// (la perdida contada, incluida la rotacion al
+// importar), 3 bytes importados en este arranque, 4
+// capacidad total (4096) y 5 bytes libres. Asi el init
+// sabe cuanta constancia guarda, cuanta perdio por
+// rotacion y cuanto espacio queda antes de persistir
+// con la llamada 28 o de anexar con la 16, sin depender
+// del comando de consola ni de contar la cola de la
+// llamada 17. Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_LOG_STATS_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

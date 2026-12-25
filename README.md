@@ -1267,7 +1267,7 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   Ctrl-X cortó `113, cortes 1, bytes en portapapeles 113,
   linea bytes 0` y `portapapeles` releyó el mismo texto.
   Suite: 89 marcadores derivados, 88 exigibles en QEMU y 1
-  exento ath9k, segunda medición 1005 ticks/s. Límites
+  exento ath9k, segunda medición 1000 ticks/s. Límites
   honestos: sin hubs, sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m488-terminal-cut-2026-12-24.log`.
 - **Llamada 14 sistema para el init de Chase Go** (M-489,
@@ -1715,7 +1715,7 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   era 2026-12-24 en la noche). `chase-init-go` documenta
   el contrato. Suite: 92 marcadores derivados, 91
   exigibles en QEMU y 1 exento ath9k de hardware real,
-  segunda medición 1005 ticks/s, EFI 616960 bytes.
+  segunda medición 1000 ticks/s, EFI 616960 bytes.
   Límites honestos: fecha y hora son dos lecturas y a
   medianoche pueden caer en días distintos, el RTC se lee
   pero no se ajusta, sin zona horaria todavía (UTC según
@@ -1777,7 +1777,7 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   registro total bytes 185 cola corta 16`). `chase-init-go`
   documenta el contrato (`go vet` y `go test` verdes).
   Suite: 94 marcadores derivados, 93 exigibles en QEMU y
-  1 exento ath9k de hardware real, segunda medición 1005
+  1 exento ath9k de hardware real, segunda medición 1000
   ticks/s, EFI 622080 bytes. Límites honestos: solo la
   cola final acotada (sin paginar el registro completo),
   el registro sigue solo en memoria sin rotación ni
@@ -2351,3 +2351,41 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   ni relocalización), sin hubs, sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m517-init-registro-importado-2026-12-25.log`.
+- **Estadísticas del registro para el init** (M-518,
+  marcador `CHASEOS_RUST_INIT_LOG_STATS_OK`, versión de
+  la ventanilla `0x000C0031`): la llamada 31 con `rsi`
+  en 0 (otro valor o selector desconocido devuelve -22
+  sin cambiar nada) entrega de solo lectura el estado
+  del registro fechado en memoria: selector 0 bytes
+  guardados, 1 líneas guardadas, 2 líneas rotadas
+  fuera desde el arranque (la pérdida contada de la
+  rotación, incluida la de importar con la llamada
+  30), 3 bytes importados en este arranque, 4
+  capacidad total (4096) y 5 bytes libres. Así el init
+  sabe cuánta constancia guarda, cuánta perdió por
+  rotación y cuánto espacio queda antes de persistir
+  con la llamada 28 o de anexar con la 16, sin depender
+  del comando de consola `registro` ni de contar la
+  cola de la llamada 17; no toca el disco, lo
+  persistido se consulta con la llamada 29. En QEMU:
+  anillo 0 leyó el estado real tras importar
+  (`syscall registro estadisticas bytes 124 lineas 2
+  rotadas 0 importados 62 capacidad 4096 libres 3972
+  argumento invalido devolvio -22`), el programa de
+  anillo 3 rechazó selector inventado y `rsi` distinto
+  de cero y exigió capacidad 4096 con guardados más
+  libres sumando la capacidad antes de salir 42, y la
+  repetición del núcleo exigió cada selector contra el
+  registro ya rotado y casi lleno (`usuario registro
+  estadisticas bytes 4030 lineas 31 rotadas 52
+  importados 62 capacidad 4096 libres 66 argumento
+  invalido devolvio -22`). `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 111
+  marcadores derivados, 110 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 1000
+  ticks/s, EFI 661504 bytes. Límites honestos: solo
+  memoria (el disco se consulta con la llamada 29), el
+  binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m518-init-registro-estadisticas-2026-12-25.log`.

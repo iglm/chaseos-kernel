@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0030 (etapa 12, revision 42:
-//     M-517 con importacion del registro recuperado).
+//   3 version: devuelve 0x000C0031 (etapa 12, revision 43:
+//     M-518 con estadisticas del registro para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3289,6 +3289,22 @@ unsafe fn idt_init() {
 //     anexar la suya, sin copiarla por pedazos. Limites
 //     declarados: solo raiz 8.3 FAT12/16 sobre virtio-blk
 //     (NVMe/AHCI siguen de solo lectura) y sin fsck.
+//  31 estadisticas del registro (M-518): rdi = selector,
+//     rsi debe ser 0 (otro valor, o selector desconocido,
+//     devuelve -22 sin cambiar nada). Solo lectura sobre
+//     el registro fechado en memoria: 0 = bytes guardados,
+//     1 = lineas guardadas, 2 = lineas rotadas fuera
+//     desde el arranque (la perdida contada de M-498,
+//     incluida la rotacion al importar con la llamada 30),
+//     3 = bytes importados en este arranque (llamada 30),
+//     4 = capacidad total (4096) y 5 = bytes libres
+//     (capacidad menos guardados). Es como el init sabe
+//     cuanta constancia guarda, cuanta perdio por rotacion
+//     y cuanto espacio queda antes de persistir con la
+//     llamada 28 o de anexar con la 16, sin depender del
+//     comando de consola `registro` ni de contar a mano
+//     lo que devuelve la llamada 17. No toca el disco:
+//     lo persistido se consulta con la llamada 29.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3297,7 +3313,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0030;
+const SYSCALL_VERSION: u64 = 0x000C_0031;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -4886,6 +4902,24 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         }
+        // 31 estadisticas del registro (M-518): ver la ABI
+        // arriba. Selector desconocido o rsi distinto de
+        // cero devuelve -22 sin cambiar nada; el resto es
+        // solo lectura del estado real del registro.
+        31 => {
+            if arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            match arg1 {
+                0 => unsafe { LOG_LEN as u64 },
+                1 => unsafe { LOG_LINES },
+                2 => unsafe { LOG_ROTATED },
+                3 => unsafe { LOG_IMPORTED_BYTES as u64 },
+                4 => LOG_MAX as u64,
+                5 => unsafe { (LOG_MAX - LOG_LEN) as u64 },
+                _ => (-22i64) as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5526,6 +5560,36 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(import_bad_sel as i64);
     print(" (llamada 30, importar el registro recuperado para el init)\n");
+    // M-518: estadisticas del registro desde anillo 0,
+    // como las pedira el init antes de persistir o de
+    // anexar: selector inventado y rsi distinto de cero
+    // devuelven -22, y cada selector devuelve el estado
+    // real tras la importacion (bytes y lineas ya
+    // fusionados, rotadas contadas, importados de la
+    // llamada 30, capacidad 4096 y libres exactos).
+    let stats_bad_sel = syscall(31, 99, 0);
+    let stats_bad_arg = syscall(31, 0, 1);
+    let stats_bytes = syscall(31, 0, 0);
+    let stats_lines = syscall(31, 1, 0);
+    let stats_rotated = syscall(31, 2, 0);
+    let stats_imported = syscall(31, 3, 0);
+    let stats_capacity = syscall(31, 4, 0);
+    let stats_free = syscall(31, 5, 0);
+    print("syscall registro estadisticas bytes ");
+    print_u64(stats_bytes);
+    print(" lineas ");
+    print_u64(stats_lines);
+    print(" rotadas ");
+    print_u64(stats_rotated);
+    print(" importados ");
+    print_u64(stats_imported);
+    print(" capacidad ");
+    print_u64(stats_capacity);
+    print(" libres ");
+    print_u64(stats_free);
+    print(" argumento invalido devolvio ");
+    print_i64(stats_bad_sel as i64);
+    print(" (llamada 31, estadisticas del registro para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5702,7 +5766,17 @@ unsafe fn report_syscall() {
         && import_merged_ok
         && import_again == 0
         && import_query == persist_len
-        && after == before + 114
+        && stats_bad_sel as i64 == -22
+        && stats_bad_arg as i64 == -22
+        && stats_bytes == unsafe { LOG_LEN } as u64
+        && stats_bytes == log_len_before_import as u64 + persist_len
+        && stats_lines == unsafe { LOG_LINES }
+        && stats_lines == log_lines_before_import + import_file_lines
+        && stats_rotated == unsafe { LOG_ROTATED }
+        && stats_imported == persist_len
+        && stats_capacity == LOG_MAX as u64
+        && stats_free == LOG_MAX as u64 - stats_bytes
+        && after == before + 122
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5763,7 +5837,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0030",
+    "cmp rax, 0x000c0031",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6572,6 +6646,69 @@ global_asm!(
     "ja 3f",
     "test rax, rax",
     "je 3f",
+    // M-518: estadisticas del registro desde anillo 3,
+    // como las pedira el init: selector inventado y rsi
+    // distinto de cero devuelven -22, los bytes guardados
+    // estan entre 1 y 4096, las lineas son al menos 1,
+    // las rotadas un numero sano, los importados entre
+    // 1 y 4096, la capacidad es 4096 exacta y guardados
+    // mas libres suman la capacidad.
+    "mov rax, 31",
+    "mov rdi, 99",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 31",
+    "xor rdi, rdi",
+    "mov rsi, 1",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 31",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
+    "mov r8, rax",
+    "mov rax, 31",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
+    "mov rax, 31",
+    "mov rdi, 2",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1000000",
+    "ja 3f",
+    "mov rax, 31",
+    "mov rdi, 3",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
+    "mov rax, 31",
+    "mov rdi, 4",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "jne 3f",
+    "mov rax, 31",
+    "mov rdi, 5",
+    "xor rsi, rsi",
+    "int 0x80",
+    "add rax, r8",
+    "cmp rax, 4096",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -9066,6 +9203,51 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_IMPORT_OK\n");
     } else {
         print("usuario registro importado: la llamada 30 no verifico, sin OK\n");
+    }
+    // M-518: el programa normal solo salio 42 si la
+    // llamada 31 le rechazo el selector inventado y el
+    // rsi distinto de cero y le entrego estadisticas
+    // coherentes (capacidad 4096 y guardados mas libres
+    // sumando la capacidad); aqui el nucleo exige cada
+    // selector contra el estado real del registro ya
+    // rotado y casi lleno, antes del marcador.
+    let stats_bad_sel = syscall(31, 99, 0);
+    let stats_bytes = syscall(31, 0, 0);
+    let stats_lines = syscall(31, 1, 0);
+    let stats_rotated = syscall(31, 2, 0);
+    let stats_imported = syscall(31, 3, 0);
+    let stats_capacity = syscall(31, 4, 0);
+    let stats_free = syscall(31, 5, 0);
+    print("usuario registro estadisticas bytes ");
+    print_u64(stats_bytes);
+    print(" lineas ");
+    print_u64(stats_lines);
+    print(" rotadas ");
+    print_u64(stats_rotated);
+    print(" importados ");
+    print_u64(stats_imported);
+    print(" capacidad ");
+    print_u64(stats_capacity);
+    print(" libres ");
+    print_u64(stats_free);
+    print(" argumento invalido devolvio ");
+    print_i64(stats_bad_sel as i64);
+    print(" (llamada 31 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && stats_bad_sel as i64 == -22
+        && stats_bytes == persist_len
+        && stats_bytes == unsafe { LOG_LEN } as u64
+        && stats_lines == unsafe { LOG_LINES }
+        && stats_lines > 0
+        && stats_rotated == unsafe { LOG_ROTATED }
+        && stats_rotated > 0
+        && stats_imported == unsafe { LOG_IMPORT_TEST_BYTES }
+        && stats_capacity == LOG_MAX as u64
+        && stats_free == LOG_MAX as u64 - stats_bytes
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_STATS_OK\n");
+    } else {
+        print("usuario registro estadisticas: la llamada 31 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
