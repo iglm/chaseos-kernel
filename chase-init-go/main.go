@@ -163,6 +163,19 @@
 // Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_DHCP_RELEASE_OK, liberando y
 // readquiriendo.
+// Contrato de reloj de renovacion DHCP (M-510): la llamada
+// 18 entrega con el selector 12 los segundos hasta que
+// toque renovar, con el T1 clasico de DHCP (la mitad del
+// arriendo desde la adquisicion), y con el selector 13 si
+// la renovacion ya toca (1 pasado el T1, incluido un
+// arriendo vencido pero guardado que la llamada 23 todavia
+// renueva; 0 si no). Sin arriendo guardado ambos devuelven
+// 0, y el selector 13 distingue "toca ya" (12 en 0, 13 en
+// 1) de "no hay arriendo" (ambos en 0). Asi el init duerme
+// hasta el T1 en vez de sondear los segundos restantes
+// (selector 11); el temporizador automatico en el nucleo
+// todavia no existe. Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

@@ -1081,6 +1081,38 @@ aplique, prueba en hardware real declarada como tal.
    temporizador de renovacion DHCP en el nucleo; WiFi chip
    por chip sigue esperando hardware real.
 
+6as. ✅ M-510 reloj de renovacion DHCP para el init
+   (2026-12-25): la llamada 18 entrega con el selector 12
+   los segundos hasta que toque renovar, con el T1 clasico
+   de DHCP (la mitad del arriendo desde la adquisicion), y
+   con el selector 13 si la renovacion ya toca (1 pasado
+   el T1, incluido un arriendo vencido pero guardado que
+   la llamada 23 todavia renueva; 0 si no). Sin arriendo
+   guardado ambos devuelven 0, y el selector 13 distingue
+   toca ya (12 en 0 y 13 en 1) de no hay arriendo (ambos
+   en 0). El init puede dormir hasta el T1 en vez de
+   sondear el selector 11; paso previo al temporizador
+   automatico. Version de la ventanilla `0x000C0026`
+   (actualizados kernel, programa de anillo 3 y programa
+   CHX de la prueba). En QEMU: toca en s 43200, debida 0 y
+   restante s 86400 en anillo 0, anillo 3 y repeticion del
+   nucleo. Marcador
+   `CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK`. Suite: 106
+   derivados, 105 exigibles, 1 exento ath9k, 997 ticks/s,
+   EFI 648704 bytes. Limites: sin temporizador automatico
+   en el nucleo todavia (el init renueva con la llamada
+   23), colas en la arena sin reutilizar por ciclo, solo
+   virtio-net legacy, el binario Go aun no corre encima
+   (sin ELF ni relocalizacion), sin hubs, sin WiFi real
+   todavia. Evidencia
+   `evidencia/prueba-qemu-m510-init-dhcp-renovacion-debida-2026-12-25.log`.
+   Siguiente paso: temporizador de renovacion DHCP en el
+   nucleo usando este reloj, compilar el init Go reducido
+   para este espacio de usuario (ELF/relocalizacion o
+   formato CHX ampliado), o persistencia del registro en
+   disco acotado; WiFi chip por chip sigue esperando
+   hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

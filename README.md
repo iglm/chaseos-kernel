@@ -2144,3 +2144,33 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   relocalización), sin hubs, sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m509-init-dhcp-liberar-2026-12-25.log`.
+- **Reloj de renovación DHCP para el init** (M-510,
+  marcador `CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK`, versión de
+  la ventanilla `0x000C0026`): la llamada 18 entrega con el
+  selector 12 los segundos hasta que toque renovar, con el
+  T1 clásico de DHCP (la mitad del arriendo desde la
+  adquisición), y con el selector 13 si la renovación ya
+  toca (1 pasado el T1, incluido un arriendo vencido pero
+  guardado que la llamada 23 todavía renueva; 0 si no). Sin
+  arriendo guardado ambos devuelven 0, y el selector 13
+  distingue «toca ya» (12 en 0 y 13 en 1) de «no hay
+  arriendo» (ambos en 0). Así el init duerme hasta el T1 en
+  vez de sondear los segundos restantes del selector 11,
+  paso previo al temporizador automático. En QEMU:
+  `syscall dhcp renovacion toca en s 43200 debida 0 restante
+  s 86400` en anillo 0, y el programa de anillo 3 comprobó
+  los mismos selectores sobre el arriendo recién
+  readquirido antes de salir 42, con la repetición del
+  núcleo en los mismos valores. `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 106
+  marcadores derivados, 105 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 997 ticks/s,
+  EFI 648704 bytes. Límites honestos: todavía no hay
+  temporizador automático en el núcleo que renueve solo al
+  llegar el T1 (el init decide con la llamada 23), las
+  colas quedan en la arena sin reutilizar en cada ciclo
+  iniciar/detener, solo virtio-net legacy, el binario Go
+  todavía no corre encima (sin ELF ni relocalización), sin
+  hubs, sin WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m510-init-dhcp-renovacion-debida-2026-12-25.log`.

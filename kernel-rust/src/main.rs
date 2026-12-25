@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0025 (etapa 12, revision 37:
-//     M-509 con liberacion del arriendo DHCP desde el init).
+//   3 version: devuelve 0x000C0026 (etapa 12, revision 38:
+//     M-510 con selectores 12/13 de renovacion DHCP debida).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3039,6 +3039,18 @@ unsafe fn idt_init() {
 //     renovacion automatica todavia no existe: el init
 //     renueva con la llamada 23 (M-506) cuando el selector
 //     11 se acerca a cero (limite declarado).
+//     M-510: 12 = segundos hasta que toque renovar, con el
+//     T1 clasico de DHCP (la mitad del arriendo desde la
+//     adquisicion); 13 = 1 si la renovacion ya toca (paso
+//     el T1, incluido un arriendo vencido pero guardado,
+//     que la llamada 23 todavia puede renovar) o 0 si no.
+//     Sin arriendo guardado ambos devuelven 0, y el 13
+//     distingue "toca ya" (12 en 0 y 13 en 1) de "no hay
+//     arriendo" (ambos en 0). Es el reloj de renovacion
+//     que el init necesita para dormir hasta el T1 en vez
+//     de sondear el selector 11; el temporizador
+//     automatico en el nucleo todavia no existe (limite
+//     declarado).
 //  19 resolver DNS desde cache (M-501): rdi = puntero al
 //     nombre de texto (p. ej. alias.example.com, sin punto
 //     final), rsi = longitud (1..=62). Devuelve la IPv4 del
@@ -3189,7 +3201,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0025;
+const SYSCALL_VERSION: u64 = 0x000C_0026;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3734,6 +3746,34 @@ unsafe fn dhcp_lease_live() -> bool {
     dhcp_lease_remaining_secs() > 0
 }
 
+// Reloj de renovacion DHCP (M-510, llamada 18 selectores
+// 12/13): el T1 clasico es la mitad del arriendo desde la
+// adquisicion. Segundos hasta que toque renovar, o 0 si ya
+// toca o no hay arriendo guardado; el selector 13 separa
+// esos dos ceros. Un arriendo vencido pero guardado sigue
+// contando como debida, porque la llamada 23 lo renueva.
+unsafe fn dhcp_renewal_due_in_secs() -> u64 {
+    if !DHCP_LEASE_VALID || DHCP_LEASE_SECS == 0 {
+        return 0;
+    }
+    let elapsed = APIC_TICKS
+        .load(Ordering::Relaxed)
+        .saturating_sub(DHCP_ACQUIRED_TICK)
+        / 1000;
+    (DHCP_LEASE_SECS as u64 / 2).saturating_sub(elapsed)
+}
+
+unsafe fn dhcp_renewal_due() -> bool {
+    if !DHCP_LEASE_VALID || DHCP_LEASE_SECS == 0 {
+        return false;
+    }
+    let elapsed = APIC_TICKS
+        .load(Ordering::Relaxed)
+        .saturating_sub(DHCP_ACQUIRED_TICK)
+        / 1000;
+    elapsed >= DHCP_LEASE_SECS as u64 / 2
+}
+
 // IPv4 empaquetada para la llamada 18: (a<<24)|(b<<16)|
 // (c<<8)|d, el orden de red de siempre.
 fn pack_ip(ip: &[u8; 4]) -> u64 {
@@ -4263,6 +4303,16 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                     }
                 }
                 11 => dhcp_lease_remaining_secs(),
+                // M-510: reloj de renovacion (T1 = mitad del
+                // arriendo). Sin arriendo guardado ambos 0.
+                12 => dhcp_renewal_due_in_secs(),
+                13 => {
+                    if dhcp_renewal_due() {
+                        1
+                    } else {
+                        0
+                    }
+                }
                 _ => (-22i64) as u64,
             }
         },
@@ -4942,6 +4992,22 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(dhcp_release_bad as i64);
     print(" (llamada 26, liberar arriendo DHCP para el init)\n");
+    // M-510: selectores 12/13 de la llamada 18 desde anillo
+    // 0, sobre el arriendo que la readquisicion de arriba
+    // dejo fresco: toca renovar en unos T1 segundos (la
+    // mitad del arriendo) y todavia no toca (13 en 0); sin
+    // tarjeta ambos devuelven 0 honesto.
+    let dhcp_due_total = syscall(18, 10, 0);
+    let dhcp_due_remaining = syscall(18, 11, 0);
+    let dhcp_due_in = syscall(18, 12, 0);
+    let dhcp_due = syscall(18, 13, 0);
+    print("syscall dhcp renovacion toca en s ");
+    print_u64(dhcp_due_in);
+    print(" debida ");
+    print_u64(dhcp_due);
+    print(" restante s ");
+    print_u64(dhcp_due_remaining);
+    print(" (llamada 18 selectores 12/13, reloj de renovacion DHCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5067,7 +5133,14 @@ unsafe fn report_syscall() {
                 && dhcp_release_bad_remaining == 0
                 && dhcp_release == 0
                 && dhcp_release_restart == 0))
-        && after == before + 84
+        && ((net_present == 1
+            && dhcp_due == 0
+            && dhcp_due_in > 0
+            && dhcp_due_in <= dhcp_due_total / 2
+            && dhcp_due_in + 10 >= dhcp_due_total / 2
+            && dhcp_due_remaining > dhcp_due_in)
+            || (net_present == 0 && dhcp_due_in == 0 && dhcp_due == 0))
+        && after == before + 88
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5128,7 +5201,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0025",
+    "cmp rax, 0x000c0026",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5796,6 +5869,29 @@ global_asm!(
     "test rax, rax",
     "je 9f",
     "js 3f",
+    "9:",
+    // M-510: selectores 12/13 de la llamada 18 desde
+    // anillo 3, como los usara el init para dormir hasta
+    // que toque renovar: sobre el arriendo recien
+    // readquirido, el selector 12 trae los segundos hasta
+    // el T1 (mitad del arriendo, positivo con red o 0
+    // honesto sin ella) y el 13 dice que todavia no toca
+    // (0; nunca mayor que 1).
+    "mov rax, 18",
+    "mov rdi, 12",
+    "xor rsi, rsi",
+    "int 0x80",
+    "mov r8, rax",
+    "mov rax, 18",
+    "mov rdi, 13",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "test r8, r8",
+    "je 9f",
+    "test rax, rax",
+    "jne 3f",
     "9:",
     "mov rax, 4",
     "mov rdi, 42",
@@ -8108,6 +8204,37 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DHCP_RELEASE_OK\n");
     } else {
         print("usuario dhcp liberar: la llamada 26 no verifico, sin OK\n");
+    }
+    // M-510: el programa normal solo salio 42 si los
+    // selectores 12/13 le entregaron el reloj de renovacion
+    // coherente desde anillo 3 (segundos hasta el T1 y
+    // debida 0 sobre el arriendo recien readquirido, o
+    // ambos 0 sin red); aqui el nucleo relee los mismos
+    // selectores y exige que el T1 sea la mitad del
+    // arriendo total, antes del marcador.
+    let dhcp_due_total = syscall(18, 10, 0);
+    let dhcp_due_remaining = syscall(18, 11, 0);
+    let dhcp_due_in = syscall(18, 12, 0);
+    let dhcp_due = syscall(18, 13, 0);
+    print("usuario dhcp renovacion toca en s ");
+    print_u64(dhcp_due_in);
+    print(" debida ");
+    print_u64(dhcp_due);
+    print(" restante s ");
+    print_u64(dhcp_due_remaining);
+    print(" (llamada 18 selectores 12/13 verificados en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1
+            && dhcp_due == 0
+            && dhcp_due_in > 0
+            && dhcp_due_in <= dhcp_due_total / 2
+            && dhcp_due_in + 10 >= dhcp_due_total / 2
+            && dhcp_due_remaining > dhcp_due_in)
+            || (dhcp_live == 0 && dhcp_due_in == 0 && dhcp_due == 0))
+    {
+        serial_write("CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK\n");
+    } else {
+        print("usuario dhcp renovacion: los selectores 12/13 no verificaron, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
