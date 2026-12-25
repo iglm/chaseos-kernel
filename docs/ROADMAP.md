@@ -1212,6 +1212,38 @@ aplique, prueba en hardware real declarada como tal.
    al arrancar; WiFi chip por chip sigue esperando
    hardware real.
 
+6aw. ✅ M-517 importacion del registro recuperado
+   (2026-12-25): la llamada 30 con rsi en 0 (otro valor
+   o selector desconocido -22 sin leer el disco) importa
+   con el selector 0, una sola vez por arranque, el
+   REGISTRO.TXT en memoria con la lectura FAT acotada
+   validada de la llamada 29, exige ASCII imprimible
+   con saltos y salto final (si no, 0 honesto sin
+   cambiar nada ni marcar importado) y lo fusiona antes
+   del registro actual rotando lineas completas mas
+   viejas contadas si pasa de 4096; devuelve los bytes
+   anteriores que quedaron en memoria, repetir devuelve
+   0 sin duplicar y el selector 1 consulta los
+   importados. Version de la ventanilla `0x000C0030`.
+   En QEMU anillo 0 importo los 62 bytes persistidos
+   byte a byte antes del registro actual, anillo 3 no
+   duplico y consulto 62 antes de salir 42, y la
+   repeticion del nucleo lo exigio con el registro
+   rotado de 4030 bytes intacto. Marcador
+   `CHASEOS_RUST_INIT_LOG_IMPORT_OK`. Suite: 110
+   derivados, 109 exigibles, 1 exento ath9k, 994
+   ticks/s, EFI 659968 bytes. Limites: solo raiz 8.3
+   FAT12/16 sobre virtio-blk (NVMe/AHCI solo lectura),
+   sin fsck, el binario Go aun no corre encima (sin ELF
+   ni relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m517-init-registro-importado-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para
+   este espacio de usuario (ELF/relocalizacion o formato
+   CHX ampliado) para que importe y persista el registro
+   el mismo al arrancar y cerrar; WiFi chip por chip
+   sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

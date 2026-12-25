@@ -226,6 +226,23 @@
 // Verificado desde anillo 3 con
 // CHASEOS_RUST_INIT_LOG_RECOVER_OK, recuperando por pedazos
 // el registro rotado que la llamada 28 persistio.
+// Contrato de importacion del registro (M-517): la
+// llamada 30 con rsi en 0 (otro valor o selector
+// desconocido devuelve -22 sin leer el disco) importa
+// con el selector 0, una sola vez por arranque, el
+// REGISTRO.TXT recuperado en memoria: exige ASCII
+// imprimible con saltos y salto final, lo fusiona antes
+// del registro actual (el arranque anterior va primero
+// en la cronologia) rotando lineas completas mas viejas
+// si el conjunto pasa de 4096, y devuelve los bytes
+// anteriores que quedaron en memoria. Repetir devuelve
+// 0 sin duplicar; sin disco, sin archivo o con contenido
+// invalido devuelve 0 honesto sin cambiar nada ni marcar
+// importado, para poder reintentar. El selector 1
+// consulta los bytes importados en este arranque. Asi el
+// init carga la constancia anterior al arrancar antes de
+// anexar la suya. Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_LOG_IMPORT_OK, sin duplicar.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

@@ -2307,3 +2307,47 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m513-init-registro-recuperado-2026-12-25.log`.
+- **Importación del registro recuperado para el init**
+  (M-517, marcador `CHASEOS_RUST_INIT_LOG_IMPORT_OK`,
+  versión de la ventanilla `0x000C0030`): la llamada 30
+  con `rsi` en 0 (otro valor o selector desconocido
+  devuelve -22 sin leer el disco) importa con el
+  selector 0, una sola vez por arranque, el
+  `REGISTRO.TXT` recuperado en memoria: lee la raíz
+  FAT12/16 acotada sobre virtio-blk con la misma lectura
+  validada de la llamada 29, exige ASCII imprimible con
+  saltos de línea y salto final (si no, 0 honesto sin
+  cambiar el registro y sin marcar importado, para poder
+  reintentar) y lo fusiona antes del registro actual,
+  porque el arranque anterior va primero en la
+  cronología, rotando líneas completas más viejas
+  contadas si el conjunto pasa de 4096 bytes y
+  recuenta las líneas; devuelve los bytes del registro
+  anterior que quedaron en memoria tras la fusión y la
+  rotación. Repetir devuelve 0 sin duplicar, sin disco,
+  sin archivo o con cadena inválida devuelve 0 honesto
+  sin cambiar nada, y el selector 1 consulta los bytes
+  importados en este arranque. En QEMU: anillo 0
+  importó los 62 bytes recién persistidos fusionándolos
+  byte a byte antes del registro actual intacto
+  (`syscall registro importado bytes 62 segunda 0
+  consulta 62 argumento invalido devolvio -22`), el
+  programa de anillo 3 rechazó selector inventado y
+  `rsi` distinto de cero, importar de nuevo le devolvió
+  0 sin duplicar y la consulta le devolvió 62 antes de
+  salir 42, y la repetición del núcleo exigió lo mismo
+  con el registro rotado de 4030 bytes intacto
+  (`usuario registro importado bytes 62 segunda 0
+  argumento invalido devolvio -22`); las expectativas
+  de 62 y 4030 bytes de M-512/M-513 no cambiaron porque
+  la rotación posterior expulsa la línea duplicada.
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 110 marcadores derivados,
+  109 exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 994 ticks/s, EFI 659968 bytes.
+  Límites honestos: solo raíz 8.3 FAT12/16 sobre
+  virtio-blk (NVMe/AHCI siguen de solo lectura), sin
+  fsck, el binario Go todavía no corre encima (sin ELF
+  ni relocalización), sin hubs, sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m517-init-registro-importado-2026-12-25.log`.

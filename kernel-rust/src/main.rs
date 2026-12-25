@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0029 (etapa 12, revision 41:
-//     M-513 con recuperacion del registro persistido).
+//   3 version: devuelve 0x000C0030 (etapa 12, revision 42:
+//     M-517 con importacion del registro recuperado).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3264,6 +3264,31 @@ unsafe fn idt_init() {
 //     raiz 8.3 FAT12/16 sobre virtio-blk (NVMe/AHCI siguen
 //     de solo lectura) y sin fsck: una cadena corrupta se
 //     rechaza entera en vez de entregar media constancia.
+//  30 importar registro recuperado (M-517): rdi =
+//     selector, rsi debe ser 0 (otro valor, o selector
+//     desconocido, devuelve -22 sin leer el disco ni
+//     cambiar nada). Selector 0 importa una sola vez por
+//     arranque: lee REGISTRO.TXT con la misma lectura FAT
+//     acotada validada de la llamada 29, exige contenido
+//     ASCII imprimible con saltos de linea y salto final
+//     (si no, 0 honesto sin cambiar el registro y sin
+//     marcar importado, para poder reintentar) y lo fusiona
+//     ANTES del registro actual en memoria, porque el
+//     arranque anterior va primero en la cronologia; si el
+//     conjunto pasa de 4096 rota lineas completas mas
+//     viejas contandolas, recuenta las lineas y devuelve
+//     los bytes del registro anterior que quedaron en
+//     memoria tras la fusion y la rotacion. Si ya se
+//     importo en este arranque devuelve 0 sin duplicar.
+//     Sin disco, sin archivo o con cadena invalida
+//     devuelve 0 honesto sin cambiar nada ni marcar
+//     importado. Selector 1 consulta: devuelve los bytes
+//     importados que quedaron en memoria en este arranque
+//     (0 si aun no se importo). Es como el init carga la
+//     constancia anterior en memoria al arrancar antes de
+//     anexar la suya, sin copiarla por pedazos. Limites
+//     declarados: solo raiz 8.3 FAT12/16 sobre virtio-blk
+//     (NVMe/AHCI siguen de solo lectura) y sin fsck.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3272,7 +3297,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0029;
+const SYSCALL_VERSION: u64 = 0x000C_0030;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3291,6 +3316,16 @@ static mut LOG_PERSIST_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
 // aqui antes de copiar ningun pedazo al llamante, para
 // que una cadena invalida no entregue media constancia.
 static mut LOG_FILE_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
+// Importacion del registro recuperado (M-517, llamada
+// 30): una sola vez por arranque; los bytes guardados
+// son los del arranque anterior que quedaron en memoria
+// tras la fusion y la rotacion, para el selector 1.
+static mut LOG_IMPORTED: bool = false;
+static mut LOG_IMPORTED_BYTES: usize = 0;
+// Bytes que la prueba de anillo 0 importo (M-517), para
+// que la repeticion tras anillo 3 exija la misma cifra
+// en la consulta sin fijar un numero a mano.
+static mut LOG_IMPORT_TEST_BYTES: u64 = 0;
 // Estado DHCP persistente (M-500): el Ack confirmado dentro
 // del comando `red` guarda aqui el arriendo completo y el
 // tick APIC de adquisicion; la llamada 18 selectores 4..11
@@ -3833,6 +3868,85 @@ unsafe fn log_persist() -> u64 {
     } else {
         0
     }
+}
+
+// Importa el registro recuperado en memoria (M-517,
+// llamada 30 selector 0): lee REGISTRO.TXT con la misma
+// lectura FAT acotada validada de la llamada 29, exige
+// ASCII imprimible con saltos y salto final, y lo fusiona
+// antes del registro actual rotando lineas completas mas
+// viejas si el conjunto pasa de LOG_MAX. Devuelve los
+// bytes anteriores que quedaron en memoria; 0 honesto sin
+// disco/archivo/contenido invalido sin marcar importado,
+// y 0 sin duplicar si ya se importo en este arranque.
+unsafe fn log_import() -> u64 {
+    if LOG_IMPORTED {
+        return 0;
+    }
+    let total = fat_read_bounded(
+        "registro disco",
+        b"REGISTROTXT",
+        "REGISTRO.TXT",
+        &mut LOG_FILE_BUF,
+    );
+    if total == 0 {
+        return 0;
+    }
+    let valido = LOG_FILE_BUF[total - 1] == b'\n'
+        && LOG_FILE_BUF[..total]
+            .iter()
+            .all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b));
+    if !valido {
+        return 0;
+    }
+    // Foto del registro actual: la fusion escribe sobre
+    // LOG_BUF y las dos fuentes deben quedar estables.
+    LOG_PERSIST_BUF[..LOG_LEN].copy_from_slice(&LOG_BUF[..LOG_LEN]);
+    let actual = LOG_LEN;
+    // Saltar lineas completas mas viejas del conjunto
+    // virtual (archivo primero, actual despues) hasta que
+    // quepa entero en el bufer.
+    let byte_en = |i: usize| -> u8 {
+        if i < total {
+            LOG_FILE_BUF[i]
+        } else {
+            LOG_PERSIST_BUF[i - total]
+        }
+    };
+    let conjunto = total + actual;
+    let mut desde = 0usize;
+    let mut rotadas = 0u64;
+    while conjunto - desde > LOG_MAX {
+        let mut corte = desde;
+        while corte < conjunto && byte_en(corte) != b'\n' {
+            corte += 1;
+        }
+        if corte >= conjunto {
+            // Sin salto no hay linea completa (no ocurre:
+            // ambas fuentes terminan en salto); se descarta
+            // el resto entero contado como una linea.
+            corte = conjunto;
+        } else {
+            corte += 1;
+        }
+        desde = corte;
+        rotadas += 1;
+    }
+    let mut n = 0usize;
+    for i in desde..conjunto {
+        LOG_BUF[n] = byte_en(i);
+        n += 1;
+    }
+    LOG_LEN = n;
+    LOG_LINES = LOG_BUF[..LOG_LEN]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count() as u64;
+    LOG_ROTATED += rotadas;
+    let quedaron = total.saturating_sub(desde);
+    LOG_IMPORTED = true;
+    LOG_IMPORTED_BYTES = quedaron;
+    quedaron as u64
 }
 
 unsafe fn dhcp_lease_remaining_secs() -> u64 {
@@ -4759,6 +4873,19 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 total as u64
             }
         }
+        // 30 importar registro recuperado (M-517): ver la
+        // ABI arriba. Selector desconocido o rsi distinto
+        // de cero devuelve -22 sin leer el disco.
+        30 => {
+            if arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            match arg1 {
+                0 => unsafe { log_import() },
+                1 => unsafe { LOG_IMPORTED_BYTES as u64 },
+                _ => (-22i64) as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5362,6 +5489,43 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(recover_bad_cap as i64);
     print(" (llamada 29, recuperar el registro persistido para el init)\n");
+    // M-517: importar el registro recuperado en memoria
+    // desde anillo 0, como hara el init al arrancar:
+    // selector inventado y rsi distinto de cero devuelven
+    // -22 sin leer el disco, la consulta antes de importar
+    // devuelve 0, la importacion fusiona el archivo (los
+    // mismos 62 bytes recien persistidos en esta prueba)
+    // ANTES del registro actual, que queda intacto detras,
+    // y la segunda importacion devuelve 0 sin duplicar.
+    let import_bad_sel = syscall(30, 99, 0);
+    let import_bad_arg = syscall(30, 0, 1);
+    let import_before = syscall(30, 1, 0);
+    let log_len_before_import = unsafe { LOG_LEN };
+    let log_lines_before_import = unsafe { LOG_LINES };
+    let import = syscall(30, 0, 0);
+    unsafe { LOG_IMPORT_TEST_BYTES = import };
+    let import_again = syscall(30, 0, 0);
+    let import_query = syscall(30, 1, 0);
+    let import_file_lines = recover[..recover_copied]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count() as u64;
+    let import_merged_ok = import == persist_len
+        && unsafe { LOG_LEN } == log_len_before_import + persist_len as usize
+        && unsafe { &LOG_BUF[..persist_len as usize] } == &recover[..recover_copied]
+        && unsafe {
+            &LOG_BUF[persist_len as usize..persist_len as usize + log_len_before_import]
+        } == &recover[..recover_copied]
+        && unsafe { LOG_LINES } == log_lines_before_import + import_file_lines;
+    print("syscall registro importado bytes ");
+    print_u64(import);
+    print(" segunda ");
+    print_u64(import_again);
+    print(" consulta ");
+    print_u64(import_query);
+    print(" argumento invalido devolvio ");
+    print_i64(import_bad_sel as i64);
+    print(" (llamada 30, importar el registro recuperado para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5403,7 +5567,7 @@ unsafe fn report_syscall() {
         && log_written > log_msg.len() as u64
         && log_bad_len as i64 == -22
         && log_bad_byte as i64 == -22
-        && log_total == LOG_LEN as u64
+        && log_total == persist_len
         && log_copied == log_total as usize
         && log_tail[0] == b'['
         && log_tail[log_copied - 1] == b'\n'
@@ -5532,7 +5696,13 @@ unsafe fn report_syscall() {
         && recover_total == persist_len
         && recover_chunk_ok
         && recover_again == persist_len
-        && after == before + 108
+        && import_bad_sel as i64 == -22
+        && import_bad_arg as i64 == -22
+        && import_before == 0
+        && import_merged_ok
+        && import_again == 0
+        && import_query == persist_len
+        && after == before + 114
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5593,7 +5763,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0029",
+    "cmp rax, 0x000c0030",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6369,6 +6539,39 @@ global_asm!(
     "jne 3f",
     "9:",
     "add rsp, 256",
+    // M-517: importar el registro recuperado desde anillo
+    // 3, como hara el init al arrancar: selector inventado
+    // y rsi distinto de cero devuelven -22 sin leer el
+    // disco, importar de nuevo devuelve 0 sin duplicar (la
+    // prueba de anillo 0 ya importo los 62 bytes en este
+    // arranque) y la consulta devuelve esos bytes
+    // importados, entre 1 y 4096 con disco.
+    "mov rax, 30",
+    "mov rdi, 99",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 30",
+    "xor rdi, rdi",
+    "mov rsi, 1",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 30",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 30",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -8832,6 +9035,37 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_RECOVER_OK\n");
     } else {
         print("usuario registro recuperado: la llamada 29 no verifico, sin OK\n");
+    }
+    // M-517: el programa normal solo salio 42 si la
+    // llamada 30 le rechazo el selector inventado y el rsi
+    // distinto de cero, importar de nuevo le devolvio 0
+    // sin duplicar y la consulta le devolvio los bytes ya
+    // importados; aqui el nucleo exige que importar otra
+    // vez siga devolviendo 0 sin tocar el registro rotado
+    // casi lleno, que la consulta devuelva los 62 bytes
+    // que anillo 0 importo al principio de la prueba y que
+    // el selector inventado devuelva -22, antes del
+    // marcador.
+    let import_bad_sel = syscall(30, 99, 0);
+    let import_again = syscall(30, 0, 0);
+    let import_query = syscall(30, 1, 0);
+    print("usuario registro importado bytes ");
+    print_u64(import_query);
+    print(" segunda ");
+    print_u64(import_again);
+    print(" argumento invalido devolvio ");
+    print_i64(import_bad_sel as i64);
+    print(" (llamada 30 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && import_bad_sel as i64 == -22
+        && import_again == 0
+        && import_query > 0
+        && import_query == unsafe { LOG_IMPORT_TEST_BYTES }
+        && unsafe { LOG_LEN } as u64 == persist_len
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_IMPORT_OK\n");
+    } else {
+        print("usuario registro importado: la llamada 30 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
