@@ -1475,6 +1475,31 @@ aplique, prueba en hardware real declarada como tal.
    contra la ventana actual; WiFi chip por chip sigue
    esperando hardware real.
 
+6bf. ✅ M-537 ventana de usuario de 1 MiB (2026-12-25):
+   la ventana pasa de 32 a 256 paginas con base alineada
+   a 2 MiB dentro de una reserva BSS de 3145728 bytes,
+   para que las 256 hojas caigan siempre en la primera
+   mitad de la tabla partida y la vecina siga dentro.
+   Techos del cargador: codigo hasta 524288, datos hasta
+   523776, imagen + pila hasta 256 paginas, bufer
+   2097152, y el planificador cierra las 256 hojas a
+   supervisor antes de su ronda. Version 0x000C0038. En
+   QEMU MEGA.CHX (600032 bytes, clusters 300 a 885,
+   codigo y datos de 300000 bytes imposibles con los
+   techos de M-535, entrada 290000, mensaje y magic
+   pasados los 290000 bytes de datos) salio 88 y
+   GRANDE.CHX con 589824 declarados se rechazo limpio.
+   Marcador CHASEOS_RUST_LOADER_MIB_OK. Suite: 118
+   derivados, 117 exigibles, 1 exento ath9k, 999 ticks/s,
+   EFI 672768 bytes. Limites: el Go completo medido
+   ocupa 1355928 bytes (imagen ~1,76 MiB) y aun no cabe
+   entero; sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m537-ventana-mib-2026-12-25.log`.
+   Siguiente paso: compilar un init Go reducido contra
+   la ventana de 1 MiB o mapa por proceso con varias
+   paginas grandes para el Go completo; WiFi chip por
+   chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -287,7 +287,7 @@
 // como maximo. La imagen conserva la distribucion relativa
 // de sus segmentos: el programa se direcciona con rip
 // (-fpie), sin enlazado dinamico todavia, y la version de
-// la ventanilla es 0x000C0037.
+// la ventanilla es 0x000C0038.
 // Probado en QEMU con AMPLIO.CHX (salida 83,
 // CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
 // 84, CHASEOS_RUST_LOADER_ELF_OK) e INITELF.ELF compilado

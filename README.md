@@ -2593,3 +2593,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   Sin WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m535-ventana-32-paginas-2026-12-25.log`.
+
+- **Ventana de usuario de 1 MiB y techos del cargador**
+  (M-537, marcador `CHASEOS_RUST_LOADER_MIB_OK`, versión de
+  la ventanilla `0x000C0038`): la ventana de páginas de
+  usuario salta de 32 a 256 páginas (1 MiB). La base útil
+  se alinea ahora a 2 MiB dentro de una reserva BSS de
+  3145728 bytes, para que las 256 hojas caigan siempre en
+  la primera mitad de la tabla partida de la página de
+  2 MiB y la hoja vecina siga dentro de la tabla; solo se
+  tocan las páginas del programa cargado. Los techos del
+  cargador CHX1/ELF64 suben a código hasta 524288 bytes,
+  datos hasta 523776, imagen más pila hasta 256 páginas y
+  búfer de lectura de 2097152 bytes, y el planificador
+  cierra las 256 hojas a supervisor antes de su ronda. La
+  prueba es `MEGA.CHX` (600032 bytes, clusters 300 a 885):
+  código y datos de 300000 bytes cada uno —imposibles con
+  los techos de M-535—, entrada en el desplazamiento
+  290000, mensaje y magic pasados los 290000 bytes de
+  datos, escritura y relectura lejanas y salida 88 en
+  anillo 3; `GRANDE.CHX` ahora declara 589824 bytes de
+  código y sigue rechazándose limpio por sobredimensión.
+  Suite: 118 marcadores derivados, 117 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda medición
+  999 ticks/s, EFI 672768 bytes (la reserva es BSS y no
+  engorda el archivo). Límites honestos: el binario Go
+  completo medido ocupa 1355928 bytes y su imagen ronda
+  1,76 MiB, así que todavía no cabe entero; falta un mapa
+  por proceso con varias páginas grandes o compilar un
+  init Go reducido contra esta ventana de 1 MiB. Sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m537-ventana-mib-2026-12-25.log`.
