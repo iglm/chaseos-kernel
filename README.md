@@ -3243,3 +3243,62 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m572-limites-2026-12-25.log`.
+
+
+- **Señales estilo Linux** (M-573, marcador
+  `CHASEOS_RUST_LINUX_SENALES_OK`, versión de la
+  ventanilla `0x000C0046`): duodécima pieza de la capa
+  mínima de llamadas Linux que el runtime Go espera, tras
+  la pila de M-548, la entrada `syscall` de M-549, el TLS
+  de M-552, el `mmap` anónimo de M-555, el `futex` de
+  M-557, las llamadas chicas de arranque de M-562, el
+  `getrandom` de M-567, la preparación de hilos de M-568,
+  la identidad del sistema de M-570, la afinidad de CPU
+  de M-571 y los límites de recursos de M-572. Es el
+  registro con el que el runtime Go instala sus
+  manejadores al arrancar: `rt_sigaction` (13),
+  `rt_sigprocmask` (14) y `sigaltstack` (131), con el
+  `struct sigaction` del núcleo x86-64 de cuatro `u64`
+  (handler, flags, restorer y máscara, 32 bytes) y
+  `sigsetsize` 8 exacto. Las disposiciones de las 64
+  señales, la máscara de bloqueo y la pila alternativa se
+  guardan por proceso y se releen exactas, pero todavía
+  no hay entrega de señales: nadie envía SIGSEGV/SIGURG
+  ni invoca el handler guardado, declarado, sin fingir.
+  Señal fuera de 1..64 da -22 EINVAL; SIGKILL (9) y
+  SIGSTOP (19) no se atrapan ni se ignoran (-22 al
+  fijarlas, consultar sí devuelve SIG_DFL); handler
+  distinto de SIG_DFL (0) y SIG_IGN (1) exige
+  SA_RESTORER y restorer no nulo en x86-64 o -22, como
+  Linux; puntero fuera del rango propio da -14 EFAULT
+  validando el struct entero sin parciales y el viejo
+  entregado es el de antes del cambio. La máscara nace
+  vacía, bloquea/desbloquea/fija con how 0/1/2 (otro how
+  con set no nulo -22, set nulo solo consulta con el how
+  ignorado como Linux) y quita los bits de SIGKILL y
+  SIGSTOP en silencio, como Linux. La pila alternativa
+  nace deshabilitada (SS_DISABLE, sp 0, size 0); fijarla
+  exige size >= 2048 (MINSIGSTKSZ) o -12 ENOMEM, pila
+  entera dentro del rango propio o -14 declarado y
+  banderas desconocidas -22. La prueba es
+  `init-senales/senales.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `SEN.ELF` de
+  14224 bytes, clusters 3800 a 3813, código 3802, datos
+  8576, entrada 6632; desde anillo 3 verifica todo lo
+  anterior con centinelas, rechazos sin cambiar lo
+  guardado, vuelta a SIG_DFL/máscara vacía/pila
+  deshabilitada, `write(1)` vivo y sale 102 por
+  `exit_group` con 46 llamadas y cs puerta `0x0043`, con
+  LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos saliendo
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90 en la
+  misma corrida. Suite: 132 marcadores derivados, 131
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 999 ticks/s. Límites honestos:
+  registro guardado sin entrega de señales todavía; la
+  arena `mmap` sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m573-senales-2026-12-25.log`.

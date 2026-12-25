@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0045 (etapa 12, revision 63:
-//     M-572 limites de recursos estilo Linux getrlimit/
+//   3 version: devuelve 0x000C0046 (etapa 12, revision 64:
+//     M-573 senales estilo Linux rt_sigaction/
+//     rt_sigprocmask/sigaltstack guardadas por proceso sin
+//     entrega de senales todavia, sobre M-572 limites de
+//     recursos estilo Linux getrlimit/
 //     setrlimit/prlimit64 guardados por proceso con valores
 //     honestos de la ventana y la consola, sobre M-571
 //     afinidad de CPU estilo Linux sched_getaffinity/
@@ -3360,7 +3363,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0045;
+const SYSCALL_VERSION: u64 = 0x000C_0046;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3538,6 +3541,31 @@ static PROC_RLIM_SOFT: [[AtomicU64; 16]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; 16] }; PROC_SLOTS];
 static PROC_RLIM_HARD: [[AtomicU64; 16]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; 16] }; PROC_SLOTS];
+// Senales por proceso de rt_sigaction/rt_sigprocmask/
+// sigaltstack (M-573): disposicion de las 64 senales
+// (handler, flags, restorer y mascara de la accion),
+// mascara de bloqueo y pila alternativa (sp, flags,
+// size). Nacen en SIG_DFL, mascara vacia y pila
+// deshabilitada en cada registro; nada se hereda del
+// hueco reciclado. Todavia NO hay entrega de senales:
+// nadie envia SIGSEGV/SIGURG ni invoca el handler
+// guardado, declarado, sin fingir.
+static PROC_SIG_HANDLER: [[AtomicU64; 64]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; PROC_SLOTS];
+static PROC_SIG_FLAGS: [[AtomicU64; 64]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; PROC_SLOTS];
+static PROC_SIG_RESTORER: [[AtomicU64; 64]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; PROC_SLOTS];
+static PROC_SIG_ACTMASK: [[AtomicU64; 64]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; PROC_SLOTS];
+static PROC_SIGMASK: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_ALTSTACK_SP: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_ALTSTACK_FLAGS: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(2) }; PROC_SLOTS];
+static PROC_ALTSTACK_SIZE: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -3875,6 +3903,19 @@ fn proc_register_state(state: u64) -> u64 {
         PROC_RLIM_SOFT[slot][recurso].store(blando, Ordering::Relaxed);
         PROC_RLIM_HARD[slot][recurso].store(duro, Ordering::Relaxed);
     }
+    // M-573: proceso nuevo nace con senales en SIG_DFL,
+    // mascara de bloqueo vacia y pila alternativa
+    // deshabilitada; nada se hereda del hueco reciclado.
+    for senal in 0..64 {
+        PROC_SIG_HANDLER[slot][senal].store(0, Ordering::Relaxed);
+        PROC_SIG_FLAGS[slot][senal].store(0, Ordering::Relaxed);
+        PROC_SIG_RESTORER[slot][senal].store(0, Ordering::Relaxed);
+        PROC_SIG_ACTMASK[slot][senal].store(0, Ordering::Relaxed);
+    }
+    PROC_SIGMASK[slot].store(0, Ordering::Relaxed);
+    PROC_ALTSTACK_SP[slot].store(0, Ordering::Relaxed);
+    PROC_ALTSTACK_FLAGS[slot].store(2, Ordering::Relaxed);
+    PROC_ALTSTACK_SIZE[slot].store(0, Ordering::Relaxed);
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
@@ -6037,8 +6078,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 63,
-//     0x000C0045), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 64,
+//     0x000C0046), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6070,8 +6111,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.63",
-        b"#63 ChaseOS ABI 0x000C0045",
+        b"12.64",
+        b"#64 ChaseOS ABI 0x000C0046",
         b"x86_64",
         b"(none)",
     ];
@@ -6432,6 +6473,227 @@ unsafe fn linux_prlimit64(
     0
 }
 
+// ---------------- senales (M-573) ----------------
+// Duodecima pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571 y los limites de
+// M-572: rt_sigaction (13), rt_sigprocmask (14) y
+// sigaltstack (131), el registro con el que el runtime
+// Go instala sus manejadores al arrancar. struct
+// sigaction del nucleo x86-64: handler, flags,
+// restorer y mascara, cuatro u64 (32 bytes), con
+// sigsetsize 8 exacto; struct stack_t de 24 bytes
+// (ss_sp, ss_flags i32 con relleno, ss_size).
+// Honestidad declarada, sin fingir:
+//   disposiciones, mascara de bloqueo y pila
+//     alternativa se guardan por proceso y se releen
+//     exactas; todavia NO hay entrega de senales:
+//     nadie envia SIGSEGV/SIGURG ni invoca el handler
+//     guardado, declarado.
+//   senal fuera de 1..64 -22 EINVAL; SIGKILL (9) y
+//     SIGSTOP (19) no se atrapan ni se ignoran (-22 al
+//     fijarlas, consultar si devuelve SIG_DFL);
+//     handler distinto de SIG_DFL (0) y SIG_IGN (1)
+//     exige SA_RESTORER (0x04000000) y restorer no
+//     nulo en x86-64 o -22, como Linux; sigsetsize
+//     distinto de 8 -22; puntero fuera del rango
+//     propio -14 EFAULT validando el struct entero
+//     antes de leer o escribir, sin parciales; el
+//     viejo entregado es el de antes del cambio.
+//   rt_sigprocmask: how 0 bloquea, 1 desbloquea, 2
+//     fija; otro how con set no nulo -22; set nulo
+//     solo consulta y el how se ignora, como Linux;
+//     los bits de SIGKILL y SIGSTOP se quitan en
+//     silencio de la mascara guardada, como Linux.
+//   sigaltstack: nace deshabilitada (SS_DISABLE 2,
+//     sp 0, size 0); fijar exige size >= 2048
+//     (MINSIGSTKSZ) o -12 ENOMEM, pila entera dentro
+//     del rango propio o -14 declarado, banderas
+//     desconocidas -22; SS_DISABLE deshabilita y el
+//     viejo entregado es el de antes del cambio.
+// Limites honestos: registro guardado sin entrega de
+// senales todavia; el runtime Go aun no corre: le
+// faltan clone/hilos de verdad y una arena mayor.
+unsafe fn linux_rt_sigaction(
+    senal: u64,
+    nueva: u64,
+    vieja: u64,
+    sigsetsize: u64,
+) -> u64 {
+    if sigsetsize != 8 {
+        return (-22i64) as u64; // -EINVAL: sigsetsize no es 8
+    }
+    if senal == 0 || senal > 64 {
+        return (-22i64) as u64; // -EINVAL: senal desconocida
+    }
+    if nueva != 0 && !user_buffer_ok(nueva, 32) {
+        return (-14i64) as u64; // -EFAULT: sin tocar la vieja
+    }
+    if vieja != 0 && !user_buffer_ok(vieja, 32) {
+        return (-14i64) as u64; // -EFAULT: sin fijar nada
+    }
+    let indice = (senal - 1) as usize;
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let slot = if pid != 0 { proc_slot(pid) } else { 0 };
+    let anterior = if pid != 0 {
+        (
+            PROC_SIG_HANDLER[slot][indice].load(Ordering::Relaxed),
+            PROC_SIG_FLAGS[slot][indice].load(Ordering::Relaxed),
+            PROC_SIG_RESTORER[slot][indice].load(Ordering::Relaxed),
+            PROC_SIG_ACTMASK[slot][indice].load(Ordering::Relaxed),
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    if nueva != 0 {
+        if senal == 9 || senal == 19 {
+            // SIGKILL/SIGSTOP no se atrapan ni se ignoran.
+            return (-22i64) as u64; // -EINVAL
+        }
+        let handler = ptr::read_volatile(nueva as *const u64);
+        let flags = ptr::read_volatile((nueva + 8) as *const u64);
+        let restorer = ptr::read_volatile((nueva + 16) as *const u64);
+        let mascara = ptr::read_volatile((nueva + 24) as *const u64);
+        if handler > 1
+            && (flags & 0x0400_0000 == 0 || restorer == 0)
+        {
+            // x86-64 exige SA_RESTORER y restorer, como
+            // Linux; sin cambiar nada ni escribir la vieja.
+            return (-22i64) as u64; // -EINVAL
+        }
+        if pid != 0 {
+            PROC_SIG_HANDLER[slot][indice]
+                .store(handler, Ordering::Relaxed);
+            PROC_SIG_FLAGS[slot][indice]
+                .store(flags, Ordering::Relaxed);
+            PROC_SIG_RESTORER[slot][indice]
+                .store(restorer, Ordering::Relaxed);
+            PROC_SIG_ACTMASK[slot][indice]
+                .store(mascara, Ordering::Relaxed);
+        }
+    }
+    if vieja != 0 {
+        // La vieja es la de antes del cambio, como Linux.
+        ptr::write_volatile(vieja as *mut u64, anterior.0);
+        ptr::write_volatile((vieja + 8) as *mut u64, anterior.1);
+        ptr::write_volatile((vieja + 16) as *mut u64, anterior.2);
+        ptr::write_volatile((vieja + 24) as *mut u64, anterior.3);
+    }
+    0
+}
+
+unsafe fn linux_rt_sigprocmask(
+    how: u64,
+    set: u64,
+    oset: u64,
+    sigsetsize: u64,
+) -> u64 {
+    if sigsetsize != 8 {
+        return (-22i64) as u64; // -EINVAL: sigsetsize no es 8
+    }
+    if set != 0 && how > 2 {
+        return (-22i64) as u64; // -EINVAL: how desconocido
+    }
+    if set != 0 && !user_buffer_ok(set, 8) {
+        return (-14i64) as u64; // -EFAULT: sin tocar oset
+    }
+    if oset != 0 && !user_buffer_ok(oset, 8) {
+        return (-14i64) as u64; // -EFAULT: sin cambiar nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let anterior = if pid != 0 {
+        PROC_SIGMASK[proc_slot(pid)].load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    if set != 0 {
+        let pedida = ptr::read_volatile(set as *const u64);
+        // SIGKILL y SIGSTOP nunca se bloquean: sus bits
+        // se quitan en silencio, como Linux.
+        let limpia = pedida & !((1u64 << 8) | (1u64 << 18));
+        let nueva = match how {
+            0 => anterior | limpia,  // SIG_BLOCK
+            1 => anterior & !limpia, // SIG_UNBLOCK
+            _ => limpia,             // SIG_SETMASK
+        };
+        if pid != 0 {
+            PROC_SIGMASK[proc_slot(pid)]
+                .store(nueva, Ordering::Relaxed);
+        }
+    }
+    if oset != 0 {
+        // La vieja es la de antes del cambio, como Linux.
+        ptr::write_volatile(oset as *mut u64, anterior);
+    }
+    0
+}
+
+unsafe fn linux_sigaltstack(nueva: u64, vieja: u64) -> u64 {
+    if nueva != 0 && !user_buffer_ok(nueva, 24) {
+        return (-14i64) as u64; // -EFAULT: sin tocar la vieja
+    }
+    if vieja != 0 && !user_buffer_ok(vieja, 24) {
+        return (-14i64) as u64; // -EFAULT: sin fijar nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let anterior = if pid != 0 {
+        let slot = proc_slot(pid);
+        (
+            PROC_ALTSTACK_SP[slot].load(Ordering::Relaxed),
+            PROC_ALTSTACK_FLAGS[slot].load(Ordering::Relaxed),
+            PROC_ALTSTACK_SIZE[slot].load(Ordering::Relaxed),
+        )
+    } else {
+        (0, 2, 0) // deshabilitada de nacimiento
+    };
+    if nueva != 0 {
+        let sp = ptr::read_volatile(nueva as *const u64);
+        let flags = ptr::read_volatile((nueva + 8) as *const u32);
+        let size = ptr::read_volatile((nueva + 16) as *const u64);
+        if flags & !2 != 0 {
+            // Solo SS_DISABLE (2) se acepta al fijar;
+            // SS_ONSTACK lo devuelve el nucleo, no se pide.
+            return (-22i64) as u64; // -EINVAL
+        }
+        let guardada = if flags & 2 != 0 {
+            (0, 2, 0) // SS_DISABLE deshabilita, como Linux
+        } else {
+            if size < 2048 {
+                return (-12i64) as u64; // -ENOMEM: MINSIGSTKSZ
+            }
+            if !user_buffer_ok(sp, size) {
+                // La pila entera debe caer en el rango
+                // propio, declarado: fuera de la ventana
+                // no hay memoria de usuario que usar.
+                return (-14i64) as u64; // -EFAULT
+            }
+            (sp, 0, size)
+        };
+        if pid != 0 {
+            let slot = proc_slot(pid);
+            PROC_ALTSTACK_SP[slot].store(guardada.0, Ordering::Relaxed);
+            PROC_ALTSTACK_FLAGS[slot]
+                .store(guardada.1, Ordering::Relaxed);
+            PROC_ALTSTACK_SIZE[slot]
+                .store(guardada.2, Ordering::Relaxed);
+        }
+    }
+    if vieja != 0 {
+        // La vieja es la de antes del cambio, como Linux.
+        ptr::write_volatile(vieja as *mut u64, anterior.0);
+        ptr::write_volatile(
+            (vieja + 8) as *mut u32,
+            anterior.1 as u32,
+        );
+        ptr::write_volatile((vieja + 12) as *mut u32, 0);
+        ptr::write_volatile((vieja + 16) as *mut u64, anterior.2);
+    }
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -6604,6 +6866,23 @@ extern "C" fn chase_linux_syscall_handler(
             // prlimit64(pid, recurso, nuevo, viejo): pid 0 o
             // propio, viejo de antes del cambio (M-572).
             linux_prlimit64(arg1, arg2, arg3, arg4)
+        },
+        13 => unsafe {
+            // rt_sigaction(senal, nueva, vieja, sigsetsize):
+            // disposicion guardada por proceso, sin entrega
+            // de senales todavia (M-573).
+            linux_rt_sigaction(arg1, arg2, arg3, arg4)
+        },
+        14 => unsafe {
+            // rt_sigprocmask(how, set, oset, sigsetsize):
+            // mascara guardada, SIGKILL/SIGSTOP fuera en
+            // silencio como Linux (M-573).
+            linux_rt_sigprocmask(arg1, arg2, arg3, arg4)
+        },
+        131 => unsafe {
+            // sigaltstack(nueva, vieja): pila alternativa
+            // guardada, nace deshabilitada (M-573).
+            linux_sigaltstack(arg1, arg2)
         },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
@@ -7693,7 +7972,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0045",
+    "cmp rax, 0x000c0046",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -17067,6 +17346,22 @@ unsafe fn report_loader() {
     // en cada sentido sin tocar el bueno, nulos y sale
     // 101 por exit_group.
     let lim_elf = loader_run(b"LIM.ELF");
+    // M-573: SEN.ELF (init-senales/senales.c, -pie)
+    // verifica las senales desde anillo 3: SIGSEGV nace
+    // en SIG_DFL, senal/sigsetsize malos -22 y punteros
+    // malos -14 con centinela, SIGKILL/SIGSTOP no se
+    // fijan -22 pero se consultan, handler sin
+    // SA_RESTORER o sin restorer -22 sin cambiar nada,
+    // handler completo guardado y releido exacto con
+    // viejo de antes, SIG_IGN en SIGURG, mascara que
+    // nace vacia y bloquea/desbloquea/fija quitando
+    // SIGKILL/SIGSTOP en silencio, how/sigsetsize/
+    // punteros malos sin efectos, pila alternativa que
+    // nace deshabilitada, fijada y releida exacta, pila
+    // chica -12, bandera mala -22, pila fuera de rango
+    // -14, deshabilitar, vuelta a SIG_DFL y mascara
+    // vacia, y sale 102 por exit_group.
+    let sen_elf = loader_run(b"SEN.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -17282,6 +17577,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_LIMITES_OK\n");
     } else {
         print("cargador: la verificacion limites Linux no paso, sin OK\n");
+    }
+    // M-573: el marcador senales solo sale si SEN.ELF
+    // salio 102 (rt_sigaction/rt_sigprocmask/
+    // sigaltstack verificados en anillo 3) y el nucleo
+    // sigue vivo en la version nueva.
+    if sen_elf == Ok(102) && alive_version == SYSCALL_VERSION {
+        print("cargador: senales Linux rt_sigaction/rt_sigprocmask/sigaltstack verificadas, guardadas sin entrega de senales todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_SENALES_OK\n");
+    } else {
+        print("cargador: la verificacion senales Linux no paso, sin OK\n");
     }
 }
 
