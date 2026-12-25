@@ -87,6 +87,16 @@
 // sin renovacion automatica del arriendo todavia, limites
 // declarados. Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_DNS_NET_OK.
+// Contrato de conexion TCP (M-503): la llamada 21 recibe la
+// IPv4 destino empaquetada (a<<24)|(b<<16)|(c<<8)|d y el
+// puerto destino (1 a 65535); sobre la tarjeta persistente y
+// el arriendo vigente abre una conexion TCP de verdad (SYN,
+// SYN-ACK verificado y cierre FIN+ACK verificado) y devuelve
+// 1 si conecto y cerro, o 0 honesto sin tarjeta, sin
+// arriendo o sin respuesta del par. IP cero o puerto fuera
+// de rango devuelve -22 sin enviar una trama. Todavia no
+// manda ni recibe datos de aplicacion, limite declarado.
+// Verificada desde anillo 3 con CHASEOS_RUST_INIT_TCP_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

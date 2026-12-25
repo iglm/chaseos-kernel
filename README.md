@@ -1942,3 +1942,38 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   hardware; ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m502-init-dns-red-2026-12-25.log`.
+- **Conexión TCP para el init** (M-503, marcador
+  `CHASEOS_RUST_INIT_TCP_OK`, versión de la ventanilla
+  `0x000C0020`): la llamada 21 recibe la IPv4 destino
+  empaquetada `(a<<24)|(b<<16)|(c<<8)|d` y el puerto
+  destino (1..=65535) y, sobre la tarjeta virtio-net
+  persistente (M-502) con el arriendo DHCP guardado
+  vigente (M-500), abre una conexión TCP de verdad: SYN
+  con puerto origen e ISN distintos por llamada, SYN-ACK
+  verificado (ack = nuestro seq+1, checksums IPv4/TCP e
+  IP/puerto del par exactos; el cliente TCP del comando
+  `red` quedó generalizado a destino y puertos por
+  argumento) y cierre ordenado FIN+ACK con el ACK del
+  par también verificado. Devuelve 1 si conectó y cerró
+  verificado, o 0 honesto si no hay tarjeta persistente,
+  no hay arriendo vigente o el par no responde; IP cero
+  o puerto fuera de rango devuelve -22 sin enviar una
+  trama. En QEMU: `syscall tcp conectar 10.0.2.100:80
+  devolvio 1` en anillo 0 y el programa de anillo 3
+  conectó igual antes de salir 42. Medido: las conexiones
+  vacías sin datos no se reenvían al servidor del
+  anfitrión (el conteo local quedó en 1, solo el HTTP
+  del comando `red`); quien responde es el par TCP de la
+  red de usuario de QEMU y eso verifica el kernel.
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 100 marcadores derivados, 99
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 990 ticks/s, EFI 632832 bytes.
+  Límites honestos: todavía no manda ni recibe datos de
+  aplicación, la tarjeta se inicia en el comando `red`
+  y no desde el init, sin renovación automática del
+  arriendo DHCP, el binario Go todavía no corre encima
+  (sin ELF ni relocalización), sin hubs, sin WiFi real
+  todavía (chip por chip espera hardware; ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m503-init-tcp-2026-12-25.log`.

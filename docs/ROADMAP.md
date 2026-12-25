@@ -891,6 +891,38 @@ aplique, prueba en hardware real declarada como tal.
    persistencia del registro en disco acotado; WiFi chip
    por chip sigue esperando hardware real.
 
+
+6am. ✅ M-503 conexion TCP para el init (2026-12-25): la
+   llamada 21 recibe IPv4 empaquetada y puerto destino y,
+   sobre la tarjeta persistente (M-502) con arriendo
+   vigente (M-500), abre TCP de verdad: SYN con puerto
+   origen e ISN distintos por llamada, SYN-ACK verificado
+   (ack = seq+1, checksums, IP/puerto exactos; cliente
+   TCP generalizado a destino/puertos por argumento) y
+   cierre FIN+ACK con ACK del par verificado. Devuelve 1
+   si conecto y cerro, 0 honesto sin tarjeta/arriendo/
+   respuesta, -22 IP cero o puerto fuera de rango sin
+   trama. Version de la ventanilla `0x000C0020`. En QEMU:
+   10.0.2.100:80 devolvio 1 en anillo 0 y anillo 3 antes
+   de salir 42; medido, las conexiones vacias no llegan
+   al servidor del anfitrion (conteo local 1, solo el
+   HTTP de `red`), responde el par de la red de usuario.
+   Marcador `CHASEOS_RUST_INIT_TCP_OK`. Suite: 100
+   derivados, 99 exigibles, 1 exento ath9k, 990 ticks/s,
+   EFI 632832 bytes. Limites: sin datos de aplicacion
+   todavia, tarjeta iniciada en `red` y no desde el init,
+   sin renovacion DHCP automatica, el binario Go aun no
+   corre encima (sin ELF ni relocalizacion), sin hubs,
+   sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m503-init-tcp-2026-12-25.log`.
+   Siguiente paso: enviar/recibir datos sobre esta
+   conexion (peticion acotada del init y respuesta en su
+   bufer), renovacion del arriendo, compilar el init Go
+   reducido para este espacio de usuario
+   (ELF/relocalizacion o formato CHX ampliado) o
+   persistencia del registro en disco acotado; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C001F (etapa 12, revision 31:
-//     M-502 con resolucion DNS por la red para el init).
+//   3 version: devuelve 0x000C0020 (etapa 12, revision 32:
+//     M-503 con conexion TCP para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3070,6 +3070,23 @@ unsafe fn idt_init() {
 //     llamante a la vez, como la cache; la tarjeta se
 //     inicia en el comando `red`, todavia no desde el
 //     init (limite declarado).
+//  21 conectar TCP (M-503): rdi = IPv4 destino empaquetada
+//     (a<<24)|(b<<16)|(c<<8)|d, rsi = puerto destino
+//     (1..=65535). Sobre la tarjeta virtio-net persistente
+//     (M-502) y con el arriendo DHCP guardado vigente
+//     (M-500) abre una conexion TCP de verdad: SYN con
+//     puerto origen e ISN distintos por llamada, SYN-ACK
+//     verificado (ack = nuestro seq+1, checksums IPv4/TCP
+//     e IP/puerto del par exactos), y cierre ordenado con
+//     FIN+ACK cuyo ACK del par tambien se verifica.
+//     Devuelve 1 si conecto y cerro verificado, o 0 honesto
+//     si no hay tarjeta persistente, no hay arriendo
+//     vigente o el par no responde: nunca una conexion
+//     inventada. IP cero o puerto fuera de rango devuelve
+//     -22 sin enviar una trama. Todavia no manda ni recibe
+//     datos de aplicacion: es el apreton de manos y el
+//     cierre, limite declarado; el envio llega encima de
+//     esta misma conexion verificada.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3078,7 +3095,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_001F;
+const SYSCALL_VERSION: u64 = 0x000C_0020;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3124,6 +3141,7 @@ static mut NET_GATEWAY_MAC: [u8; 6] = [0; 6];
 static mut NET_RX_IDX: u16 = 0;
 static mut NET_TX_IDX: u16 = 0;
 static mut NET_DNS_SEQ: u16 = 0;
+static mut NET_TCP_SEQ: u16 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -4237,6 +4255,20 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 }
             }
         }
+        // 21 conectar TCP (M-503): ver la ABI arriba. La
+        // validacion va antes que la red: IP cero o puerto
+        // fuera de rango devuelve -22 sin enviar una trama.
+        21 => {
+            if arg1 == 0 || arg1 > 0xFFFF_FFFF || arg2 == 0 || arg2 > 65535 {
+                return (-22i64) as u64;
+            }
+            let dst = unpack_ip(arg1);
+            if unsafe { tcp_connect_persistent(&dst, arg2 as u16) } {
+                1
+            } else {
+                0
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4575,6 +4607,21 @@ unsafe fn report_syscall() {
     print(" nombre invalido devolvio ");
     print_i64(dns_net_bad as i64);
     print(" (llamada 20, resolver DNS por la red para el init)\n");
+    // M-503: llamada 21 conectar TCP desde anillo 0 contra
+    // 10.0.2.100:80 (en QEMU, guestfwd al servidor local de
+    // la prueba). Con arriendo vigente debe devolver 1
+    // (apreton y cierre verificados); sin arriendo, 0
+    // honesto. IP cero y puerto cero devuelven -22.
+    let tcp_conn = syscall(21, pack_ip(&[10, 0, 2, 100]), 80);
+    let tcp_bad_ip = syscall(21, 0, 80);
+    let tcp_bad_port = syscall(21, pack_ip(&[10, 0, 2, 100]), 0);
+    print("syscall tcp conectar 10.0.2.100:80 devolvio ");
+    print_u64(tcp_conn);
+    print(" ip cero devolvio ");
+    print_i64(tcp_bad_ip as i64);
+    print(" puerto cero devolvio ");
+    print_i64(tcp_bad_port as i64);
+    print(" (llamada 21, conectar TCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4650,7 +4697,10 @@ unsafe fn report_syscall() {
         && ((dhcp_live == 1 && dns_net == pack_ip(&[93, 184, 215, 17]))
             || (dhcp_live == 0 && dns_net == 0))
         && dns_net_bad as i64 == -22
-        && after == before + 51
+        && ((dhcp_live == 1 && tcp_conn == 1) || (dhcp_live == 0 && tcp_conn == 0))
+        && tcp_bad_ip as i64 == -22
+        && tcp_bad_port as i64 == -22
+        && after == before + 54
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4711,7 +4761,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c001f",
+    "cmp rax, 0x000c0020",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5155,6 +5205,30 @@ global_asm!(
     "mov rsi, 8",
     "int 0x80",
     "cmp rax, -14",
+    "jne 3f",
+    // M-503: llamada 21 conectar TCP desde anillo 3, como
+    // la usara el init tras resolver DNS: 10.0.2.100:80
+    // empaquetado devuelve 1 con tarjeta persistente y
+    // arriendo vigente (apreton y cierre verificados) o 0
+    // honesto sin red; IP cero y puerto cero devuelven -22
+    // sin enviar una trama.
+    "mov rax, 21",
+    "mov rdi, 0x0a000264",
+    "mov rsi, 80",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "mov rax, 21",
+    "xor rdi, rdi",
+    "mov rsi, 80",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 21",
+    "mov rdi, 0x0a000264",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -7218,6 +7292,30 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DNS_NET_OK\n");
     } else {
         print("usuario dns red: la llamada 20 no verifico, sin OK\n");
+    }
+    // M-503: el programa normal solo salio 42 si la llamada
+    // 21 le conecto TCP a 10.0.2.100:80 (1) o le devolvio 0
+    // honesto sin red, y -22 a IP cero y puerto cero; aqui
+    // el nucleo repite la conexion y exige que con arriendo
+    // vigente sea 1 y sin arriendo 0, antes del marcador.
+    // El par que responde es el de la red de usuario de
+    // QEMU: medido, una conexion vacia sin datos no se
+    // reenvia al servidor del anfitrion, asi que la prueba
+    // no cuenta conexiones del init en ese servidor.
+    let tcp_conn = syscall(21, pack_ip(&[10, 0, 2, 100]), 80);
+    let tcp_bad = syscall(21, 0, 80);
+    print("usuario tcp conectar 10.0.2.100:80 devolvio ");
+    print_u64(tcp_conn);
+    print(" ip cero devolvio ");
+    print_i64(tcp_bad as i64);
+    print(" (llamada 21 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1 && tcp_conn == 1) || (dhcp_live == 0 && tcp_conn == 0))
+        && tcp_bad as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_TCP_OK\n");
+    } else {
+        print("usuario tcp: la llamada 21 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12267,6 +12365,7 @@ struct TcpSegment {
     payload_len: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn tcp_send(
     tx: &NetQueue,
     io: u16,
@@ -12274,6 +12373,9 @@ unsafe fn tcp_send(
     mac: &[u8; 6],
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    src_port: u16,
+    dst_port: u16,
     seq: u32,
     ack: u32,
     flags: u8,
@@ -12302,15 +12404,16 @@ unsafe fn tcp_send(
     ptr::write_volatile(ip.add(9), 6); // TCP
     for i in 0..4 {
         ptr::write_volatile(ip.add(12 + i), src_ip[i]);
-        ptr::write_volatile(ip.add(16 + i), TCP_DST[i]);
+        ptr::write_volatile(ip.add(16 + i), dst_ip[i]);
     }
     let ip_csum = ip_checksum(ip, 20);
     ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
     ptr::write_volatile(ip.add(11), ip_csum as u8);
     let tcp = ip.add(20);
-    ptr::write_volatile(tcp, 0x43); // puerto origen 0x4348
-    ptr::write_volatile(tcp.add(1), 0x48);
-    ptr::write_volatile(tcp.add(3), 80); // puerto HTTP
+    ptr::write_volatile(tcp, (src_port >> 8) as u8);
+    ptr::write_volatile(tcp.add(1), src_port as u8);
+    ptr::write_volatile(tcp.add(2), (dst_port >> 8) as u8);
+    ptr::write_volatile(tcp.add(3), dst_port as u8);
     for i in 0..4 {
         ptr::write_volatile(tcp.add(4 + i), (seq >> (24 - 8 * i)) as u8);
         ptr::write_volatile(tcp.add(8 + i), (ack >> (24 - 8 * i)) as u8);
@@ -12326,7 +12429,7 @@ unsafe fn tcp_send(
     let mut sum: u32 = 6 + tcp_len as u32;
     for i in (0..4).step_by(2) {
         sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
-        sum += ((TCP_DST[i] as u32) << 8) | TCP_DST[i + 1] as u32;
+        sum += ((dst_ip[i] as u32) << 8) | dst_ip[i + 1] as u32;
     }
     let mut i = 0usize;
     while i + 1 < tcp_len {
@@ -12348,12 +12451,16 @@ unsafe fn tcp_send(
     net_wait_used(tx, tx_idx).is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn tcp_parse(
     r: *mut u8,
     len: u32,
     mac: &[u8; 6],
     gateway_mac: &[u8; 6],
     src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    src_port: u16,
+    dst_port: u16,
 ) -> Option<TcpSegment> {
     if len < 10 + 14 + 20 + 20 {
         return None;
@@ -12382,17 +12489,18 @@ unsafe fn tcp_parse(
         return None;
     }
     for i in 0..4 {
-        if ptr::read_volatile(ip.add(12 + i)) != TCP_DST[i]
+        if ptr::read_volatile(ip.add(12 + i)) != dst_ip[i]
             || ptr::read_volatile(ip.add(16 + i)) != src_ip[i]
         {
             return None;
         }
     }
     let tcp = ip.add(ihl);
-    let src_port = ((ptr::read_volatile(tcp) as u16) << 8) | ptr::read_volatile(tcp.add(1)) as u16;
-    let dst_port =
+    let seg_src_port =
+        ((ptr::read_volatile(tcp) as u16) << 8) | ptr::read_volatile(tcp.add(1)) as u16;
+    let seg_dst_port =
         ((ptr::read_volatile(tcp.add(2)) as u16) << 8) | ptr::read_volatile(tcp.add(3)) as u16;
-    if src_port != 80 || dst_port != 0x4348 {
+    if seg_src_port != dst_port || seg_dst_port != src_port {
         return None;
     }
     let tcp_len = ip_total - ihl;
@@ -12404,7 +12512,7 @@ unsafe fn tcp_parse(
     // deben sumar 0xFFFF (checksum calculado cero).
     let mut sum: u32 = 6 + tcp_len as u32;
     for i in (0..4).step_by(2) {
-        sum += ((TCP_DST[i] as u32) << 8) | TCP_DST[i + 1] as u32;
+        sum += ((dst_ip[i] as u32) << 8) | dst_ip[i + 1] as u32;
         sum += ((src_ip[i] as u32) << 8) | src_ip[i + 1] as u32;
     }
     let mut i = 0usize;
@@ -12435,6 +12543,134 @@ unsafe fn tcp_parse(
         payload_off: 14 + ihl + data_off,
         payload_len: tcp_len - data_off,
     })
+}
+
+// M-503: conexion TCP desde el init (llamada 21) sobre la
+// tarjeta persistente que dejo el comando `red` (M-502) y el
+// arriendo DHCP guardado (M-500). Apreton de manos y cierre
+// verificados, sin datos de aplicacion todavia: SYN con
+// puerto origen e ISN distintos por llamada (para no chocar
+// con el TIME_WAIT de la conexion anterior), SYN-ACK con
+// ack = ISN+1 exacto, FIN+ACK de cierre y ACK del par con
+// ack = ISN+2 exacto; si el par manda su FIN, se le contesta
+// el ACK final. Cualquier paso sin respuesta verificada
+// devuelve false honesto y los indices de anillo quedan
+// guardados igual, para que la siguiente llamada siga donde
+// esta quedo. La puerta int 0x80 apago IF y la espera duerme
+// con hlt por ticks: sti antes de esperar y cli antes de
+// volver, igual que la llamada 20 (medido en M-502).
+unsafe fn tcp_connect_persistent(dst_ip: &[u8; 4], dst_port: u16) -> bool {
+    if !NET_LIVE || !dhcp_lease_live() {
+        return false;
+    }
+    let rx = NetQueue {
+        queue: NET_RX_QUEUE as *mut u8,
+        buffer: NET_RX_BUFFER as *mut u8,
+        used_off: NET_RX_USED_OFF,
+        qsize: NET_RX_QSIZE,
+    };
+    let tx = NetQueue {
+        queue: NET_TX_QUEUE as *mut u8,
+        buffer: NET_TX_BUFFER as *mut u8,
+        used_off: NET_TX_USED_OFF,
+        qsize: NET_TX_QSIZE,
+    };
+    let mut rx_idx = NET_RX_IDX;
+    let mut tx_idx = NET_TX_IDX;
+    let seq_no = NET_TCP_SEQ;
+    NET_TCP_SEQ = NET_TCP_SEQ.wrapping_add(1);
+    let src_port = 0x4500u16.wrapping_add(seq_no % 128);
+    let isn = TCP_ISN.wrapping_add((seq_no as u32).wrapping_mul(0x0101_0101));
+    let src_ip = DHCP_IP;
+    let mac = NET_MAC;
+    let gateway_mac = NET_GATEWAY_MAC;
+    let io = NET_IO;
+    asm!("sti", options(nomem, nostack));
+    net_repost(&rx, io, 0, rx_idx);
+    let syn_tx = tcp_send(
+        &tx, io, tx_idx, &mac, &gateway_mac, &src_ip, dst_ip,
+        src_port, dst_port, isn, 0, 0x02, &[],
+    );
+    tx_idx += 1;
+    let mut srv_seq: u32 = 0;
+    let mut established = false;
+    if syn_tx {
+        for _ in 0..4 {
+            match net_wait_used(&rx, rx_idx) {
+                Some(len) => {
+                    let parsed = tcp_parse(
+                        rx.buffer.add(10), len, &mac, &gateway_mac,
+                        &src_ip, dst_ip, src_port, dst_port,
+                    );
+                    rx_idx += 1;
+                    if let Some(seg) = parsed {
+                        if seg.flags == 0x12 && seg.ack == isn.wrapping_add(1) {
+                            srv_seq = seg.seq;
+                            established = true;
+                            break;
+                        }
+                        if seg.flags & 0x04 != 0 {
+                            break; // RST: el par rechazo, honesto
+                        }
+                    }
+                    net_repost(&rx, io, 0, rx_idx);
+                }
+                None => break,
+            }
+        }
+    }
+    let mut closed = false;
+    if established {
+        net_repost(&rx, io, 0, rx_idx);
+        let fin_tx = tcp_send(
+            &tx, io, tx_idx, &mac, &gateway_mac, &src_ip, dst_ip,
+            src_port, dst_port, isn.wrapping_add(1),
+            srv_seq.wrapping_add(1), 0x11, &[],
+        );
+        tx_idx += 1;
+        if fin_tx {
+            for _ in 0..4 {
+                match net_wait_used(&rx, rx_idx) {
+                    Some(len) => {
+                        let parsed = tcp_parse(
+                            rx.buffer.add(10), len, &mac, &gateway_mac,
+                            &src_ip, dst_ip, src_port, dst_port,
+                        );
+                        rx_idx += 1;
+                        if let Some(seg) = parsed {
+                            if seg.flags & 0x10 != 0
+                                && seg.ack == isn.wrapping_add(2)
+                            {
+                                closed = true;
+                                if seg.flags & 0x01 != 0 {
+                                    // ACK final al FIN del par.
+                                    let _ = tcp_send(
+                                        &tx, io, tx_idx, &mac,
+                                        &gateway_mac, &src_ip, dst_ip,
+                                        src_port, dst_port,
+                                        isn.wrapping_add(2),
+                                        seg.seq.wrapping_add(1),
+                                        0x10, &[],
+                                    );
+                                    tx_idx += 1;
+                                }
+                                break;
+                            }
+                            if seg.flags & 0x04 != 0 {
+                                break;
+                            }
+                        }
+                        net_repost(&rx, io, 0, rx_idx);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    asm!("cli", options(nomem, nostack));
+    NET_RX_IDX = rx_idx;
+    NET_TX_IDX = tx_idx;
+    established && closed
 }
 
 // Etapa 10e (M-417): cliente DNS propio minimo, cero crates.
@@ -13833,7 +14069,8 @@ unsafe fn report_net() {
                                         net_repost(&rx, io, 0, rx_idx);
                                         let syn_tx = tcp_send(
                                             &tx, io, tx_idx, &mac, &gateway_mac,
-                                            &src_ip, TCP_ISN, 0, 0x02, &[],
+                                            &src_ip, &TCP_DST, 0x4348, 80,
+                                            TCP_ISN, 0, 0x02, &[],
                                         );
                                         tx_idx += 1;
                                         print("tcp syn a 10.0.2.100:80 desde ");
@@ -13850,6 +14087,7 @@ unsafe fn report_net() {
                                                         let parsed = tcp_parse(
                                                             rx.buffer.add(10), len, &mac,
                                                             &gateway_mac, &src_ip,
+                                                            &TCP_DST, 0x4348, 80,
                                                         );
                                                         rx_idx += 1;
                                                         if let Some(seg) = parsed {
@@ -13879,7 +14117,8 @@ unsafe fn report_net() {
                                             net_repost(&rx, io, 0, rx_idx);
                                             let get_tx = tcp_send(
                                                 &tx, io, tx_idx, &mac, &gateway_mac,
-                                                &src_ip, TCP_ISN + 1, srv_seq + 1,
+                                                &src_ip, &TCP_DST, 0x4348, 80,
+                                                TCP_ISN + 1, srv_seq + 1,
                                                 0x18, req,
                                             );
                                             tx_idx += 1;
@@ -13906,7 +14145,8 @@ unsafe fn report_net() {
                                                             let parsed = tcp_parse(
                                                                 rx.buffer.add(10), len,
                                                                 &mac, &gateway_mac,
-                                                                &src_ip,
+                                                                &src_ip, &TCP_DST,
+                                                                0x4348, 80,
                                                             );
                                                             rx_idx += 1;
                                                             if let Some(seg) = parsed {
@@ -13992,7 +14232,8 @@ unsafe fn report_net() {
                                                                     let _ = tcp_send(
                                                                         &tx, io, tx_idx,
                                                                         &mac, &gateway_mac,
-                                                                        &src_ip,
+                                                                        &src_ip, &TCP_DST,
+                                                                        0x4348, 80,
                                                                         expect_ack,
                                                                         expect_seq,
                                                                         if close_now {
