@@ -1908,14 +1908,21 @@ struct GdtPointer {
 // puerta de #DF (vector 8): si la pila normal se desborda, el
 // doble fallo aterriza en una pila sana y puede contarse por
 // serial en vez de triple fault y reinicio silencioso.
-static mut GDT: [u64; 7] = [
+static mut GDT: [u64; 9] = [
     0x0000_0000_0000_0000, // nulo, obligatorio
     0x00AF_9A00_0000_FFFF, // codigo nucleo: presente, anillo 0, 64 bits
     0x00CF_9200_0000_FFFF, // datos nucleo: presente, anillo 0, R/W
     0,                     // TSS parte baja, se rellena en gdt_init
     0,                     // TSS parte alta (base >> 32)
-    0x00AF_FA00_0000_FFFF, // codigo usuario DPL3 (selector 0x2B)
-    0x00CF_F200_0000_FFFF, // datos usuario DPL3 (selector 0x33)
+    0x00AF_FA00_0000_FFFF, // codigo usuario DPL3 (selector 0x2B, iretq)
+    0x00CF_F200_0000_FFFF, // datos usuario DPL3 (selector 0x33, iretq)
+    // M-549: par para sysret, que exige datos ANTES que codigo
+    // (SS = base+8, CS = base+16 con base 0x30 en STAR): el par
+    // de arriba (codigo antes que datos) sirve al lanzador por
+    // iretq y a int 0x80 y no se mueve; este par nuevo solo lo
+    // usa el retorno de la entrada syscall estilo Linux.
+    0x00CF_F200_0000_FFFF, // datos usuario DPL3 (selector 0x3B, sysret)
+    0x00AF_FA00_0000_FFFF, // codigo usuario DPL3 (selector 0x43, sysret)
 ];
 
 #[repr(C, packed)]
@@ -1998,11 +2005,16 @@ unsafe fn gdt_init() {
     *ptr::addr_of_mut!(GDT[3]) = low;
     *ptr::addr_of_mut!(GDT[4]) = base >> 32;
     let pointer = GdtPointer {
-        limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+        limit: (core::mem::size_of::<[u64; 9]>() - 1) as u16,
         base: ptr::addr_of!(GDT) as u64,
     };
     chase_gdt_reload(&pointer);
     asm!("mov ax, 0x18", "ltr ax", out("ax") _, options(nomem, nostack));
+    // M-549: con la GDT propia ya puesta (el par datos/codigo
+    // de sysret vive en ella), se arma la entrada syscall
+    // estilo Linux. Si la CPU no la anuncia, queda declarado
+    // sin armar y el marcador no sale: no se finge.
+    linux_syscall_init();
 }
 
 unsafe fn report_gdt() {
@@ -2030,8 +2042,8 @@ unsafe fn report_gdt() {
     print_hex(ss as u64, 4);
     print(" tr=");
     print_hex(tr as u64, 4);
-    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 IST1 #DF / usuario 0x2b-0x33\n");
-    if limit == 55 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 && tr == 0x18 {
+    print("\ndescriptores: nulo / codigo 0x08 / datos 0x10 / TSS 0x18 IST1 #DF / usuario 0x2b-0x33 iretq y 0x3b-0x43 sysret\n");
+    if limit == 71 && base == ptr::addr_of!(GDT) as u64 && cs == 0x08 && ds == 0x10 && ss == 0x10 && tr == 0x18 {
         serial_write("CHASEOS_RUST_GDT_OK\n");
     } else {
         print("GDT: FALLO de verificacion\n");
@@ -2242,7 +2254,7 @@ unsafe fn paging_init() {
     );
     ok &= map_range_high(
         ptr::addr_of!(GDT) as u64,
-        core::mem::size_of::<[u64; 7]>() as u64,
+        core::mem::size_of::<[u64; 9]>() as u64,
         false,
         &mut used,
     );
@@ -2912,11 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003B (etapa 12, revision 53:
-//     M-548 pila de entrada estilo Linux para ELF cargados
-//     (argc/argv/envp/auxv en la pila de usuario), sobre la
-//     forma del binario Go PIE de M-547 y la ventana de casi
-//     2 MiB de M-538).
+//   3 version: devuelve 0x000C003C (etapa 12, revision 54:
+//     M-549 entrada syscall estilo Linux (MSR STAR/LSTAR/
+//     SFMASK con EFER.SCE, write/exit/exit_group y -ENOSYS),
+//     sobre la pila de entrada Linux de M-548 y la forma del
+//     binario Go PIE de M-547).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3337,7 +3349,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003B;
+const SYSCALL_VERSION: u64 = 0x000C_003C;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5070,6 +5082,301 @@ extern "C" {
     fn chase_syscall_stub();
 }
 
+
+// ---------------- entrada syscall estilo Linux (M-549) ----------------
+// Segunda pieza de la capa minima que el runtime Go espera,
+// tras la pila de entrada de M-548: la instruccion `syscall`
+// de verdad, con la ABI de Linux x86-64 (rax = numero,
+// rdi/rsi/rdx/r10/r8/r9 = argumentos, retorno en rax con
+// -errno, rcx y r11 destruidos por la propia instruccion:
+// rcx trae la direccion de retorno y r11 las banderas).
+// Servicios de esta corrida, cero crates:
+//   1 write: rdi = fd (1 o 2, consola serial+GOP existente;
+//     otro fd devuelve -9 EBADF), rsi = bufer, rdx = cuenta.
+//     El bufer entero debe quedar en el rango de usuario
+//     registrado, igual que la llamada 1 de int 0x80: fuera
+//     devuelve -14 EFAULT sin leer un byte. Cuenta 0 devuelve
+//     0. Se escriben como maximo 8192 bytes por llamada y se
+//     devuelve lo escrito (escritura corta legal en Linux:
+//     quien llama reintenta el resto), solo imprimibles,
+//     salto y tabulador, como la consola de siempre.
+//   60 exit y 231 exit_group: rdi = codigo; termina el
+//     programa cargado igual que la llamada 4 de int 0x80
+//     (con planificador cambia al siguiente listo; sin el,
+//     restaura la pila del lanzador y vuelve a el).
+//   otro numero: -38 ENOSYS, sin tumbar el programa.
+// Mecanismo: MSR STAR (nucleo 0x08/0x10, usuario base 0x30
+// para que sysret entregue SS 0x3B y CS 0x43 del par nuevo
+// de la GDT), LSTAR al tronco de abajo, SFMASK apaga TF, IF,
+// DF, IOPL y AC al entrar (el manejador corre sin
+// interrupciones, como la puerta int 0x80, y sysret restaura
+// las banderas del usuario desde r11) y EFER.SCE encendido.
+// La instruccion no cambia de pila: el tronco hace swapgs a
+// una estructura por CPU (IA32_KERNEL_GS_BASE; la base GS de
+// usuario es 0, nadie mas usa GS en este kernel) que guarda
+// el tope de la pila de nucleo de entrada (la misma que usa
+// TSS.rsp0 por defecto) y un hueco para el rsp de usuario.
+// Registros: el tronco guarda y restaura todo lo que Linux
+// preserva (rbx, rbp, r12-r15, rdi, rsi, rdx, r8, r9, r10 y
+// rsp); solo rax vuelve con el resultado y rcx/r11 son los
+// de la instruccion. Sin programa de usuario corriendo (un
+// syscall ejecutado en anillo 0 por error), el manejador
+// devuelve -38 y el tronco vuelve por iretq al CS del
+// nucleo, nunca por sysret, que dejaria al nucleo en
+// anillo 3. Limites honestos: un solo CPU de usuario (los AP
+// no ejecutan programas ni tienen la entrada armada), sin
+// mmap/futex/TLS todavia y el runtime Go aun no corre.
+#[repr(C)]
+struct LinuxPerCpu {
+    kernel_rsp: u64, // gs:[0]: tope de pila de nucleo al entrar
+    user_rsp: u64,   // gs:[8]: rsp de usuario guardado
+}
+static mut LINUX_PERCPU: LinuxPerCpu = LinuxPerCpu {
+    kernel_rsp: 0,
+    user_rsp: 0,
+};
+static LINUX_SYSCALL_READY: AtomicBool = AtomicBool::new(false);
+// Lo pone el manejador Linux al salir (60/231) y lo lee el
+// tronco para restaurar al lanzador en vez de sysret.
+#[no_mangle]
+static mut chase_linux_exit: u64 = 0;
+
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") msr,
+        out("eax") low,
+        out("edx") high,
+        options(nomem, nostack),
+    );
+    ((high as u64) << 32) | low as u64
+}
+
+unsafe fn wrmsr(msr: u32, value: u64) {
+    asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nomem, nostack),
+    );
+}
+
+// Arma la entrada syscall si CPUID 0x80000001 EDX bit 11 la
+// anuncia, y verifica releyendo cada MSR: sin anuncio o sin
+// relectura exacta queda sin armar y declarado, no fingido.
+// Se llama desde gdt_init, con la GDT propia ya instalada.
+unsafe fn linux_syscall_init() {
+    let max_ext: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 0x8000_0000u32 => max_ext,
+        out("ecx") _,
+        out("edx") _,
+        options(nomem, nostack),
+    );
+    if max_ext < 0x8000_0001 {
+        return;
+    }
+    let edx: u32;
+    asm!(
+        "push rbx",
+        "cpuid",
+        "pop rbx",
+        inout("eax") 0x8000_0001u32 => _,
+        out("ecx") _,
+        out("edx") edx,
+        options(nomem, nostack),
+    );
+    if edx & (1 << 11) == 0 {
+        return; // CPU sin syscall/sysret: declarado
+    }
+    (*ptr::addr_of_mut!(LINUX_PERCPU)).kernel_rsp =
+        ptr::addr_of!(KERNEL_ENTRY_STACK) as u64 + 16 * 1024;
+    (*ptr::addr_of_mut!(LINUX_PERCPU)).user_rsp = 0;
+    let star: u64 = (0x30u64 << 48) | (0x08u64 << 32);
+    let lstar = chase_linux_syscall_entry as *const () as u64;
+    // SFMASK: TF|IF|DF|IOPL|AC apagados al entrar.
+    let sfmask: u64 = 0x0004_3700;
+    wrmsr(0xC000_0081, star); // IA32_STAR
+    wrmsr(0xC000_0082, lstar); // IA32_LSTAR
+    wrmsr(0xC000_0084, sfmask); // IA32_FMASK (SFMASK)
+    wrmsr(0xC000_0101, 0); // IA32_GS_BASE: la de usuario, en 0
+    wrmsr(0xC000_0102, ptr::addr_of!(LINUX_PERCPU) as u64); // KERNEL_GS_BASE
+    let efer = rdmsr(0xC000_0080); // IA32_EFER
+    wrmsr(0xC000_0080, efer | 1); // EFER.SCE
+    let ok = rdmsr(0xC000_0081) == star
+        && rdmsr(0xC000_0082) == lstar
+        && rdmsr(0xC000_0084) == sfmask
+        && rdmsr(0xC000_0102) == ptr::addr_of!(LINUX_PERCPU) as u64
+        && rdmsr(0xC000_0080) & 1 != 0;
+    LINUX_SYSCALL_READY.store(ok, Ordering::Relaxed);
+}
+
+#[no_mangle]
+extern "C" fn chase_linux_syscall_handler(
+    num: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+) -> u64 {
+    SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    // CS que sysret entregara al volver: prueba de que la
+    // llamada entro por la puerta Linux y no por int 0x80.
+    LAST_SYSCALL_CS.store(0x43, Ordering::Relaxed);
+    unsafe {
+        if chase_user_running == 0 {
+            // syscall en anillo 0 sin programa: -ENOSYS y el
+            // tronco vuelve por iretq, nunca por sysret.
+            return (-38i64) as u64;
+        }
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid != 0 {
+        PROC_CALLS[proc_slot(pid)].fetch_add(1, Ordering::Relaxed);
+    }
+    match num {
+        1 => {
+            // write(fd, bufer, cuenta)
+            if arg1 != 1 && arg1 != 2 {
+                return (-9i64) as u64; // -EBADF
+            }
+            if arg3 == 0 {
+                return 0;
+            }
+            let n = arg3.min(8192);
+            if !user_buffer_ok(arg2, n) {
+                return (-14i64) as u64; // -EFAULT
+            }
+            unsafe {
+                for i in 0..n {
+                    let byte = ptr::read_volatile((arg2 + i) as *const u8);
+                    if byte == b'\n' || byte == b'\t' || (0x20..0x7F).contains(&byte) {
+                        let b = [byte];
+                        print(core::str::from_utf8_unchecked(&b));
+                    }
+                }
+            }
+            n
+        }
+        60 | 231 => {
+            // exit / exit_group(codigo): mismo cierre que la
+            // llamada 4 de int 0x80; el tronco restaura al
+            // lanzador (o cambia al siguiente listo).
+            if SCHED_ACTIVE.load(Ordering::Relaxed) {
+                let pid = CURRENT_PID.load(Ordering::Relaxed);
+                let switched = unsafe { sched_switch_to_ready(false) };
+                if switched {
+                    let slot = proc_slot(pid);
+                    PROC_EXIT[slot].store(arg1, Ordering::Relaxed);
+                    PROC_STATE[slot].store(2, Ordering::Relaxed);
+                } else {
+                    SCHED_ACTIVE.store(false, Ordering::Relaxed);
+                    proc_finish(arg1);
+                }
+            }
+            unsafe {
+                chase_linux_exit = 1;
+            }
+            arg1
+        }
+        _ => (-38i64) as u64, // -ENOSYS
+    }
+}
+
+global_asm!(
+    ".global chase_linux_syscall_entry",
+    "chase_linux_syscall_entry:",
+    // La instruccion dejo rcx = retorno, r11 = banderas,
+    // CS/SS del nucleo y la pila TODAVIA es la del usuario:
+    // swapgs trae la estructura por CPU y se cambia a la
+    // pila de nucleo antes de tocar nada mas.
+    "swapgs",
+    "mov gs:[8], rsp",
+    "mov rsp, gs:[0]",
+    "push rcx",
+    "push r11",
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx", "push r12", "push r13", "push r14", "push r15",
+    "push rdi", "push rsi", "push rdx",
+    "push r8", "push r9", "push r10",
+    // Argumentos Win64 del manejador Rust: rcx=num (rax),
+    // rdx=arg1 (rdi), r8=arg2 (rsi), r9=arg3 (rdx). Los
+    // originales ya quedaron guardados arriba.
+    "mov r9, rdx",
+    "mov r8, rsi",
+    "mov rdx, rdi",
+    "mov rcx, rax",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call chase_linux_syscall_handler",
+    // Salida (60/231): igual que la llamada 4 de int 0x80.
+    "cmp qword ptr [rip + chase_linux_exit], 0",
+    "jne 5f",
+    // Sin programa corriendo fue un syscall de anillo 0:
+    // volver por iretq al CS del nucleo, jamas por sysret.
+    "cmp qword ptr [rip + chase_user_running], 0",
+    "je 6f",
+    // Retorno normal: restaurar todo lo que Linux preserva
+    // y sysretq con rcx/r11 tal como los dejo la instruccion.
+    "lea rsp, [rbp - 88]",
+    "pop r10", "pop r9", "pop r8",
+    "pop rdx", "pop rsi", "pop rdi",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx",
+    "pop rbp",
+    "pop r11",
+    "pop rcx",
+    "mov rsp, gs:[8]",
+    "swapgs",
+    "sysretq",
+    "5:",
+    "mov qword ptr [rip + chase_linux_exit], 0",
+    "cmp qword ptr [rip + chase_sched_switch], 0",
+    "jne 7f",
+    "mov qword ptr [rip + chase_user_running], 0",
+    "swapgs",
+    "mov rsp, [rip + chase_user_kernel_rsp]",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
+    // SFMASK apago IF y este camino no hace sysret: sti para
+    // que el nucleo no quede sordo, como en int 0x80.
+    "sti",
+    "ret",
+    "7:",
+    // Con planificador y otro listo: restaurar su marco
+    // int 0x80 guardado, igual que el tronco de int 0x80.
+    "mov qword ptr [rip + chase_sched_switch], 0",
+    "swapgs",
+    "mov rsp, [rip + chase_sched_next_rsp]",
+    "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "pop rbp",
+    "iretq",
+    "6:",
+    "lea rsp, [rbp - 88]",
+    "pop r10", "pop r9", "pop r8",
+    "pop rdx", "pop rsi", "pop rdi",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx",
+    "pop rbp",
+    "pop r11",
+    "pop rcx",
+    "push 0x10",
+    "push qword ptr gs:[8]",
+    "push r11",
+    "push 0x08",
+    "push rcx",
+    "swapgs",
+    "iretq",
+);
+
+extern "C" {
+    fn chase_linux_syscall_entry();
+}
+
 // Invocacion tal como la haria un programa: int 0x80 con la ABI
 // declarada arriba. Nada de llamar al manejador directo.
 unsafe fn syscall(num: u64, arg1: u64, arg2: u64) -> u64 {
@@ -5986,7 +6293,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003b",
+    "cmp rax, 0x000c003c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -10832,7 +11139,7 @@ unsafe fn smp_init() {
     tramp_patch_u64(chase_smp_slot_entry as *const () as u64, entry);
     tramp_patch_ptr(
         chase_smp_slot_gdt_ptr as *const () as u64,
-        (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+        (core::mem::size_of::<[u64; 9]>() - 1) as u16,
         ptr::addr_of!(GDT) as u64,
     );
     tramp_patch_ptr(
@@ -15257,6 +15564,13 @@ unsafe fn report_loader() {
     // entrada, AT_PAGESZ 4096, AT_ENTRY su _start real y
     // AT_RANDOM 16 bytes no cero en la pagina de pila).
     let auxv = loader_run(b"AUXV.ELF chase-init");
+    // M-549: SYSCALL.ELF (init-syscall/syscall.c, -pie) usa la
+    // instruccion syscall real desde anillo 3: write(1) con
+    // centinelas en los registros que Linux preserva y DF
+    // puesto, write(2), write a fd malo (-9), write con
+    // bufer fuera del rango (-14), numero desconocido 9999
+    // (-38 exacto) y exit_group(92) solo si todo verifico.
+    let syscall_elf = loader_run(b"SYSCALL.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15371,6 +15685,19 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_AUXV_OK\n");
     } else {
         print("cargador: la verificacion de pila Linux auxv no paso, sin OK\n");
+    }
+    // M-549: el marcador syscall solo sale si la entrada quedo
+    // armada y verificada por relectura de MSR, SYSCALL.ELF
+    // salio 92 por exit_group tras verificar write/-EBADF/
+    // -EFAULT/-ENOSYS en anillo 3 y el nucleo sigue vivo.
+    if syscall_elf == Ok(92)
+        && alive_version == SYSCALL_VERSION
+        && LINUX_SYSCALL_READY.load(Ordering::Relaxed)
+    {
+        print("cargador: entrada syscall Linux STAR/LSTAR/SFMASK EFER.SCE verificada, write/exit_group/-ENOSYS en anillo 3\n");
+        serial_write("CHASEOS_RUST_LINUX_SYSCALL_OK\n");
+    } else {
+        print("cargador: la verificacion syscall Linux no paso, sin OK\n");
     }
 }
 

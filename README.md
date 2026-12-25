@@ -2721,3 +2721,50 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m548-pila-linux-auxv-2026-12-25.log`.
+
+- **Entrada `syscall` estilo Linux** (M-549, marcador
+  `CHASEOS_RUST_LINUX_SYSCALL_OK`, versión de la ventanilla
+  `0x000C003C`): segunda pieza de la capa mínima de llamadas
+  Linux que el runtime Go espera, tras la pila de entrada de
+  M-548. La instrucción `syscall` real entra por los MSR
+  STAR (núcleo `0x08`/`0x10`, usuario base `0x30` para que
+  `sysret` entregue SS `0x3B` y CS `0x43` de un par nuevo de
+  la GDT, datos antes que código como exige `sysret`, sin
+  mover el par `0x2B`/`0x33` de `iretq` e `int 0x80`), LSTAR
+  al tronco del kernel y SFMASK apagando TF/IF/DF/IOPL/AC al
+  entrar, con EFER.SCE encendido y cada MSR verificado por
+  relectura; si la CPU no anuncia `syscall`, queda sin armar
+  y declarado. Como la instrucción no cambia de pila, el
+  tronco hace `swapgs` a una estructura por CPU
+  (`IA32_KERNEL_GS_BASE`) que guarda el tope de la pila de
+  kernel de entrada y el `rsp` de usuario, guarda y restaura
+  todo lo que Linux preserva (rbx, rbp, r12-r15, rdi, rsi,
+  rdx, r8, r9, r10 y rsp) y vuelve por `sysretq` con rcx y
+  r11 tal como los dejó la instrucción. Servicios:
+  `write` (1) a fd 1/2 en la consola serial+GOP existente
+  con el búfer validado entero en el rango de usuario
+  (fuera: -14 EFAULT sin leer un byte; fd malo: -9 EBADF;
+  máximo 8192 bytes por llamada con escritura corta legal),
+  `exit` (60) y `exit_group` (231) terminando el programa
+  cargado igual que la llamada 4 de `int 0x80`, y cualquier
+  número desconocido devolviendo -38 ENOSYS sin tumbar el
+  programa; un `syscall` ejecutado en anillo 0 sin programa
+  corriendo devuelve -38 y vuelve por `iretq`, nunca por
+  `sysret`. La prueba es `init-syscall/syscall.c` compilado
+  en cada corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  13936 bytes, clusters 2800 a 2813, código 1713, datos 224,
+  entrada 4587; desde anillo 3 verifica el retorno exacto de
+  `write(1)` con centinelas en los registros preservados,
+  rsp intacto y DF puesto antes de la llamada, `write(2)`,
+  -EBADF y -EFAULT exactos, -ENOSYS exacto en el número 9999
+  y en `open` (2, aún sin implementar), y sale 92 por
+  `exit_group` con 7 llamadas y cs puerta `0x0043`, con
+  INITELF/INITPIE/GOPIE/AUXV intactos saliendo 85/86/90/91
+  en la misma corrida. Suite: 122 marcadores derivados, 121
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 997 ticks/s, EFI 675840 bytes. Límites
+  honestos: `mmap`, `futex` y TLS siguen pendientes y el
+  runtime Go todavía no corre encima; un solo CPU de usuario
+  (los AP no ejecutan programas); sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m549-syscall-2026-12-25.log`.

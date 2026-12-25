@@ -1570,6 +1570,42 @@ aplique, prueba en hardware real declarada como tal.
    pieza verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+
+6bj. ✅ M-549 entrada syscall estilo Linux (2026-12-25):
+   segunda pieza de la capa minima Linux para el runtime Go,
+   tras la pila de M-548. MSR STAR (nucleo 0x08/0x10, usuario
+   base 0x30: sysret entrega SS 0x3B y CS 0x43 de un par
+   nuevo de la GDT, datos antes que codigo, sin mover el par
+   0x2B/0x33 de iretq e int 0x80), LSTAR al tronco, SFMASK
+   apaga TF/IF/DF/IOPL/AC, EFER.SCE encendido, todo verificado
+   por relectura de MSR y sin armar declarado si la CPU no
+   anuncia syscall. La instruccion no cambia de pila: swapgs
+   a estructura por CPU (KERNEL_GS_BASE) con tope de pila de
+   kernel y rsp de usuario guardado; el tronco preserva rbx,
+   rbp, r12-r15, rdi, rsi, rdx, r8, r9, r10 y rsp y vuelve
+   por sysretq con rcx/r11 de la instruccion. Servicios:
+   write (1) fd 1/2 a consola serial+GOP con bufer validado
+   en el rango de usuario (-14 fuera, -9 fd malo, maximo
+   8192 por llamada con escritura corta legal), exit (60) y
+   exit_group (231) como la llamada 4, desconocida -38 ENOSYS
+   sin tumbar el programa, y syscall en anillo 0 sin programa
+   devuelve -38 volviendo por iretq, nunca por sysret.
+   SYSCALL.ELF (init-syscall/syscall.c, -pie, 13936 bytes,
+   clusters 2800 a 2813) verifica en anillo 3 retorno exacto
+   de write(1) con centinelas, rsp y DF, write(2), -EBADF,
+   -EFAULT y -ENOSYS exactos y sale 92 por exit_group, 7
+   llamadas, cs puerta 0x0043; INITELF/INITPIE/GOPIE/AUXV
+   intactos 85/86/90/91. Marcador
+   CHASEOS_RUST_LINUX_SYSCALL_OK, version 0x000C003C. Suite:
+   122 derivados, 121 exigibles, 1 exento ath9k, 997
+   ticks/s, EFI 675840 bytes. Limites: mmap/futex/TLS aun
+   sin ofrecer, el runtime Go todavia no corre, un solo CPU
+   de usuario; sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m549-syscall-2026-12-25.log`.
+   Siguiente paso: mmap sobre la ventana de usuario (o
+   arch_prctl/TLS), una pieza verificable por corrida; WiFi
+   chip por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
