@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0021 (etapa 12, revision 33:
-//     M-504 con intercambio TCP para el init).
+//   3 version: devuelve 0x000C0022 (etapa 12, revision 34:
+//     M-506 con renovacion DHCP para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3036,8 +3036,9 @@ unsafe fn idt_init() {
 //     desde la adquisicion. Sin arriendo vigente los
 //     selectores 5..11 devuelven 0: nunca se inventa una IP
 //     ni se entrega un arriendo vencido como si viviera. La
-//     renovacion automatica todavia no existe: al vencer,
-//     el init debe pedir red de nuevo (limite declarado).
+//     renovacion automatica todavia no existe: el init
+//     renueva con la llamada 23 (M-506) cuando el selector
+//     11 se acerca a cero (limite declarado).
 //  19 resolver DNS desde cache (M-501): rdi = puntero al
 //     nombre de texto (p. ej. alias.example.com, sin punto
 //     final), rsi = longitud (1..=62). Devuelve la IPv4 del
@@ -3109,6 +3110,25 @@ unsafe fn idt_init() {
 //     un bufer fuera de su rango devuelve -14 sin leer
 //     ni escribir un byte. Una sola peticion acotada por
 //     llamada, sin retransmision ni ventana todavia.
+//  23 renovar arriendo DHCP (M-506): sin argumentos (rdi y
+//     rsi deben ser 0; otro valor devuelve -22 sin enviar
+//     una trama). Sobre la tarjeta persistente (M-502) manda
+//     un Request broadcast pidiendo la IP guardada al
+//     servidor guardado (M-500), con xid distinto por
+//     llamada, y solo un Ack verificado (xid, MAC, cookie,
+//     checksums y opciones coherentes, como el DORA de
+//     `red`) actualiza ip/mascara/puerta/dns/servidor/
+//     arriendo y el tick de adquisicion: devuelve los
+//     segundos restantes del arriendo renovado. Un NAK
+//     verificado invalida el arriendo guardado y devuelve
+//     0, igual que sin tarjeta persistente, sin arriendo
+//     guardado o sin respuesta: nunca se finge una
+//     renovacion. Funciona tambien con el arriendo ya
+//     vencido, mientras quede guardado: es como el init
+//     recupera la red sin depender del comando `red`. Sin
+//     temporizador automatico todavia: el init decide
+//     cuando renovar mirando el selector 11 de la llamada
+//     18 (limite declarado).
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3117,7 +3137,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0021;
+const SYSCALL_VERSION: u64 = 0x000C_0022;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3164,6 +3184,7 @@ static mut NET_RX_IDX: u16 = 0;
 static mut NET_TX_IDX: u16 = 0;
 static mut NET_DNS_SEQ: u16 = 0;
 static mut NET_TCP_SEQ: u16 = 0;
+static mut NET_DHCP_SEQ: u16 = 0;
 // Repeticiones del intercambio TCP en el comando usuario
 // (M-504): elige el guestfwd de la prueba por corrida.
 static mut TCP_DATA_REPEAT: u64 = 0;
@@ -4351,6 +4372,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             recibidos as u64
         }
+        // 23 renovar arriendo DHCP (M-506): ver la ABI
+        // arriba. Argumento distinto de cero devuelve -22
+        // sin enviar una trama.
+        23 => {
+            if arg1 != 0 || arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            unsafe { dhcp_renew_persistent() }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4742,6 +4772,21 @@ unsafe fn report_syscall() {
     print(" peticion vacia devolvio ");
     print_i64(tcp_data_bad_len as i64);
     print(" (llamada 22, intercambio TCP para el init)\n");
+    // M-506: llamada 23 renovar arriendo DHCP desde anillo
+    // 0. Con arriendo guardado debe devolver los segundos
+    // restantes tras el Ack verificado (positivo y no
+    // mayor que el arriendo total); sin arriendo, 0
+    // honesto. Argumento distinto de cero devuelve -22.
+    let dhcp_renew = syscall(23, 0, 0);
+    let dhcp_renew_bad = syscall(23, 1, 0);
+    let dhcp_remaining_after = syscall(18, 11, 0);
+    print("syscall dhcp renovar devolvio ");
+    print_u64(dhcp_renew);
+    print(" restante s ");
+    print_u64(dhcp_remaining_after);
+    print(" argumento invalido devolvio ");
+    print_i64(dhcp_renew_bad as i64);
+    print(" (llamada 23, renovar arriendo DHCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4824,7 +4869,14 @@ unsafe fn report_syscall() {
             || (dhcp_live == 0 && tcp_data == 0 && !tcp_data_mark))
         && tcp_data_bad_size as i64 == -22
         && tcp_data_bad_len as i64 == -22
-        && after == before + 57
+        && ((dhcp_live == 1
+            && dhcp_renew > 0
+            && dhcp_renew <= dhcp_lease
+            && dhcp_remaining_after > 0
+            && dhcp_remaining_after <= dhcp_lease)
+            || (dhcp_live == 0 && dhcp_renew == 0 && dhcp_remaining_after == 0))
+        && dhcp_renew_bad as i64 == -22
+        && after == before + 60
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4885,7 +4937,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0021",
+    "cmp rax, 0x000c0022",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5350,6 +5402,27 @@ global_asm!(
     "jne 3f",
     "mov rax, 21",
     "mov rdi, 0x0a000264",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    // M-506: llamada 23 renovar arriendo DHCP desde
+    // anillo 3, como la usara el init antes de que venza
+    // (selector 11 de la llamada 18): devuelve los
+    // segundos restantes tras el Ack verificado, o 0
+    // honesto sin tarjeta/arriendo/respuesta; nunca un
+    // negativo. Argumento distinto de cero devuelve -22
+    // sin enviar una trama.
+    "mov rax, 23",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "js 3f",
+    "9:",
+    "mov rax, 23",
+    "mov rdi, 1",
     "xor rsi, rsi",
     "int 0x80",
     "cmp rax, -22",
@@ -7542,6 +7615,38 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_TCP_DATA_OK\n");
     } else {
         print("usuario tcp datos: la llamada 22 no verifico, sin OK\n");
+    }
+    // M-506: el programa normal solo salio 42 si la
+    // llamada 23 le renovo el arriendo (segundos restantes
+    // positivos) o le devolvio 0 honesto sin red, y -22 al
+    // argumento invalido; aqui el nucleo repite la
+    // renovacion y exige con arriendo vigente un Ack con
+    // restante positivo no mayor que el total, antes del
+    // marcador. Que el Ack llego de verdad lo prueba el
+    // restante recien adquirido, no un valor guardado.
+    let dhcp_renew = syscall(23, 0, 0);
+    let dhcp_renew_bad = syscall(23, 1, 0);
+    let dhcp_lease_total = syscall(18, 10, 0);
+    let dhcp_remaining_after = syscall(18, 11, 0);
+    print("usuario dhcp renovar devolvio ");
+    print_u64(dhcp_renew);
+    print(" restante s ");
+    print_u64(dhcp_remaining_after);
+    print(" argumento invalido devolvio ");
+    print_i64(dhcp_renew_bad as i64);
+    print(" (llamada 23 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1
+            && dhcp_renew > 0
+            && dhcp_renew <= dhcp_lease_total
+            && dhcp_remaining_after > 0
+            && dhcp_remaining_after <= dhcp_lease_total)
+            || (dhcp_live == 0 && dhcp_renew == 0 && dhcp_remaining_after == 0))
+        && dhcp_renew_bad as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_DHCP_RENEW_OK\n");
+    } else {
+        print("usuario dhcp renovar: la llamada 23 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12507,9 +12612,9 @@ unsafe fn dhcp_parse(r: *mut u8, len: u32, mac: &[u8; 6], xid: u32) -> Option<Dh
     for i in 0..4 {
         reply.yiaddr[i] = ptr::read_volatile(bootp.add(16 + i));
     }
-    if reply.yiaddr == [0, 0, 0, 0] {
-        return None;
-    }
+    // El yiaddr cero se juzga tras leer las opciones: un
+    // NAK (tipo 6, M-506) lo trae en cero y es respuesta
+    // valida; Offer/Ack sin yiaddr no valen.
     let opt = bootp.add(240);
     let opt_end = udp_len - 8 - 240;
     let mut o = 0usize;
@@ -12563,11 +12668,106 @@ unsafe fn dhcp_parse(r: *mut u8, len: u32, mac: &[u8; 6], xid: u32) -> Option<Dh
         }
         o += 2 + olen;
     }
-    if reply.msg == 2 || reply.msg == 5 {
+    if reply.msg == 6 {
+        Some(reply)
+    } else if (reply.msg == 2 || reply.msg == 5) && reply.yiaddr != [0, 0, 0, 0] {
         Some(reply)
     } else {
         None
     }
+}
+
+// M-506: renovacion del arriendo DHCP desde el init
+// (llamada 23) sobre la tarjeta persistente que dejo el
+// comando `red` (M-502) y el arriendo guardado (M-500),
+// vigente o ya vencido. Request broadcast con la IP y el
+// servidor guardados y xid distinto por llamada; solo un
+// Ack verificado por dhcp_parse con opciones coherentes
+// actualiza el estado persistente y el tick de
+// adquisicion, y devuelve los segundos restantes. Un NAK
+// verificado invalida el arriendo (la IP ya no es nuestra)
+// y devuelve 0; sin tarjeta, sin arriendo guardado, sin
+// envio o sin respuesta tambien 0 honesto, y el estado
+// anterior queda intacto salvo el NAK. La puerta int 0x80
+// apago IF y la espera duerme con hlt por ticks: sti antes
+// de esperar y cli antes de volver, igual que las
+// llamadas 20 a 22.
+unsafe fn dhcp_renew_persistent() -> u64 {
+    if !NET_LIVE || !DHCP_LEASE_VALID {
+        return 0;
+    }
+    let rx = NetQueue {
+        queue: NET_RX_QUEUE as *mut u8,
+        buffer: NET_RX_BUFFER as *mut u8,
+        used_off: NET_RX_USED_OFF,
+        qsize: NET_RX_QSIZE,
+    };
+    let tx = NetQueue {
+        queue: NET_TX_QUEUE as *mut u8,
+        buffer: NET_TX_BUFFER as *mut u8,
+        used_off: NET_TX_USED_OFF,
+        qsize: NET_TX_QSIZE,
+    };
+    let mut rx_idx = NET_RX_IDX;
+    let mut tx_idx = NET_TX_IDX;
+    let seq_no = NET_DHCP_SEQ;
+    NET_DHCP_SEQ = NET_DHCP_SEQ.wrapping_add(1);
+    let xid: u32 = 0x4348_5200 | seq_no as u32; // "CHR" + secuencia
+    let mac = NET_MAC;
+    let io = NET_IO;
+    let requested = DHCP_IP;
+    let server = DHCP_SERVER;
+    asm!("sti", options(nomem, nostack));
+    net_repost(&rx, io, 0, rx_idx);
+    let sent = dhcp_send(
+        &tx, io, tx_idx, &mac, xid, 3, Some(requested), Some(server),
+    );
+    tx_idx += 1;
+    let mut resultado: u64 = 0;
+    if sent {
+        for _ in 0..4 {
+            match net_wait_used(&rx, rx_idx) {
+                Some(len) => {
+                    let parsed = dhcp_parse(rx.buffer.add(10), len, &mac, xid);
+                    rx_idx += 1;
+                    if let Some(rep) = parsed {
+                        if rep.msg == 5
+                            && rep.server != [0, 0, 0, 0]
+                            && rep.mask != [0, 0, 0, 0]
+                            && rep.router != [0, 0, 0, 0]
+                            && rep.dns != [0, 0, 0, 0]
+                            && rep.lease > 0
+                        {
+                            DHCP_IP = rep.yiaddr;
+                            DHCP_MASK = rep.mask;
+                            DHCP_ROUTER = rep.router;
+                            DHCP_DNS = rep.dns;
+                            DHCP_SERVER = rep.server;
+                            DHCP_LEASE_SECS = rep.lease;
+                            DHCP_ACQUIRED_TICK =
+                                APIC_TICKS.load(Ordering::Relaxed);
+                            DHCP_LEASE_VALID = true;
+                            resultado = dhcp_lease_remaining_secs();
+                            break;
+                        }
+                        if rep.msg == 6 {
+                            // NAK: el servidor rechazo la IP
+                            // guardada; el arriendo deja de
+                            // ser nuestro y no se finge vivo.
+                            DHCP_LEASE_VALID = false;
+                            break;
+                        }
+                    }
+                    net_repost(&rx, io, 0, rx_idx);
+                }
+                None => break,
+            }
+        }
+    }
+    asm!("cli", options(nomem, nostack));
+    NET_RX_IDX = rx_idx;
+    NET_TX_IDX = tx_idx;
+    resultado
 }
 
 // Etapa 10d (M-410): cliente TCP/IPv4 propio minimo, cero

@@ -960,6 +960,33 @@ aplique, prueba en hardware real declarada como tal.
    disco acotado; WiFi chip por chip sigue esperando
    hardware real.
 
+6ao. ✅ M-506 renovacion del arriendo DHCP para el init
+   (2026-12-25): la llamada 23, sin argumentos (otro valor
+   -22 sin trama), manda Request broadcast con la IP y el
+   servidor guardados sobre la tarjeta persistente, xid
+   distinto por llamada; solo un Ack verificado actualiza
+   el arriendo y el tick de adquisicion y devuelve los
+   segundos restantes. Un NAK verificado invalida el
+   arriendo y devuelve 0, igual que sin tarjeta, sin
+   arriendo guardado o sin respuesta. Funciona con el
+   arriendo vencido mientras quede guardado. Version de la
+   ventanilla `0x000C0022`. En QEMU: devolvio 86400
+   restante s 86400 en anillo 0, anillo 3 y repeticion del
+   nucleo. Marcador `CHASEOS_RUST_INIT_DHCP_RENEW_OK`.
+   Suite: 102 derivados, 101 exigibles, 1 exento ath9k,
+   989 ticks/s, EFI 640000 bytes. Limites: sin temporizador
+   automatico (el init mira el selector 11 de la llamada
+   18), tarjeta iniciada en `red` y no desde el init, el
+   binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m506-init-dhcp-renovar-2026-12-25.log`.
+   Siguiente paso: iniciar la tarjeta desde el init,
+   compilar el init Go reducido para este espacio de
+   usuario (ELF/relocalizacion o formato CHX ampliado) o
+   persistencia del registro en disco acotado; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

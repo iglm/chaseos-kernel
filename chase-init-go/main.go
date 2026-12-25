@@ -83,9 +83,9 @@
 // hay tarjeta persistente, no hay arriendo vigente o el
 // servidor no responde: nunca una direccion inventada.
 // Invalido -22 y bufer fuera de rango -14. La tarjeta se
-// inicia en el comando `red`, todavia no desde el init, y
-// sin renovacion automatica del arriendo todavia, limites
-// declarados. Verificada desde anillo 3 con
+// inicia en el comando `red`, todavia no desde el init
+// (la renovacion del arriendo es la llamada 23, M-506),
+// limites declarados. Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_DNS_NET_OK.
 // Contrato de conexion TCP (M-503): la llamada 21 recibe la
 // IPv4 destino empaquetada (a<<24)|(b<<16)|(c<<8)|d y el
@@ -111,6 +111,18 @@
 // sin retransmision todavia. Verificada desde anillo 3 con
 // CHASEOS_RUST_INIT_TCP_DATA_OK y el servidor local de la
 // prueba contando las peticiones por ruta.
+// Contrato de renovacion DHCP (M-506): la llamada 23, sin
+// argumentos (otro valor devuelve -22 sin trama), manda un
+// Request broadcast pidiendo la IP guardada al servidor
+// guardado sobre la tarjeta persistente y solo un Ack
+// verificado actualiza el arriendo y su tick de adquisicion,
+// devolviendo los segundos restantes; un NAK verificado
+// invalida el arriendo y devuelve 0, igual que sin tarjeta,
+// sin arriendo guardado o sin respuesta. Funciona tambien
+// con el arriendo vencido mientras quede guardado. Sin
+// temporizador automatico: el init decide cuando renovar
+// mirando el selector 11 de la llamada 18. Verificada desde
+// anillo 3 con CHASEOS_RUST_INIT_DHCP_RENEW_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

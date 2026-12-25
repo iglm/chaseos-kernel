@@ -2016,3 +2016,34 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   hardware; ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m505-init-tcp-datos-2026-12-25.log`.
+- **Renovación del arriendo DHCP para el init** (M-506,
+  marcador `CHASEOS_RUST_INIT_DHCP_RENEW_OK`, versión de la
+  ventanilla `0x000C0022`): la llamada 23, sin argumentos
+  (otro valor devuelve -22 sin enviar una trama), manda un
+  Request broadcast pidiendo la IP guardada al servidor
+  guardado sobre la tarjeta persistente, con xid distinto
+  por llamada, y solo un Ack verificado (xid, MAC, cookie,
+  checksums y opciones coherentes) actualiza
+  ip/máscara/puerta/dns/servidor/arriendo y el tick de
+  adquisición, devolviendo los segundos restantes. Un NAK
+  verificado invalida el arriendo guardado y devuelve 0,
+  igual que sin tarjeta persistente, sin arriendo guardado
+  o sin respuesta: nunca se finge una renovación. Funciona
+  también con el arriendo ya vencido mientras quede
+  guardado, así el init recupera la red sin depender del
+  comando `red`. En QEMU: `syscall dhcp renovar devolvio
+  86400 restante s 86400` en anillo 0 y el programa de
+  anillo 3 renovó igual antes de salir 42, con la
+  repetición del núcleo devolviendo también 86400.
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 102 marcadores derivados, 101
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 989 ticks/s, EFI 640000 bytes. Límites
+  honestos: sin temporizador automático (el init decide
+  cuándo renovar mirando el selector 11 de la llamada 18),
+  la tarjeta se inicia en el comando `red` y no desde el
+  init, el binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía (chip
+  por chip espera hardware; ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m506-init-dhcp-renovar-2026-12-25.log`.
