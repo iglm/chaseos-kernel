@@ -1162,6 +1162,35 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   hubs, un solo teclado boot en puerto raíz, sin WiFi real
   todavía. Evidencia
   `evidencia/prueba-qemu-m480-usb-hid-hotplug-2026-12-24.log`.
+- **Doble clic del ratón USB sobre botones de la consola**
+  (M-481, marcador `CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK`):
+  el primer clic izquierdo sobre un botón del panel espera
+  una ventana de 700 ticks APIC (unos 700 ms a 1000 Hz, la
+  ventana clásica de doble clic); si en esa ventana llega el
+  segundo clic sobre el mismo botón (misma palabra, misma
+  celda y misma fila), la activación es una sola y queda
+  marcada doble, con resaltado cian (80,200,255) distinto
+  del verde del clic simple, verificado por píxel releyendo
+  el GOP y por captura PPM externa. Si la ventana vence sin
+  segundo clic, se activa como simple: el precio honesto es
+  que el clic simple tarda esa ventana en ejecutarse, como
+  en cualquier interfaz que desambigua; sin APIC se activa
+  de una como simple. En QEMU el arnés hizo primero el clic
+  simple de M-467 y luego dos pulsaciones seguidas sobre
+  `[version]`: `doble clic consola: boton [version] celda
+  col 12 fila 41 activado por raton USB, resaltado
+  verificado si, activados 2, doble clic intervalo ticks
+  320 de ventana 700, dobles activados 1`, `version`
+  ejecutada una sola vez por el doble clic, 1377 píxeles
+  cian en la captura y contadores encolados 2, activados 2,
+  ignorados 0, dobles encolados 1, dobles activados 1.
+  Suite: 85 marcadores derivados, 84 exigibles en QEMU y
+  1 exento ath9k, sin ensanche de calibración (segunda
+  medición 1016 ticks/s). Límites honestos: solo botones
+  del panel y lista permitida cerrada, un clic encolado a
+  la vez, sin arrastre todavía, sin hubs, sin WiFi real
+  todavía. Evidencia
+  `evidencia/prueba-qemu-m481-usb-mouse-double-click-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

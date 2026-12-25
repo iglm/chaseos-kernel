@@ -567,6 +567,19 @@ aplique, prueba en hardware real declarada como tal.
    Límites: sin hubs, un teclado boot en puerto raíz, sin
    WiFi real todavía. Evidencia
    `evidencia/prueba-qemu-m480-usb-hid-hotplug-2026-12-24.log`.
+6x. ✅ M-481 doble clic del ratón USB sobre botones de la
+   consola (2026-12-24): el primer clic espera una ventana
+   de 700 ticks APIC; el segundo clic sobre el mismo botón
+   en esa ventana activa una sola vez marcado doble, con
+   resaltado cian verificado por píxel y PPM; sin segundo
+   clic se activa simple al vencer la ventana. En QEMU:
+   intervalo 320 de 700 ticks, activados 2 (1 simple y
+   1 doble), ignorados 0, 1377 píxeles cian. Marcador
+   `CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK`. Suite: 85
+   derivados, 84 exigibles, 1 exento ath9k, sin ensanche
+   (1016 ticks/s). Límites: sin arrastre todavía, sin
+   hubs, sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m481-usb-mouse-double-click-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

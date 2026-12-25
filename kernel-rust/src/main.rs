@@ -1256,12 +1256,31 @@ static mut CLICK_QUEUED: u64 = 0;
 static mut CLICK_ACTIVATED: u64 = 0;
 static mut CLICK_IGNORED: u64 = 0;
 static mut CLICK_MARKER_SENT: bool = false;
+// M-481: doble clic del raton USB sobre el mismo boton. El
+// primer clic no se activa de una: espera una ventana de
+// CLICK_DOUBLE_WINDOW_TICKS ticks APIC (~700 ms a 1000 Hz,
+// la ventana clasica de doble clic) y si en esa ventana llega
+// el segundo flanco izquierdo sobre el MISMO boton (misma
+// palabra, misma celda de arranque y misma fila), la
+// activacion es una sola y queda marcada doble, con
+// resaltado cian distinto del verde del clic simple. Si la
+// ventana vence sin segundo clic, se activa como simple: el
+// precio honesto es que el clic simple tarda esa ventana en
+// ejecutarse, como en cualquier GUI que desambigua. Sin APIC
+// no hay reloj de ticks y se activa de una como simple.
+const CLICK_DOUBLE_WINDOW_TICKS: u64 = 700;
+static mut CLICK_IS_DOUBLE: bool = false;
+static mut CLICK_DEADLINE_TICK: u64 = 0;
+static mut CLICK_DOUBLE_INTERVAL_TICKS: u64 = 0;
+static mut CLICK_DOUBLE_QUEUED: u64 = 0;
+static mut CLICK_DOUBLE_ACTIVATED: u64 = 0;
+static mut CLICK_DOUBLE_MARKER_SENT: bool = false;
 
 // Encola el clic si el punto caliente cae sobre un boton
 // [comando] de la lista permitida. Devuelve nada: sin boton
 // bajo el cursor no pasa nada y no se cuenta como error.
 unsafe fn pointer_queue_click(x: i64, y: i64) {
-    if CLICK_PENDING || x < 0 || y < 0 {
+    if x < 0 || y < 0 {
         return;
     }
     let col = (x as u32) / CELL_W;
@@ -1314,12 +1333,34 @@ unsafe fn pointer_queue_click(x: i64, y: i64) {
     if !allowed {
         return;
     }
+    // M-481: con un clic esperando su ventana, el segundo
+    // flanco sobre el mismo boton lo vuelve doble (una sola
+    // activacion); sobre otro boton o ya doble, se descarta
+    // sin pisar el que espera.
+    let now = APIC_TICKS.load(Ordering::Relaxed);
+    if CLICK_PENDING {
+        if !CLICK_IS_DOUBLE
+            && now <= CLICK_DEADLINE_TICK
+            && len == CLICK_WORD_LEN
+            && word == CLICK_WORD
+            && start - 1 == CLICK_START_COL
+            && row == CLICK_ROW
+        {
+            CLICK_IS_DOUBLE = true;
+            CLICK_DOUBLE_INTERVAL_TICKS = now
+                .saturating_sub(CLICK_DEADLINE_TICK - CLICK_DOUBLE_WINDOW_TICKS);
+            CLICK_DOUBLE_QUEUED += 1;
+        }
+        return;
+    }
     CLICK_WORD = word;
     CLICK_WORD_LEN = len;
     CLICK_COL = col;
     CLICK_ROW = row;
     CLICK_START_COL = start - 1;
     CLICK_END_COL = end + 1;
+    CLICK_IS_DOUBLE = false;
+    CLICK_DEADLINE_TICK = now + CLICK_DOUBLE_WINDOW_TICKS;
     CLICK_PENDING = true;
     CLICK_QUEUED += 1;
 }
@@ -16798,9 +16839,20 @@ unsafe fn report_usb() {
         print_u64(CLICK_ACTIVATED);
         print(", ignorados ");
         print_u64(CLICK_IGNORED);
+        print(", dobles encolados ");
+        print_u64(CLICK_DOUBLE_QUEUED);
+        print(", dobles activados ");
+        print_u64(CLICK_DOUBLE_ACTIVATED);
+        print(", ventana doble ticks ");
+        print_u64(CLICK_DOUBLE_WINDOW_TICKS);
         print("\n");
         if CLICK_ACTIVATED > 0 && CLICK_QUEUED >= CLICK_ACTIVATED {
             serial_write("CHASEOS_RUST_USB_MOUSE_CLICK_OK\n");
+        }
+        if CLICK_DOUBLE_ACTIVATED > 0
+            && CLICK_DOUBLE_QUEUED >= CLICK_DOUBLE_ACTIVATED
+        {
+            serial_write("CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK\n");
         }
         // M-468: desconexion en caliente del teclado
         // verificada solo con informes nuevos del raton tras
@@ -18376,7 +18428,7 @@ unsafe fn report_wifi() {
 // coordenadas al imprimir su salto si la pantalla esta llena.
 unsafe fn report_botones() {
     pointer_poll();
-    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta\n");
+    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble\n");
     print("\x1b[30;43m[ayuda]\x1b[0m \x1b[30;43m[version]\x1b[0m \x1b[30;43m[reloj]\x1b[0m \x1b[30;43m[limpiar]\x1b[0m\n");
     // Buscar la ultima aparicion de [version] en las celdas.
     let needle: &[u8] = b"[version]";
@@ -18455,7 +18507,7 @@ unsafe fn print_help() {
     print("  teclado   teclado PS/2 por IRQ1 y su contador\n");
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
-    print("  botones   botones de consola clicables con el raton USB: [ayuda] [version] [reloj] [limpiar]\n");
+    print("  botones   botones de consola clicables con el raton USB (clic y doble clic): [ayuda] [version] [reloj] [limpiar]\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -18747,8 +18799,18 @@ unsafe fn shell() -> ! {
                 // consola. Solo con la linea vacia: con texto
                 // tecleado sin ejecutar se declara ignorado y
                 // no se pisa lo que la persona estaba escribiendo.
-                if CLICK_PENDING {
+                // M-481: el clic espera su ventana de doble
+                // clic; se activa al vencer, al llegar el
+                // segundo clic (doble) o de una sin APIC.
+                if CLICK_PENDING
+                    && (CLICK_IS_DOUBLE
+                        || !APIC_OK.load(Ordering::Relaxed)
+                        || APIC_TICKS.load(Ordering::Relaxed)
+                            >= CLICK_DEADLINE_TICK)
+                {
                     CLICK_PENDING = false;
+                    let click_is_double = CLICK_IS_DOUBLE;
+                    CLICK_IS_DOUBLE = false;
                     let mut cmd = [0u8; 16];
                     cmd[..CLICK_WORD_LEN]
                         .copy_from_slice(&CLICK_WORD[..CLICK_WORD_LEN]);
@@ -18758,11 +18820,18 @@ unsafe fn shell() -> ! {
                         // del amarillo del panel, letras negras)
                         // y verificar el pixel
                         // de la ultima celda releyendo el GOP.
+                        // Verde el clic simple, cian el doble:
+                        // se distinguen a ojo y por pixel.
+                        let hl = if click_is_double {
+                            (80, 200, 255)
+                        } else {
+                            (80, 220, 80)
+                        };
                         let base = CLICK_ROW as usize * CELL_MAX_COLS;
                         let mut c = CLICK_START_COL;
                         while c <= CLICK_END_COL {
                             CELL_BG[base + c as usize] =
-                                pack_rgb((80, 220, 80));
+                                pack_rgb(hl);
                             CELL_FG[base + c as usize] =
                                 pack_rgb((16, 16, 16));
                             c += 1;
@@ -18772,9 +18841,16 @@ unsafe fn shell() -> ! {
                         let highlight_ok = fb_read_pixel(
                             CLICK_END_COL * CELL_W + 1,
                             CLICK_ROW * CELL_H + 1,
-                        ) == fb_color(80, 220, 80);
+                        ) == fb_color(hl.0, hl.1, hl.2);
                         CLICK_ACTIVATED += 1;
-                        print("\nclic consola: boton [");
+                        if click_is_double {
+                            CLICK_DOUBLE_ACTIVATED += 1;
+                        }
+                        print(if click_is_double {
+                            "\ndoble clic consola: boton ["
+                        } else {
+                            "\nclic consola: boton ["
+                        });
                         print(core::str::from_utf8_unchecked(&cmd[..cmd_len]));
                         print("] celda col ");
                         print_u64(CLICK_COL as u64);
@@ -18784,12 +18860,29 @@ unsafe fn shell() -> ! {
                         print(if highlight_ok { "si" } else { "no" });
                         print(", activados ");
                         print_u64(CLICK_ACTIVATED);
+                        if click_is_double {
+                            print(", doble clic intervalo ticks ");
+                            print_u64(CLICK_DOUBLE_INTERVAL_TICKS);
+                            print(" de ventana ");
+                            print_u64(CLICK_DOUBLE_WINDOW_TICKS);
+                            print(", dobles activados ");
+                            print_u64(CLICK_DOUBLE_ACTIVATED);
+                        }
                         print("\n");
                         execute(&cmd[..cmd_len]);
                         print_prompt();
                         if highlight_ok && !CLICK_MARKER_SENT {
                             CLICK_MARKER_SENT = true;
                             serial_write("CHASEOS_RUST_USB_MOUSE_CLICK_OK\n");
+                        }
+                        if click_is_double
+                            && highlight_ok
+                            && !CLICK_DOUBLE_MARKER_SENT
+                        {
+                            CLICK_DOUBLE_MARKER_SENT = true;
+                            serial_write(
+                                "CHASEOS_RUST_USB_MOUSE_DOUBLE_CLICK_OK\n",
+                            );
                         }
                     } else {
                         CLICK_IGNORED += 1;
