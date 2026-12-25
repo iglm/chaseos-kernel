@@ -1300,6 +1300,16 @@ static mut DRAG_COMPLETED: u64 = 0;
 static mut DRAG_CANCELLED_CLICKS: u64 = 0;
 static mut DRAG_PENDING_REPORT: bool = false;
 static mut DRAG_MARKER_SENT: bool = false;
+// M-483: seleccion de texto con el arrastre. Al completar un
+// arrastre, el texto de las celdas entre el punto de arranque
+// y el de fin (orden de lectura, fila por fila) se copia a un
+// portapapeles acotado del kernel; el comando `portapapeles`
+// lo muestra. Pegar en la linea queda para el paso siguiente.
+const CLIP_MAX: usize = 512;
+static mut CLIP_BUF: [u8; CLIP_MAX] = [0; CLIP_MAX];
+static mut CLIP_LEN: usize = 0;
+static mut CLIP_COPIES: u64 = 0;
+static mut CLIP_MARKER_SENT: bool = false;
 
 // Raiz cuadrada entera (Newton) para la distancia del arrastre
 // sin flotantes en el nucleo.
@@ -16947,6 +16957,17 @@ unsafe fn report_usb() {
         if DRAG_COMPLETED > 0 && DRAG_LAST_DIST >= DRAG_THRESHOLD_PX {
             serial_write("CHASEOS_RUST_USB_MOUSE_DRAG_OK\n");
         }
+        // M-483: seleccion copiada al portapapeles.
+        print("usb raton seleccion consola: copias ");
+        print_u64(CLIP_COPIES);
+        print(", bytes en portapapeles ");
+        print_u64(CLIP_LEN as u64);
+        print(", tope bytes ");
+        print_u64(CLIP_MAX as u64);
+        print("\n");
+        if CLIP_COPIES > 0 && CLIP_LEN >= 9 {
+            serial_write("CHASEOS_RUST_USB_MOUSE_SELECT_OK\n");
+        }
         // M-468: desconexion en caliente del teclado
         // verificada solo con informes nuevos del raton tras
         // retirarlo, raton activo y cursor visible releyendo
@@ -18521,7 +18542,7 @@ unsafe fn report_wifi() {
 // coordenadas al imprimir su salto si la pantalla esta llena.
 unsafe fn report_botones() {
     pointer_poll();
-    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas y cancela el clic\n");
+    print("botones consola: clic izquierdo del raton USB sobre un boton lo ejecuta; doble clic en 700 ticks lo activa una vez marcado doble; arrastrar con el boton mantenido 24 px o mas resalta las celdas recorridas, cancela el clic y copia el texto seleccionado al portapapeles (comando portapapeles)\n");
     print("\x1b[30;43m[ayuda]\x1b[0m \x1b[30;43m[version]\x1b[0m \x1b[30;43m[reloj]\x1b[0m \x1b[30;43m[limpiar]\x1b[0m\n");
     // Buscar la ultima aparicion de [version] en las celdas.
     let needle: &[u8] = b"[version]";
@@ -18601,6 +18622,7 @@ unsafe fn print_help() {
     print("  raton     raton PS/2 por IRQ12: paquetes, dx/dy, botones\n");
     print("  cursor    cursor GOP visible: posicion, pixeles y fondo verificados\n");
     print("  botones   botones de consola clicables con el raton USB (clic, doble clic y arrastre): [ayuda] [version] [reloj] [limpiar]\n");
+    print("  portapapeles texto copiado al arrastrar el raton USB sobre la consola\n");
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
@@ -18719,6 +18741,20 @@ unsafe fn execute(line: &[u8]) {
         report_cursor();
     } else if eq(cmd, "botones") {
         report_botones();
+    } else if eq(cmd, "portapapeles") {
+        print("portapapeles consola: bytes ");
+        print_u64(CLIP_LEN as u64);
+        print(", copias ");
+        print_u64(CLIP_COPIES);
+        print(", texto \"");
+        if CLIP_LEN > 0 {
+            print(core::str::from_utf8_unchecked(&CLIP_BUF[..CLIP_LEN]));
+        }
+        print("\"\n");
+        if CLIP_COPIES > 0 && CLIP_LEN >= 9 && !CLIP_MARKER_SENT {
+            CLIP_MARKER_SENT = true;
+            serial_write("CHASEOS_RUST_USB_MOUSE_SELECT_OK\n");
+        }
     } else if eq(cmd, "audio") || eq(cmd, "microfono") || eq(cmd, "mic") {
         report_audio();
     } else if eq(cmd, "usb") || eq(cmd, "xhci") {
@@ -18997,6 +19033,60 @@ unsafe fn shell() -> ! {
                 // ningun comando: arrastrar no es hacer clic.
                 if DRAG_PENDING_REPORT {
                     DRAG_PENDING_REPORT = false;
+                    // M-483: copiar el texto entre arranque y
+                    // fin en orden de lectura. Se recortan los
+                    // espacios de cola de cada fila y el salto
+                    // de fila queda como ' | ' para que el
+                    // portapapeles sea una sola linea legible.
+                    {
+                        let cols = core::cmp::min(fb_cols() as usize, CELL_MAX_COLS);
+                        let rows = core::cmp::min(fb_rows() as usize, CELL_MAX_ROWS);
+                        let sc = ((DRAG_START_X.max(0) as u32) / CELL_W) as usize;
+                        let sr = ((DRAG_START_Y.max(0) as u32) / CELL_H) as usize;
+                        let ec = ((DRAG_END_X.max(0) as u32) / CELL_W) as usize;
+                        let er = ((DRAG_END_Y.max(0) as u32) / CELL_H) as usize;
+                        let (mut r0, mut c0, mut r1, mut c1) = (sr, sc, er, ec);
+                        if (r1, c1) < (r0, c0) {
+                            core::mem::swap(&mut r0, &mut r1);
+                            core::mem::swap(&mut c0, &mut c1);
+                        }
+                        if cols > 0 && rows > 0 && r0 < rows {
+                            r1 = core::cmp::min(r1, rows - 1);
+                            CLIP_LEN = 0;
+                            let mut r = r0;
+                            while r <= r1 {
+                                let ca = if r == r0 { core::cmp::min(c0, cols - 1) } else { 0 };
+                                let cb = if r == r1 { core::cmp::min(c1, cols - 1) } else { cols - 1 };
+                                // ultimo no-espacio de la fila
+                                let mut last = cb as i64;
+                                while last >= ca as i64
+                                    && CELL_CH[r * CELL_MAX_COLS + last as usize] == b' '
+                                {
+                                    last -= 1;
+                                }
+                                if last >= ca as i64 {
+                                    if CLIP_LEN > 0 && CLIP_LEN + 3 <= CLIP_MAX {
+                                        CLIP_BUF[CLIP_LEN] = b' ';
+                                        CLIP_BUF[CLIP_LEN + 1] = b'|';
+                                        CLIP_BUF[CLIP_LEN + 2] = b' ';
+                                        CLIP_LEN += 3;
+                                    }
+                                    let mut c = ca;
+                                    while c <= last as usize && CLIP_LEN < CLIP_MAX {
+                                        let ch = CELL_CH[r * CELL_MAX_COLS + c];
+                                        CLIP_BUF[CLIP_LEN] =
+                                            if (32..127).contains(&ch) { ch } else { b' ' };
+                                        CLIP_LEN += 1;
+                                        c += 1;
+                                    }
+                                }
+                                r += 1;
+                            }
+                            if CLIP_LEN > 0 {
+                                CLIP_COPIES += 1;
+                            }
+                        }
+                    }
                     let steps = core::cmp::max(
                         DRAG_LAST_DX.abs(),
                         DRAG_LAST_DY.abs(),
@@ -19062,7 +19152,24 @@ unsafe fn shell() -> ! {
                     print(", clics cancelados por arrastre ");
                     print_u64(DRAG_CANCELLED_CLICKS);
                     print("\n");
+                    print("seleccion consola: texto copiado al portapapeles bytes ");
+                    print_u64(CLIP_LEN as u64);
+                    print(", copias ");
+                    print_u64(CLIP_COPIES);
+                    print(", texto \"");
+                    if CLIP_LEN > 0 {
+                        print(core::str::from_utf8_unchecked(
+                            &CLIP_BUF[..CLIP_LEN],
+                        ));
+                    }
+                    print("\"\n");
                     print_prompt();
+                    if cells_ok && CLIP_LEN >= 9 && !CLIP_MARKER_SENT {
+                        CLIP_MARKER_SENT = true;
+                        serial_write(
+                            "CHASEOS_RUST_USB_MOUSE_SELECT_OK\n",
+                        );
+                    }
                     if cells_ok
                         && DRAG_LAST_DIST >= DRAG_THRESHOLD_PX
                         && !DRAG_MARKER_SENT

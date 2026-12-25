@@ -1218,6 +1218,28 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   mueve ventanas ni selecciona texto para copiar, sin
   hubs, sin WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m482-usb-mouse-drag-2026-12-24.log`.
+- **Selección de texto con el arrastre y portapapeles**
+  (M-483, marcador `CHASEOS_RUST_USB_MOUSE_SELECT_OK`): al
+  completar un arrastre, el texto de las celdas entre el
+  punto de arranque y el de fin, en orden de lectura fila
+  por fila (saltos de fila como ` | `, espacios de cola
+  recortados), se copia a un portapapeles acotado del
+  kernel de 512 bytes; el comando `portapapeles` lo muestra
+  y `usb` informa copias y bytes. En QEMU el arrastre desde
+  dentro de `[version]` copió 113 bytes: `seleccion
+  consola: texto copiado al portapapeles bytes 113, copias
+  1, texto "sion] [reloj] [limpiar] | boton version en
+  celda col 8 fila 41, objetivo x=150 y=747, cursor x=150
+  y=747 | chase>"` (arranca en `sion]` porque el punto de
+  pulsación cae dentro de la palabra: la selección es
+  honesta desde el punto, no desde la palabra), y
+  `portapapeles` mostró el mismo texto. Suite: 87
+  marcadores derivados, 86 exigibles en QEMU y 1 exento
+  ath9k, sin ensanche de calibración (segunda medición
+  1039 ticks/s). Límites honestos: copiar sí, pegar en la
+  línea todavía no; sin hubs, sin WiFi real todavía.
+  Evidencia
+  `evidencia/prueba-qemu-m483-usb-mouse-select-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

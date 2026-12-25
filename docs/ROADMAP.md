@@ -596,6 +596,20 @@ aplique, prueba en hardware real declarada como tal.
    ventanas ni selecciona texto, sin hubs, sin WiFi real
    todavía. Evidencia
    `evidencia/prueba-qemu-m482-usb-mouse-drag-2026-12-24.log`.
+6z. ✅ M-483 selección de texto con el arrastre USB copiada
+   al portapapeles del kernel (2026-12-24): al soltar, las
+   celdas entre arranque y fin se copian en orden de
+   lectura a un portapapeles de 512 bytes (filas unidas
+   con ` | `); comando `portapapeles` y contadores en
+   `usb`. En QEMU: 113 bytes copiados desde dentro de
+   `[version]` (`sion] [reloj] [limpiar] | boton version
+   en celda col 8 fila 41... | chase>`), 1 copia, mismo
+   texto leído con `portapapeles`. Marcador
+   `CHASEOS_RUST_USB_MOUSE_SELECT_OK`. Suite: 87 derivados,
+   86 exigibles, 1 exento ath9k, sin ensanche
+   (1039 ticks/s). Límites: copiar sí, pegar todavía no,
+   sin hubs, sin WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m483-usb-mouse-select-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
