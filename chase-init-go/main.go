@@ -145,10 +145,24 @@
 // responder 0 honesto hasta un nuevo inicio con la llamada
 // 24. Devuelve 1 si la tarjeta estaba viva y quedo detenida,
 // o 0 si ya estaba detenida. Asi el init apaga o recarga la
-// red sin reiniciar el sistema; no se manda DHCP Release (el
-// arriendo vence solo en el servidor, limite declarado).
+// red sin reiniciar el sistema; para avisar al servidor
+// antes de detener esta la llamada 26 (M-509). Verificada
+// desde anillo 3 con CHASEOS_RUST_INIT_NET_STOP_OK,
+// deteniendo y reiniciando.
+// Contrato de liberacion DHCP (M-509): la llamada 26, sin
+// argumentos (otro valor devuelve -22 sin trama ni tocar el
+// arriendo), manda un DHCP Release unicast al servidor
+// guardado desde la IP arrendada (ciaddr, opcion 54) por la
+// MAC de la puerta y, solo si la trama salio de verdad,
+// limpia el arriendo guardado sin detener la tarjeta:
+// devuelve 1, o 0 honesto sin tarjeta, sin arriendo o sin
+// envio. Tras liberar, los selectores 4/5/11 de la llamada
+// 18 y renovar (23) vuelven a 0 y un nuevo inicio (24)
+// readquiere. El Release no tiene respuesta: que el
+// servidor lo procese no se verifica, limite declarado.
 // Verificada desde anillo 3 con
-// CHASEOS_RUST_INIT_NET_STOP_OK, deteniendo y reiniciando.
+// CHASEOS_RUST_INIT_DHCP_RELEASE_OK, liberando y
+// readquiriendo.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

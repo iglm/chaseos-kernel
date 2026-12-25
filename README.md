@@ -2109,3 +2109,38 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   hubs, sin WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m508-init-red-detener-2026-12-25.log`.
+- **Liberación del arriendo DHCP desde el init** (M-509,
+  marcador `CHASEOS_RUST_INIT_DHCP_RELEASE_OK`, versión de la
+  ventanilla `0x000C0025`): la llamada 26, sin argumentos
+  (otro valor devuelve -22 sin enviar una trama ni tocar el
+  arriendo), manda un DHCP Release (tipo 7) unicast al
+  servidor guardado, desde la IP arrendada (ciaddr) y con la
+  opción 54 de ese servidor, por la MAC de la puerta
+  aprendida, con xid distinto por llamada y checksums
+  IPv4/UDP propios. El Release no tiene respuesta en el
+  protocolo: devuelve 1 solo si la trama salió de verdad
+  (anillo TX usado) y entonces limpia el arriendo guardado
+  sin detener la tarjeta, de modo que los selectores 4/5/11
+  de la llamada 18 y renovar (23) vuelven a 0 honesto y un
+  nuevo inicio (24) readquiere. Sin tarjeta, sin arriendo
+  guardado o sin envío devuelve 0 honesto y el estado queda
+  intacto. Así el init apaga la red avisando al servidor
+  antes de detener la tarjeta con la llamada 25, en vez de
+  dejar vencer el arriendo en silencio, cerrando el límite
+  declarado de M-508. En QEMU: `syscall dhcp liberar devolvio
+  1 segunda devolvio 0 arriendo tras liberar 0 reinicio
+  devolvio 86400` en anillo 0, y el programa de anillo 3
+  liberó, comprobó el estado limpio y readquirió igual antes
+  de salir 42, con la repetición del núcleo en los mismos
+  valores. `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 105 marcadores derivados, 104
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1004 ticks/s, EFI 647680 bytes. Límites
+  honestos: que el servidor procese el Release no se puede
+  verificar sin respuesta, las colas quedan en la arena sin
+  reutilizar en cada ciclo iniciar/detener, solo virtio-net
+  legacy, sin temporizador automático de renovación, el
+  binario Go todavía no corre encima (sin ELF ni
+  relocalización), sin hubs, sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m509-init-dhcp-liberar-2026-12-25.log`.

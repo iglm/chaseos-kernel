@@ -1047,6 +1047,40 @@ aplique, prueba en hardware real declarada como tal.
    temporizador de renovacion DHCP en el nucleo; WiFi chip
    por chip sigue esperando hardware real.
 
+
+6ar. ✅ M-509 liberacion del arriendo DHCP desde el init
+   (2026-12-25): la llamada 26, sin argumentos (otro valor
+   -22 sin trama ni tocar el arriendo), manda un DHCP
+   Release (tipo 7) unicast al servidor guardado desde la
+   IP arrendada (ciaddr, opcion 54) por la MAC de la
+   puerta aprendida, con xid distinto por llamada; solo
+   si la trama salio de verdad (anillo TX usado) limpia
+   el arriendo guardado sin detener la tarjeta y devuelve
+   1, o 0 honesto sin tarjeta, sin arriendo o sin envio.
+   Tras liberar, los selectores 4/5/11 y renovar vuelven
+   a 0 y un nuevo inicio readquiere. Cierra el limite
+   declarado de M-508 (detener sin avisar al servidor).
+   Version de la ventanilla `0x000C0025` (actualizados
+   kernel, programa de anillo 3 y programa CHX de la
+   prueba). En QEMU: devolvio 1, segunda 0, arriendo tras
+   liberar 0 y reinicio 86400 en anillo 0, anillo 3 y
+   repeticion del nucleo. Marcador
+   `CHASEOS_RUST_INIT_DHCP_RELEASE_OK`. Suite: 105
+   derivados, 104 exigibles, 1 exento ath9k, 1004 ticks/s,
+   EFI 647680 bytes. Limites: el Release no tiene
+   respuesta, asi que el procesamiento del servidor no
+   se verifica; colas en la arena sin reutilizar por
+   ciclo, solo virtio-net legacy, sin temporizador
+   automatico de renovacion, el binario Go aun no corre
+   encima (sin ELF ni relocalizacion), sin hubs, sin WiFi
+   real todavia. Evidencia
+   `evidencia/prueba-qemu-m509-init-dhcp-liberar-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), persistencia del registro en disco acotado, o
+   temporizador de renovacion DHCP en el nucleo; WiFi chip
+   por chip sigue esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

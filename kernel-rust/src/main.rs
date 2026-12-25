@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0024 (etapa 12, revision 36:
-//     M-508 con detencion de la tarjeta desde el init).
+//   3 version: devuelve 0x000C0025 (etapa 12, revision 37:
+//     M-509 con liberacion del arriendo DHCP desde el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3159,10 +3159,28 @@ unsafe fn idt_init() {
 //     que no ocurrio. Es el cierre del ciclo de vida del
 //     controlador bajo demanda (iniciar/detener) que el init
 //     necesita para apagar la red o recargarla sin reiniciar
-//     el sistema. Limites declarados: no manda DHCP Release
-//     (el arriendo vence solo en el servidor) y las colas
-//     quedan en la arena sin reutilizar, igual que al
-//     reiniciar con la llamada 24.
+//     el sistema. Limite declarado: las colas quedan en la
+//     arena sin reutilizar, igual que al reiniciar con la
+//     llamada 24; para avisar al servidor antes de detener
+//     esta la llamada 26 (M-509).
+//  26 liberar arriendo DHCP (M-509): sin argumentos (rdi y
+//     rsi deben ser 0; otro valor devuelve -22 sin enviar
+//     una trama ni tocar el arriendo). Sobre la tarjeta
+//     persistente manda un DHCP Release (tipo 7) unicast al
+//     servidor guardado, desde la IP arrendada (ciaddr) y
+//     con la opcion 54 de ese servidor, por la MAC de la
+//     puerta aprendida, con xid distinto por llamada. El
+//     Release no tiene respuesta en el protocolo: devuelve
+//     1 solo si la trama salio de verdad (anillo TX usado)
+//     y entonces limpia el arriendo guardado sin detener
+//     la tarjeta, de modo que los selectores 4/5/11 de la
+//     llamada 18 y renovar (23) vuelven a 0 honesto y un
+//     nuevo inicio (24) readquiere. Sin tarjeta, sin
+//     arriendo guardado o sin envio devuelve 0 honesto y
+//     el estado queda intacto. Es como el init apaga la
+//     red avisando al servidor en vez de dejar vencer el
+//     arriendo en silencio; que el servidor lo procese no
+//     se puede verificar sin respuesta, limite declarado.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3171,7 +3189,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0024;
+const SYSCALL_VERSION: u64 = 0x000C_0025;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -4433,6 +4451,15 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             unsafe { net_stop_persistent() }
         }
+        // 26 liberar arriendo DHCP (M-509): ver la ABI
+        // arriba. Argumento distinto de cero devuelve -22
+        // sin enviar una trama ni tocar el arriendo.
+        26 => {
+            if arg1 != 0 || arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            unsafe { dhcp_release_persistent() }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4885,6 +4912,36 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(net_stop_bad as i64);
     print(" (llamada 25, detener la tarjeta desde el init)\n");
+    // M-509: llamada 26 liberar el arriendo DHCP desde
+    // anillo 0, sobre la tarjeta que el reinicio de arriba
+    // dejo viva. Argumento invalido devuelve -22 sin
+    // liberar (el restante sigue positivo); liberar
+    // devuelve 1 si habia arriendo, la segunda vez 0, el
+    // arriendo deja de entregarse (selectores 4/5/11 en 0)
+    // y renovar devuelve 0 honesto, sin detener la
+    // tarjeta; al final se readquiere con la llamada 24
+    // para dejar la red viva al comando `usuario`.
+    let dhcp_release_bad = syscall(26, 1, 0);
+    let dhcp_release_bad_remaining = syscall(18, 11, 0);
+    let dhcp_release = syscall(26, 0, 0);
+    let dhcp_release_again = syscall(26, 0, 0);
+    let dhcp_release_live = syscall(18, 4, 0);
+    let dhcp_release_ip = syscall(18, 5, 0);
+    let dhcp_release_remaining = syscall(18, 11, 0);
+    let dhcp_release_renew = syscall(23, 0, 0);
+    let dhcp_release_restart = syscall(24, 0, 0);
+    let dhcp_release_restart_remaining = syscall(18, 11, 0);
+    print("syscall dhcp liberar devolvio ");
+    print_u64(dhcp_release);
+    print(" segunda devolvio ");
+    print_u64(dhcp_release_again);
+    print(" arriendo tras liberar ");
+    print_u64(dhcp_release_live);
+    print(" reinicio devolvio ");
+    print_u64(dhcp_release_restart);
+    print(" argumento invalido devolvio ");
+    print_i64(dhcp_release_bad as i64);
+    print(" (llamada 26, liberar arriendo DHCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4994,7 +5051,23 @@ unsafe fn report_syscall() {
             && net_restart_remaining > 0
             && net_restart <= net_restart_remaining + 1)
             || (net_present == 0 && net_stop == 0 && net_restart == 0))
-        && after == before + 74
+        && dhcp_release_bad as i64 == -22
+        && dhcp_release_again == 0
+        && dhcp_release_live == 0
+        && dhcp_release_ip == 0
+        && dhcp_release_remaining == 0
+        && dhcp_release_renew == 0
+        && ((net_present == 1
+            && dhcp_release_bad_remaining > 0
+            && dhcp_release == 1
+            && dhcp_release_restart > 0
+            && dhcp_release_restart_remaining > 0
+            && dhcp_release_restart <= dhcp_release_restart_remaining + 1)
+            || (net_present == 0
+                && dhcp_release_bad_remaining == 0
+                && dhcp_release == 0
+                && dhcp_release_restart == 0))
+        && after == before + 84
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5055,7 +5128,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0024",
+    "cmp rax, 0x000c0025",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5640,6 +5713,59 @@ global_asm!(
     "cmp rax, 1",
     "ja 3f",
     "mov rax, 25",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 18",
+    "mov rdi, 4",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 18",
+    "mov rdi, 11",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 23",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 24",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "js 3f",
+    "9:",
+    // M-509: llamada 26 liberar el arriendo DHCP desde
+    // anillo 3, como la usara el init antes de apagar la
+    // red: argumento invalido devuelve -22 sin liberar,
+    // liberar devuelve 1 si habia arriendo o 0 honesto sin
+    // red, la segunda vez 0, el arriendo deja de
+    // entregarse (selectores 4 y 11 en 0), renovar
+    // devuelve 0 honesto y readquirir con la llamada 24
+    // devuelve los segundos restantes o 0 sin tarjeta;
+    // nunca un negativo.
+    "mov rax, 26",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 26",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "mov rax, 26",
     "xor rdi, rdi",
     "xor rsi, rsi",
     "int 0x80",
@@ -7925,6 +8051,63 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_NET_STOP_OK\n");
     } else {
         print("usuario red detener: la llamada 25 no verifico, sin OK\n");
+    }
+    // M-509: el programa normal solo salio 42 si la
+    // llamada 26 le libero el arriendo (1 si habia o 0
+    // honesto sin red), la segunda vez 0, el arriendo dejo
+    // de entregarse, renovar devolvio 0 y readquirir con
+    // la llamada 24 le devolvio el arriendo; aqui el
+    // nucleo repite el ciclo liberar/readquirir completo
+    // y exige estado limpio tras liberar y arriendo
+    // vigente tras readquirir, antes del marcador. El
+    // Release no tiene respuesta: lo verificado es la
+    // trama enviada (anillo TX usado) y el estado local,
+    // no que el servidor lo procesara.
+    let dhcp_release_bad = syscall(26, 1, 0);
+    let dhcp_release_bad_remaining = syscall(18, 11, 0);
+    let dhcp_release = syscall(26, 0, 0);
+    let dhcp_release_again = syscall(26, 0, 0);
+    let dhcp_release_live = syscall(18, 4, 0);
+    let dhcp_release_ip = syscall(18, 5, 0);
+    let dhcp_release_remaining = syscall(18, 11, 0);
+    let dhcp_release_renew = syscall(23, 0, 0);
+    let dhcp_release_restart = syscall(24, 0, 0);
+    let dhcp_release_restart_live = syscall(18, 4, 0);
+    let dhcp_release_restart_ip = syscall(18, 5, 0);
+    let dhcp_release_restart_remaining = syscall(18, 11, 0);
+    print("usuario dhcp liberar devolvio ");
+    print_u64(dhcp_release);
+    print(" segunda devolvio ");
+    print_u64(dhcp_release_again);
+    print(" arriendo tras liberar ");
+    print_u64(dhcp_release_live);
+    print(" reinicio devolvio ");
+    print_u64(dhcp_release_restart);
+    print(" argumento invalido devolvio ");
+    print_i64(dhcp_release_bad as i64);
+    print(" (llamada 26 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && dhcp_release_bad as i64 == -22
+        && dhcp_release_again == 0
+        && dhcp_release_live == 0
+        && dhcp_release_ip == 0
+        && dhcp_release_remaining == 0
+        && dhcp_release_renew == 0
+        && ((dhcp_live == 1
+            && dhcp_release_bad_remaining > 0
+            && dhcp_release == 1
+            && dhcp_release_restart > 0
+            && dhcp_release_restart_live == 1
+            && dhcp_release_restart_ip != 0
+            && dhcp_release_restart_remaining > 0)
+            || (dhcp_live == 0
+                && dhcp_release_bad_remaining == 0
+                && dhcp_release == 0
+                && dhcp_release_restart == 0))
+    {
+        serial_write("CHASEOS_RUST_INIT_DHCP_RELEASE_OK\n");
+    } else {
+        print("usuario dhcp liberar: la llamada 26 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -13331,8 +13514,8 @@ unsafe fn net_start_persistent() -> u64 {
 // M-500/M-502: tarjeta, colas, MAC propia y de la puerta,
 // indices y arriendo DHCP guardado. Devuelve 1 si la
 // tarjeta estaba viva y quedo detenida, o 0 si ya estaba
-// detenida. No manda DHCP Release: el arriendo vence solo
-// en el servidor, limite declarado; y las colas quedan en
+// detenida. No manda DHCP Release (eso es la llamada 26,
+// M-509, antes de detener); y las colas quedan en
 // la arena sin reutilizar (decenas de KiB por ciclo
 // iniciar/detener, declarado, igual que cada reinicio de
 // la llamada 24). Tras detener, las llamadas 18 a 23
@@ -13369,6 +13552,176 @@ unsafe fn net_stop_persistent() -> u64 {
     } else {
         0
     }
+}
+
+// M-509: liberacion del arriendo DHCP desde el init
+// (llamada 26). DHCP Release (tipo 7) unicast al servidor
+// guardado, como manda RFC 2131: Ethernet a la MAC de la
+// puerta aprendida (el servidor puede estar tras ella),
+// IPv4 desde la IP arrendada hacia el servidor, UDP
+// 68 -> 67, ciaddr con la IP arrendada, chaddr con nuestra
+// MAC, cookie magica y opciones 53=7 y 54=servidor, sin
+// opcion 50 ni lista 55 (no se pide nada: se devuelve).
+// Checksums IPv4 y UDP calculados aqui, con el
+// pseudo-encabezado de origen/destino reales. Devuelve
+// true solo si el anillo TX confirma la trama usada.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dhcp_release_send(
+    tx: &NetQueue,
+    io: u16,
+    tx_idx: u16,
+    mac: &[u8; 6],
+    gateway_mac: &[u8; 6],
+    client_ip: &[u8; 4],
+    server: &[u8; 4],
+    xid: u32,
+) -> bool {
+    // Opciones: tipo (53) e identificador de servidor (54)
+    // y fin (255): 3 + 6 + 1 = 10 bytes.
+    let opt_len = 10usize;
+    let udp_len = 8 + 240 + opt_len;
+    let frame_len = 14 + 20 + udp_len;
+    let f = tx.buffer.add(10);
+    for i in 0..frame_len {
+        ptr::write_volatile(f.add(i), 0);
+    }
+    for i in 0..6 {
+        ptr::write_volatile(f.add(i), gateway_mac[i]);
+        ptr::write_volatile(f.add(6 + i), mac[i]);
+    }
+    ptr::write_volatile(f.add(12), 0x08);
+    ptr::write_volatile(f.add(13), 0x00); // ethertype IPv4
+    let ip = f.add(14);
+    ptr::write_volatile(ip, 0x45);
+    ptr::write_volatile(ip.add(2), ((20 + udp_len) >> 8) as u8);
+    ptr::write_volatile(ip.add(3), (20 + udp_len) as u8);
+    ptr::write_volatile(ip.add(4), 0x43); // id "CH"
+    ptr::write_volatile(ip.add(5), 0x48);
+    ptr::write_volatile(ip.add(6), 0x40); // DF
+    ptr::write_volatile(ip.add(8), 64); // TTL
+    ptr::write_volatile(ip.add(9), 17); // UDP
+    for i in 0..4 {
+        ptr::write_volatile(ip.add(12 + i), client_ip[i]);
+        ptr::write_volatile(ip.add(16 + i), server[i]);
+    }
+    let ip_csum = ip_checksum(ip, 20);
+    ptr::write_volatile(ip.add(10), (ip_csum >> 8) as u8);
+    ptr::write_volatile(ip.add(11), ip_csum as u8);
+    let udp = ip.add(20);
+    ptr::write_volatile(udp.add(1), 68); // puerto cliente
+    ptr::write_volatile(udp.add(3), 67); // puerto servidor
+    ptr::write_volatile(udp.add(4), (udp_len >> 8) as u8);
+    ptr::write_volatile(udp.add(5), udp_len as u8);
+    let bootp = udp.add(8);
+    ptr::write_volatile(bootp, 1); // op solicitud
+    ptr::write_volatile(bootp.add(1), 1); // htype Ethernet
+    ptr::write_volatile(bootp.add(2), 6); // hlen
+    for i in 0..4 {
+        ptr::write_volatile(bootp.add(4 + i), (xid >> (24 - 8 * i)) as u8);
+        // ciaddr: la IP arrendada que se devuelve.
+        ptr::write_volatile(bootp.add(12 + i), client_ip[i]);
+    }
+    // Banderas en 0: unicast, no broadcast.
+    for i in 0..6 {
+        ptr::write_volatile(bootp.add(28 + i), mac[i]); // chaddr
+    }
+    for (i, b) in [99u8, 130, 83, 99].iter().enumerate() {
+        ptr::write_volatile(bootp.add(236 + i), *b); // cookie magica
+    }
+    let opt = bootp.add(240);
+    ptr::write_volatile(opt, 53);
+    ptr::write_volatile(opt.add(1), 1);
+    ptr::write_volatile(opt.add(2), 7); // DHCP Release
+    ptr::write_volatile(opt.add(3), 54);
+    ptr::write_volatile(opt.add(4), 4);
+    for i in 0..4 {
+        ptr::write_volatile(opt.add(5 + i), server[i]);
+    }
+    ptr::write_volatile(opt.add(9), 255);
+    // Checksum UDP con pseudo-encabezado (origen arrendado,
+    // destino servidor, protocolo 17, longitud UDP).
+    let mut sum: u32 = 17 + udp_len as u32;
+    for i in (0..4).step_by(2) {
+        sum += ((client_ip[i] as u32) << 8) | client_ip[i + 1] as u32;
+        sum += ((server[i] as u32) << 8) | server[i + 1] as u32;
+    }
+    let mut i = 0usize;
+    while i + 1 < udp_len {
+        sum += ((ptr::read_volatile(udp.add(i)) as u32) << 8)
+            | ptr::read_volatile(udp.add(i + 1)) as u32;
+        i += 2;
+    }
+    if i < udp_len {
+        sum += (ptr::read_volatile(udp.add(i)) as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let udp_csum = !(sum as u16);
+    ptr::write_volatile(udp.add(6), (udp_csum >> 8) as u8);
+    ptr::write_volatile(udp.add(7), udp_csum as u8);
+    ptr::write_volatile(tx.queue.add(8) as *mut u32, (10 + frame_len) as u32);
+    net_repost(tx, io, 1, tx_idx);
+    net_wait_used(tx, tx_idx).is_some()
+}
+
+// M-509: liberacion del arriendo guardado (llamada 26)
+// sobre la tarjeta persistente. El Release no tiene
+// respuesta en el protocolo, asi que devuelve 1 solo si
+// la trama salio de verdad (anillo TX usado) y entonces
+// limpia el arriendo guardado sin detener la tarjeta:
+// los selectores 4/5/11 y renovar vuelven a 0 honesto y
+// un nuevo inicio readquiere. Sin tarjeta viva, sin
+// arriendo guardado, sin MAC de puerta o sin envio
+// devuelve 0 honesto y el estado queda intacto. Funciona
+// tambien con el arriendo ya vencido mientras quede
+// guardado, igual que renovar. La puerta int 0x80 apago
+// IF y la espera duerme con hlt por ticks: sti antes de
+// esperar y cli antes de volver, igual que las llamadas
+// 20 a 24.
+unsafe fn dhcp_release_persistent() -> u64 {
+    if !NET_LIVE
+        || !DHCP_LEASE_VALID
+        || DHCP_IP == [0, 0, 0, 0]
+        || DHCP_SERVER == [0, 0, 0, 0]
+        || NET_GATEWAY_MAC == [0; 6]
+    {
+        return 0;
+    }
+    let tx = NetQueue {
+        queue: NET_TX_QUEUE as *mut u8,
+        buffer: NET_TX_BUFFER as *mut u8,
+        used_off: NET_TX_USED_OFF,
+        qsize: NET_TX_QSIZE,
+    };
+    let mut tx_idx = NET_TX_IDX;
+    let seq_no = NET_DHCP_SEQ;
+    NET_DHCP_SEQ = NET_DHCP_SEQ.wrapping_add(1);
+    let xid: u32 = 0x4348_4C00 | seq_no as u32; // "CHL" + secuencia
+    let mac = NET_MAC;
+    let gateway_mac = NET_GATEWAY_MAC;
+    let client_ip = DHCP_IP;
+    let server = DHCP_SERVER;
+    let io = NET_IO;
+    asm!("sti", options(nomem, nostack));
+    let sent = dhcp_release_send(
+        &tx, io, tx_idx, &mac, &gateway_mac, &client_ip, &server, xid,
+    );
+    tx_idx += 1;
+    asm!("cli", options(nomem, nostack));
+    NET_TX_IDX = tx_idx;
+    if !sent {
+        return 0;
+    }
+    DHCP_LEASE_VALID = false;
+    DHCP_IP = [0; 4];
+    DHCP_MASK = [0; 4];
+    DHCP_ROUTER = [0; 4];
+    DHCP_DNS = [0; 4];
+    DHCP_SERVER = [0; 4];
+    DHCP_LEASE_SECS = 0;
+    DHCP_ACQUIRED_TICK = 0;
+    1
 }
 
 // Etapa 10d (M-410): cliente TCP/IPv4 propio minimo, cero
