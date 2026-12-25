@@ -1718,6 +1718,44 @@ aplique, prueba en hardware real declarada como tal.
    verdad, una pieza verificable por corrida; WiFi
    chip por chip sigue esperando hardware real.
 
+6bn. ✅ M-562 llamadas chicas de arranque estilo Linux
+   (2026-12-25): sexta pieza de la capa minima Linux
+   para el runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de M-555 y
+   el futex de M-557. clock_gettime (228) REALTIME desde
+   el RTC CMOS a segundos desde 1970 con nsec 0
+   (resolucion 1 s declarada; RTC que no verifica -5) y
+   MONOTONIC/MONOTONIC_RAW/BOOTTIME desde ticks APIC con
+   resolucion de 1 ms declarada (sin temporizador -38,
+   no hora congelada); reloj desconocido -22 y destino
+   fuera de rango -14. nanosleep (35) valida plazo y
+   resto enteros (-14/-22), duerme de verdad con
+   sti/hlt hasta el tick que cubre el plazo, resto en
+   cero, tope 60 s declarado y sin senales todavia.
+   sched_yield (24) cuenta la cesion, espera al
+   siguiente tick y devuelve 0. getpid (39) y gettid
+   (186) iguales porque no hay hilos todavia, declarado.
+   RELOJ.ELF (init-reloj/reloj.c, -pie, 14328 bytes,
+   clusters 3200 a 3213) verifica en anillo 3 pid/tid,
+   cesion, monotonico que no retrocede, REALTIME del
+   RTC, casos malos con -errno exacto, sueno de 50 ms
+   medido con el propio monotonico y sale 96 por
+   exit_group, 19 llamadas, cs puerta 0x0043;
+   FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_RELOJ_OK, version 0x000C0040.
+   Suite: 126 derivados, 125 exigibles, 1 exento ath9k,
+   1004 ticks/s. Limites: resoluciones declaradas, sin
+   CLOCK_PROCESS_CPUTIME_ID, nanosleep sin senales,
+   arena mmap acotada tras la imagen, el runtime Go
+   todavia no corre por clone/hilos, un solo CPU de
+   usuario; sin WiFi real todavia. Evidencia
+   evidencia/prueba-qemu-m562-reloj-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

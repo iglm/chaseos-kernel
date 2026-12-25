@@ -2924,10 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003F (etapa 12, revision 57:
-//     M-557 futex minimo estilo Linux (202 WAIT/WAKE con
-//     despertar espurio legal declarado, sin hilos todavia),
-//     sobre el mmap anonimo de M-555, el TLS de M-552, la
+//   3 version: devuelve 0x000C0040 (etapa 12, revision 58:
+//     M-562 llamadas chicas de arranque estilo Linux
+//     (clock_gettime 228, nanosleep 35, sched_yield 24,
+//     getpid 39 y gettid 186), sobre el futex minimo de
+//     M-557, el mmap anonimo de M-555, el TLS de M-552, la
 //     entrada syscall de M-549 y la pila Linux de M-548).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
@@ -3349,7 +3350,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003F;
+const SYSCALL_VERSION: u64 = 0x000C_0040;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5158,6 +5159,9 @@ extern "C" {
 //   202 futex (M-557): WAIT/WAKE minimo (ver la seccion
 //     futex abajo), con despertar espurio legal declarado
 //     porque todavia no hay hilos ni cola de esperantes.
+//   228 clock_gettime, 35 nanosleep, 24 sched_yield,
+//     39 getpid y 186 gettid (M-562): llamadas chicas de
+//     arranque (ver la seccion reloj abajo).
 //   otro numero: -38 ENOSYS, sin tumbar el programa.
 // Mecanismo: MSR STAR (nucleo 0x08/0x10, usuario base 0x30
 // para que sysret entregue SS 0x3B y CS 0x43 del par nuevo
@@ -5622,6 +5626,126 @@ unsafe fn linux_futex(
     0
 }
 
+
+// ---------------- reloj y llamadas chicas Linux (M-562) ----------------
+// Sexta pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el
+// TLS de M-552, el mmap de M-555 y el futex de M-557: las
+// llamadas chicas que el runtime pide al arrancar y en su
+// planificador. Lo que se ofrece, sin fingir:
+//   228 clock_gettime(reloj, destino): CLOCK_REALTIME (0)
+//     desde el RTC CMOS convertido a segundos desde 1970,
+//     con nsec 0 porque el RTC resuelve 1 s (declarado; si
+//     el RTC no verifica devuelve -5 EIO, nunca una fecha
+//     inventada); CLOCK_MONOTONIC (1), MONOTONIC_RAW (4) y
+//     BOOTTIME (7) desde los ticks APIC a 1000 Hz, con
+//     resolucion de 1 ms declarada (nsec multiplo de 1e6);
+//     sin temporizador APIC el monotonico devuelve -38 en
+//     vez de una hora congelada. Reloj desconocido -22
+//     EINVAL (sin CLOCK_PROCESS_CPUTIME_ID ni familia
+//     todavia, declarado) y destino fuera del rango de
+//     usuario -14 EFAULT sin escribir un byte.
+//   35 nanosleep(plazo, resto): plazo validado entero (16
+//     bytes en rango, sec >= 0, 0 <= nsec < 1e9; fuera
+//     -14/-22) y resto, si viene, validado igual antes de
+//     dormir; duerme de verdad con sti/hlt hasta el tick
+//     que cubre el plazo (redondeo hacia arriba al
+//     milisegundo, como el dormir int 0x80) y deja el resto
+//     en cero. Acotado a 60 s por llamada (declarado: mas
+//     devuelve -22 sin dormir) y sin senales que lo
+//     interrumpan todavia, asi que nunca devuelve -4.
+//     Plazo cero vuelve de una sin necesitar temporizador;
+//     plazo vivo sin APIC devuelve -38, no un sueno fingido.
+//   24 sched_yield: cuenta la cesion en la ficha del
+//     proceso y espera al siguiente tick con hlt; devuelve
+//     0 como Linux. Sin otro programa listo en la puerta
+//     Linux todavia no hay cambio de contexto aqui
+//     (declarado: el cambio real vive en la llamada 9 de
+//     int 0x80 con el planificador).
+//   39 getpid y 186 gettid: el pid del proceso que llama;
+//     gettid devuelve el mismo numero porque todavia no hay
+//     hilos (un hilo por proceso, declarado hasta clone).
+fn dias_desde_civil(anio: i64, mes: i64, dia: i64) -> i64 {
+    // Algoritmo days_from_civil de Howard Hinnant: dias
+    // desde 1970-01-01 para una fecha gregoriana.
+    let a = if mes <= 2 { anio - 1 } else { anio };
+    let era = if a >= 0 { a } else { a - 399 } / 400;
+    let yoe = a - era * 400;
+    let mp = (mes + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + dia - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+unsafe fn linux_clock_gettime(reloj: u64, destino: u64) -> u64 {
+    if !matches!(reloj, 0 | 1 | 4 | 7) {
+        return (-22i64) as u64; // -EINVAL: reloj no ofrecido
+    }
+    if !user_buffer_ok(destino, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let (sec, nsec): (i64, i64) = if reloj == 0 {
+        match rtc_now() {
+            Some((anio, mes, dia, hora, min, seg)) => {
+                let dias = dias_desde_civil(
+                    anio as i64, mes as i64, dia as i64,
+                );
+                (
+                    dias * 86_400 + hora as i64 * 3600
+                        + min as i64 * 60 + seg as i64,
+                    0,
+                )
+            }
+            None => return (-5i64) as u64, // -EIO: RTC no verifica
+        }
+    } else {
+        if !APIC_OK.load(Ordering::Relaxed) {
+            return (-38i64) as u64; // sin temporizador, no se finge
+        }
+        let ticks = APIC_TICKS.load(Ordering::Relaxed);
+        ((ticks / 1000) as i64, ((ticks % 1000) * 1_000_000) as i64)
+    };
+    ptr::write_volatile(destino as *mut i64, sec);
+    ptr::write_volatile((destino + 8) as *mut i64, nsec);
+    0
+}
+
+unsafe fn linux_nanosleep(plazo: u64, resto: u64) -> u64 {
+    if !user_buffer_ok(plazo, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if resto != 0 && !user_buffer_ok(resto, 16) {
+        return (-14i64) as u64; // -EFAULT: resto validado antes
+    }
+    let sec = ptr::read_volatile(plazo as *const i64);
+    let nsec = ptr::read_volatile((plazo + 8) as *const i64);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) || sec > 60 {
+        return (-22i64) as u64; // -EINVAL (tope 60 s declarado)
+    }
+    let ms = sec as u64 * 1000 + (nsec as u64).div_ceil(1_000_000);
+    if ms == 0 {
+        if resto != 0 {
+            ptr::write_volatile(resto as *mut i64, 0);
+            ptr::write_volatile((resto + 8) as *mut i64, 0);
+        }
+        return 0;
+    }
+    if !APIC_OK.load(Ordering::Relaxed) {
+        return (-38i64) as u64; // sin temporizador, no se finge
+    }
+    let target = APIC_TICKS.load(Ordering::Relaxed) + ms;
+    asm!("sti", options(nomem, nostack));
+    while APIC_TICKS.load(Ordering::Relaxed) < target {
+        asm!("hlt", options(nomem, nostack));
+    }
+    asm!("cli", options(nomem, nostack));
+    if resto != 0 {
+        ptr::write_volatile(resto as *mut i64, 0);
+        ptr::write_volatile((resto + 8) as *mut i64, 0);
+    }
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -5689,6 +5813,44 @@ extern "C" fn chase_linux_syscall_handler(
             // con despertar espurio legal declarado (M-557).
             linux_futex(arg1, arg2, arg3, arg4)
         },
+        228 => unsafe {
+            // clock_gettime(reloj, destino): REALTIME del
+            // RTC y MONOTONIC de los ticks APIC (M-562).
+            linux_clock_gettime(arg1, arg2)
+        },
+        35 => unsafe {
+            // nanosleep(plazo, resto): duerme de verdad con
+            // hlt, acotado a 60 s declarado (M-562).
+            linux_nanosleep(arg1, arg2)
+        },
+        24 => {
+            // sched_yield: cuenta la cesion y espera al
+            // siguiente tick; 0 como Linux (M-562).
+            let pid = CURRENT_PID.load(Ordering::Relaxed);
+            if pid != 0 {
+                PROC_YIELDS[proc_slot(pid)]
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if APIC_OK.load(Ordering::Relaxed) {
+                let target =
+                    APIC_TICKS.load(Ordering::Relaxed) + 1;
+                unsafe {
+                    asm!("sti", options(nomem, nostack));
+                    while APIC_TICKS.load(Ordering::Relaxed)
+                        < target
+                    {
+                        asm!("hlt", options(nomem, nostack));
+                    }
+                    asm!("cli", options(nomem, nostack));
+                }
+            }
+            0
+        }
+        39 | 186 => {
+            // getpid / gettid: mismo numero mientras no
+            // haya hilos (declarado, M-562).
+            CURRENT_PID.load(Ordering::Relaxed)
+        }
         158 => {
             // arch_prctl(codigo, direccion): TLS por FS.
             match arg1 {
@@ -6766,7 +6928,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003f",
+    "cmp rax, 0x000c0040",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16078,6 +16240,15 @@ unsafe fn report_loader() {
     // misma semantica sobre una palabra en la arena mmap y
     // sale 95 por exit_group.
     let futex_elf = loader_run(b"FUTEX.ELF");
+    // M-562: RELOJ.ELF (init-reloj/reloj.c, -pie) verifica
+    // las llamadas chicas de arranque desde anillo 3:
+    // getpid/gettid iguales sin hilos, sched_yield 0,
+    // clock_gettime MONOTONIC de milisegundo que no
+    // retrocede y REALTIME del RTC, -EINVAL/-EFAULT
+    // exactos, nanosleep de 50 ms que duerme de verdad
+    // medido con el propio monotonico y sale 96 por
+    // exit_group.
+    let reloj_elf = loader_run(b"RELOJ.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16234,6 +16405,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_FUTEX_OK\n");
     } else {
         print("cargador: la verificacion futex Linux no paso, sin OK\n");
+    }
+    // M-562: el marcador reloj solo sale si RELOJ.ELF salio
+    // 96 (clock_gettime/nanosleep/sched_yield/getpid/gettid
+    // verificados en anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if reloj_elf == Ok(96) && alive_version == SYSCALL_VERSION {
+        print("cargador: reloj Linux clock_gettime/nanosleep/sched_yield/getpid/gettid verificado\n");
+        serial_write("CHASEOS_RUST_LINUX_RELOJ_OK\n");
+    } else {
+        print("cargador: la verificacion reloj Linux no paso, sin OK\n");
     }
 }
 

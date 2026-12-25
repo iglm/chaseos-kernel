@@ -2911,3 +2911,50 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   un solo CPU de usuario; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m557-futex-2026-12-25.log`.
+
+- **Llamadas chicas de arranque estilo Linux** (M-562,
+  marcador `CHASEOS_RUST_LINUX_RELOJ_OK`, versión de la
+  ventanilla `0x000C0040`): sexta pieza de la capa mínima
+  de llamadas Linux que el runtime Go espera, tras la pila
+  de M-548, la entrada `syscall` de M-549, el TLS de
+  M-552, el `mmap` anónimo de M-555 y el `futex` de M-557.
+  El kernel atiende `clock_gettime` (228)
+  `CLOCK_REALTIME` desde el RTC CMOS convertido a
+  segundos desde 1970 con `nsec` 0 (resolución de 1 s del
+  RTC, declarado; si el RTC no verifica devuelve -5 EIO,
+  nunca una fecha inventada) y `CLOCK_MONOTONIC`,
+  `CLOCK_MONOTONIC_RAW` y `CLOCK_BOOTTIME` desde los
+  ticks APIC a 1000 Hz con resolución de 1 ms declarada
+  (`nsec` múltiplo de 1e6; sin temporizador devuelve -38
+  en vez de una hora congelada); reloj desconocido -22
+  EINVAL y destino fuera del rango -14 EFAULT sin
+  escribir un byte. `nanosleep` (35) valida el plazo y el
+  resto enteros antes de dormir (-14/-22 exactos),
+  duerme de verdad con `sti`/`hlt` hasta el tick que
+  cubre el plazo y deja el resto en cero, acotado a 60 s
+  por llamada declarado y sin señales que lo interrumpan
+  todavía. `sched_yield` (24) cuenta la cesión en la
+  ficha del proceso, espera al siguiente tick y devuelve
+  0; `getpid` (39) y `gettid` (186) devuelven el mismo
+  pid porque todavía no hay hilos, declarado. La prueba
+  es `init-reloj/reloj.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: 14328 bytes,
+  clusters 3200 a 3213, código 2018, datos 352, entrada
+  4932; desde anillo 3 verifica pid/tid, cesión,
+  monotónico que no retrocede, tiempo real del RTC, los
+  casos malos con su -errno exacto, un `nanosleep` de
+  50 ms medido con el propio monotónico y sale 96 por
+  `exit_group` con 19 llamadas y cs puerta `0x0043`, con
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 126 marcadores derivados, 125
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1004 ticks/s. Límites honestos:
+  resoluciones de 1 ms y 1 s declaradas, sin
+  `CLOCK_PROCESS_CPUTIME_ID` ni familia, `nanosleep`
+  acotado a 60 s sin interrupción por señales, la arena
+  `mmap` sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta `clone`/hilos
+  de verdad; un solo CPU de usuario; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia `evidencia/prueba-qemu-m562-reloj-2026-12-25.log`.
