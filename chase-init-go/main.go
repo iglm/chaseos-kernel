@@ -10,6 +10,12 @@
 // 2 = arena del nucleo MiB, 3 = arena usada KiB, 4 = regiones
 // del mapa UEFI; otro selector devuelve -22), verificada desde
 // anillo 3 en QEMU con el marcador CHASEOS_RUST_INIT_SYSINFO_OK.
+// Contrato de reloj (M-491): encima del kernel propio la
+// llamada 15 reloj entrega fecha RTC AAAAMMDD (selector 0),
+// hora RTC HHMMSS en 24 horas (selector 1) y segundos desde
+// el arranque (selector 2); otro selector devuelve -22 y un
+// RTC fuera de rango devuelve -5 sin inventar fecha.
+// Verificada desde anillo 3 con CHASEOS_RUST_INIT_CLOCK_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

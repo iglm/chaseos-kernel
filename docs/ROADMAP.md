@@ -678,6 +678,31 @@ aplique, prueba en hardware real declarada como tal.
    ampliado) o la primera ventanilla que le falte
    (reloj/fecha legible); WiFi chip por chip sigue
    esperando hardware real.
+6ae. ✅ M-491 llamada 15 reloj para el init (2026-12-24):
+   selector 0 fecha RTC AAAAMMDD, 1 hora RTC HHMMSS en
+   24 horas segun CMOS, 2 segundos desde el arranque
+   (ticks APIC a 1000 Hz); otro selector `-22`, RTC fuera
+   de rango `-5` sin inventar fecha. Lectura consistente
+   `rtc_now` compartida con el comando `reloj` (doble
+   lectura coincidente, BCD/binario y 12/24 horas).
+   Version de la ventanilla `0x000C0018`. En QEMU: fecha
+   20261225, hora 31735, arranque 3 s, selector invalido
+   `-22`, verificado tambien desde anillo 3 antes de
+   salir 42; `chase-init-go` documenta el contrato.
+   Marcador `CHASEOS_RUST_INIT_CLOCK_OK`. Suite: 92
+   derivados, 91 exigibles, 1 exento ath9k, 1005 ticks/s,
+   EFI 616960 bytes. Limites: fecha y hora son dos
+   lecturas (a medianoche pueden diferir de dia), RTC de
+   solo lectura, sin zona horaria (UTC segun CMOS), el
+   binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m491-init-clock-2026-12-24.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado) o la siguiente ventanilla que le falte
+   (escritura de archivos o red para el init); WiFi chip
+   por chip sigue esperando hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

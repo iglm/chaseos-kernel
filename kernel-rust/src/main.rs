@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0017 (etapa 12, revision 23:
-//     M-489 con llamada 14 sistema para el init de Chase Go).
+//   3 version: devuelve 0x000C0018 (etapa 12, revision 24:
+//     M-491 con llamada 15 reloj para el init de Chase Go).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -2977,6 +2977,16 @@ unsafe fn idt_init() {
 //     modelo local o API segun el equipo (en el anfitrion de
 //     desarrollo hoy lee /proc/meminfo; encima de este
 //     kernel no hay /proc y la RAM la cuenta el nucleo).
+//  15 reloj (M-491): rdi = selector; 0 fecha RTC AAAAMMDD,
+//     1 hora RTC HHMMSS (24 horas, segun CMOS), 2 segundos
+//     desde el arranque (ticks APIC a 1000 Hz entre 1000);
+//     otro selector devuelve -22. Si el RTC entrega valores
+//     fuera de rango, fecha y hora devuelven -5: no se
+//     inventa una fecha. Es la ventanilla de reloj legible
+//     que el init necesita para fechar registros sin /proc
+//     ni reloj de anfitrion; fecha y hora son dos lecturas,
+//     asi que a medianoche pueden caer en dias distintos,
+//     limite declarado.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -2985,7 +2995,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0017;
+const SYSCALL_VERSION: u64 = 0x000C_0018;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3666,6 +3676,22 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         },
+        // 15 reloj (M-491): ver la ABI arriba. Solo lectura
+        // del RTC CMOS y de los ticks APIC; nada se ajusta.
+        15 => match arg1 {
+            0 | 1 => match unsafe { rtc_now() } {
+                Some((year, month, day, hour, min, sec)) => {
+                    if arg1 == 0 {
+                        year * 10_000 + month * 100 + day
+                    } else {
+                        hour * 10_000 + min * 100 + sec
+                    }
+                }
+                None => (-5i64) as u64,
+            },
+            2 => APIC_TICKS.load(Ordering::Relaxed) / 1000,
+            _ => (-22i64) as u64,
+        },
         _ => (-38i64) as u64,
     }
 }
@@ -3863,6 +3889,21 @@ unsafe fn report_syscall() {
     print(" selector invalido devolvio ");
     print_i64(sys_bad as i64);
     print(" (llamada 14, para el init de Chase Go)\n");
+    // M-491: llamada 15 reloj desde anillo 0; el programa
+    // de anillo 3 la verifica tambien antes de salir 42.
+    let clock_date = syscall(15, 0, 0);
+    let clock_time = syscall(15, 1, 0);
+    let clock_uptime = syscall(15, 2, 0);
+    let clock_bad = syscall(15, 99, 0);
+    print("syscall reloj fecha AAAAMMDD ");
+    print_u64(clock_date);
+    print(" hora HHMMSS ");
+    print_u64(clock_time);
+    print(" segundos desde arranque ");
+    print_u64(clock_uptime);
+    print(" selector invalido devolvio ");
+    print_i64(clock_bad as i64);
+    print(" (llamada 15, fecha/hora RTC y arranque)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -3897,7 +3938,11 @@ unsafe fn report_syscall() {
         && sys_arena_used < sys_arena * 1024
         && sys_regions > 0
         && sys_bad as i64 == -22
-        && after == before + 23
+        && (20200101..=20991231).contains(&clock_date)
+        && clock_time <= 235959
+        && clock_uptime < 86400
+        && clock_bad as i64 == -22
+        && after == before + 27
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -3958,7 +4003,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0017",
+    "cmp rax, 0x000c0018",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4175,6 +4220,34 @@ global_asm!(
     "cmp rax, [rcx + 4136]",
     "ja 3f",
     "mov rax, 14",
+    "mov rdi, 99",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    // M-491: llamada 15 reloj desde anillo 3, como la
+    // usara el init para fechar registros: fecha AAAAMMDD
+    // entre 20200101 y 20991231, hora HHMMSS no mayor que
+    // 235959 (un -5 del RTC seria enorme sin signo y no
+    // pasaria), segundos desde el arranque menores que un
+    // dia y selector inventado 99 en -22.
+    "mov rax, 15",
+    "xor rdi, rdi",
+    "int 0x80",
+    "cmp rax, 20200101",
+    "jb 3f",
+    "cmp rax, 20991231",
+    "ja 3f",
+    "mov rax, 15",
+    "mov rdi, 1",
+    "int 0x80",
+    "cmp rax, 235959",
+    "ja 3f",
+    "mov rax, 15",
+    "mov rdi, 2",
+    "int 0x80",
+    "cmp rax, 86400",
+    "jae 3f",
+    "mov rax, 15",
     "mov rdi, 99",
     "int 0x80",
     "cmp rax, -22",
@@ -5956,6 +6029,31 @@ unsafe fn report_user() {
     } else {
         print("usuario sistema: la llamada 14 no verifico, sin OK\n");
     }
+    // M-491: el programa normal solo salio 42 si la llamada
+    // 15 le entrego fecha y hora RTC en rango, segundos
+    // desde el arranque menores que un dia y -22 al selector
+    // inventado; aqui el nucleo relee los mismos selectores
+    // y exige el mismo rango antes de emitir el marcador.
+    let clock_date = syscall(15, 0, 0);
+    let clock_time = syscall(15, 1, 0);
+    let clock_uptime = syscall(15, 2, 0);
+    print("usuario reloj fecha AAAAMMDD ");
+    print_u64(clock_date);
+    print(" hora HHMMSS ");
+    print_u64(clock_time);
+    print(" segundos desde arranque ");
+    print_u64(clock_uptime);
+    print(" (llamada 15 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && (20200101..=20991231).contains(&clock_date)
+        && clock_time <= 235959
+        && clock_uptime < 86400
+        && syscall(15, 99, 0) as i64 == -22
+    {
+        serial_write("CHASEOS_RUST_INIT_CLOCK_OK\n");
+    } else {
+        print("usuario reloj: la llamada 15 no verifico, sin OK\n");
+    }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
     // Etapa 12m (M-431): preempcion por tick sin ceder.
@@ -7425,33 +7523,65 @@ unsafe fn print_2digits(v: u64) {
     print_u64(v);
 }
 
-unsafe fn report_rtc() {
-    // M5: espera acotada de fin de actualizacion (bit 7 de 0x0A)
-    // y lectura del registro 0x0B: bit 2 = binario (1) o BCD (0),
-    // bit 1 = 24 horas (1) o 12 horas con PM en el bit 7 (0).
-    let mut spins: u64 = 0;
-    while cmos_read(0x0A) & 0x80 != 0 && spins < 10_000_000 {
-        spins += 1;
-    }
-    let status_b = cmos_read(0x0B);
-    let binary = status_b & 0x04 != 0;
-    let hour24 = status_b & 0x02 != 0;
-    let conv = |v: u8| if binary { v as u64 } else { bcd(v) };
-    let sec = conv(cmos_read(0x00));
-    let min = conv(cmos_read(0x02));
-    let hour_raw = cmos_read(0x04);
-    let pm = !hour24 && hour_raw & 0x80 != 0;
-    let mut hour = conv(hour_raw & 0x7F);
-    if !hour24 {
-        if pm && hour < 12 {
-            hour += 12;
-        } else if !pm && hour == 12 {
-            hour = 0;
+// Lectura consistente del RTC CMOS (M-491): espera acotada
+// de fin de actualizacion (bit 7 de 0x0A), registro 0x0B
+// bit 2 = binario (1) o BCD (0), bit 1 = 24 horas (1) o
+// 12 horas con PM en el bit 7 (0). Se lee dos veces y solo
+// se acepta si ambas lecturas coinciden, para no entregar
+// una fecha a medio cambiar de segundo; valores fuera de
+// rango devuelven None y quien llama declara el fallo.
+unsafe fn rtc_now() -> Option<(u64, u64, u64, u64, u64, u64)> {
+    let read_once = || {
+        let mut spins: u64 = 0;
+        while cmos_read(0x0A) & 0x80 != 0 && spins < 10_000_000 {
+            spins += 1;
         }
+        let status_b = cmos_read(0x0B);
+        let binary = status_b & 0x04 != 0;
+        let hour24 = status_b & 0x02 != 0;
+        let conv = |v: u8| if binary { v as u64 } else { bcd(v) };
+        let sec = conv(cmos_read(0x00));
+        let min = conv(cmos_read(0x02));
+        let hour_raw = cmos_read(0x04);
+        let pm = !hour24 && hour_raw & 0x80 != 0;
+        let mut hour = conv(hour_raw & 0x7F);
+        if !hour24 {
+            if pm && hour < 12 {
+                hour += 12;
+            } else if !pm && hour == 12 {
+                hour = 0;
+            }
+        }
+        let day = conv(cmos_read(0x07));
+        let month = conv(cmos_read(0x08));
+        let year = 2000 + conv(cmos_read(0x09));
+        (year, month, day, hour, min, sec)
+    };
+    let first = read_once();
+    let second = read_once();
+    let (year, month, day, hour, min, sec) = if first == second {
+        first
+    } else {
+        read_once()
+    };
+    if (2000..=2099).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && min < 60
+        && sec < 60
+    {
+        Some((year, month, day, hour, min, sec))
+    } else {
+        None
     }
-    let day = conv(cmos_read(0x07));
-    let month = conv(cmos_read(0x08));
-    let year = 2000 + conv(cmos_read(0x09));
+}
+
+unsafe fn report_rtc() {
+    let Some((year, month, day, hour, min, sec)) = rtc_now() else {
+        print("reloj RTC: lectura fuera de rango, sin OK\n");
+        return;
+    };
     print("reloj RTC: ");
     print_u64(year);
     print("-");

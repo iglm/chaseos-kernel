@@ -1690,3 +1690,36 @@ Documentos: `docs/FILOSOFIA.md` (la filosofía canónica),
 aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
 `docs/DISENO-HIBRIDO.md`, `docs/COSECHA-GITHUB.md` y
 `docs/ANDROID-KOTLIN.md`.
+- **Llamada 15 reloj para el init** (M-491, marcador
+  `CHASEOS_RUST_INIT_CLOCK_OK`, versión de la ventanilla
+  `0x000C0018`): la primera ventanilla que le faltaba al
+  init reducido era reloj y fecha legibles para fechar
+  registros sin `/proc` ni reloj de anfitrión. La llamada
+  15 entrega por selector la fecha RTC en formato AAAAMMDD
+  (0), la hora RTC en formato HHMMSS de 24 horas según el
+  CMOS (1) y los segundos desde el arranque contados con
+  los ticks APIC a 1000 Hz (2); otro selector devuelve
+  `-22` y un RTC con valores fuera de rango devuelve `-5`
+  sin inventar una fecha. La lectura del RTC ahora es una
+  sola función consistente (`rtc_now`) compartida con el
+  comando `reloj`: espera el fin de actualización, respeta
+  BCD/binario y 12/24 horas, lee dos veces y solo acepta
+  lecturas coincidentes para no entregar una fecha a medio
+  cambiar de segundo. En QEMU: `syscall reloj fecha
+  AAAAMMDD 20261225 hora HHMMSS 31735 segundos desde
+  arranque 3 selector invalido devolvio -22`, y el
+  programa de anillo 3 verificó fecha entre 20200101 y
+  20991231, hora no mayor que 235959, arranque menor que
+  un día y selector 99 en `-22` antes de salir 42 (la
+  fecha es UTC según el CMOS de QEMU; en Bogotá todavía
+  era 2026-12-24 en la noche). `chase-init-go` documenta
+  el contrato. Suite: 92 marcadores derivados, 91
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1005 ticks/s, EFI 616960 bytes.
+  Límites honestos: fecha y hora son dos lecturas y a
+  medianoche pueden caer en días distintos, el RTC se lee
+  pero no se ajusta, sin zona horaria todavía (UTC según
+  CMOS), el binario Go todavía no corre encima (sin ELF
+  ni relocalización), sin hubs, sin WiFi real todavía.
+  Evidencia
+  `evidencia/prueba-qemu-m491-init-clock-2026-12-24.log`.
