@@ -2912,10 +2912,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C003A (etapa 12, revision 52:
-//     M-547 cargador con la forma del binario Go PIE
-//     (PT_INTERP sin DT_NEEDED, DT_HASH, hasta 8192
-//     relocalizaciones RELATIVE), sobre la ventana de casi
+//   3 version: devuelve 0x000C003B (etapa 12, revision 53:
+//     M-548 pila de entrada estilo Linux para ELF cargados
+//     (argc/argv/envp/auxv en la pila de usuario), sobre la
+//     forma del binario Go PIE de M-547 y la ventana de casi
 //     2 MiB de M-538).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
@@ -3337,7 +3337,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_003A;
+const SYSCALL_VERSION: u64 = 0x000C_003B;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5986,7 +5986,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c003a",
+    "cmp rax, 0x000c003b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -14139,6 +14139,12 @@ struct LoaderHeader {
     // es ET_DYN. En CHX1 y ET_EXEC quedan 0/falso.
     elf_reloc_count: usize,
     elf_es_dyn: bool,
+    // M-548: desplazamiento en la ventana de los program
+    // headers ya mapeados (para AT_PHDR de la pila Linux) y
+    // su numero; usize::MAX/0 si no quedan dentro de la
+    // imagen mapeada y entonces AT_PHDR no se entrega.
+    elf_phdr_off: usize,
+    elf_phnum: usize,
     elf_page_kinds: [u8; USER_WINDOW_PAGES],
     elf_total_pages: usize,
 }
@@ -14413,6 +14419,8 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
         elf_copy_count: 0,
         elf_reloc_count: 0,
         elf_es_dyn: false,
+        elf_phdr_off: usize::MAX,
+        elf_phnum: 0,
         elf_page_kinds: [0; USER_WINDOW_PAGES],
         elf_total_pages: 0,
     })
@@ -14503,6 +14511,9 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     // M-534: PT_DYNAMIC unico del ET_DYN estatico
     // (offset, vaddr, filesz); se valida tras los PT_LOAD.
     let mut dynamic: Option<(u64, u64, u64)> = None;
+    // M-548: vaddr declarada por PT_PHDR si viene (la forma
+    // PIE la trae); sirve para AT_PHDR en la pila Linux.
+    let mut phdr_vaddr: Option<u64> = None;
     for i in 0..phnum {
         let off = (phoff + i * 56) as usize;
         let p_type = loader_u32(off);
@@ -14547,6 +14558,15 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             if e_type != 3 {
                 return Err("PT_INTERP en ELF que no es ET_DYN");
             }
+            continue;
+        }
+        if p_type == 6 {
+            // PT_PHDR (M-547 metadato, M-548 uso): solo
+            // describe donde viven los program headers; se
+            // anota su vaddr y mas abajo se exige que caiga
+            // dentro de la imagen mapeada para entregar
+            // AT_PHDR. No pide nada al cargador.
+            phdr_vaddr = Some(loader_u64(off + 16));
             continue;
         }
         if p_type != 1 {
@@ -14824,6 +14844,27 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             }
         }
     }
+    // M-548: donde quedan los program headers dentro de la
+    // ventana, para AT_PHDR. Manda PT_PHDR si su vaddr cae
+    // en la imagen; si no viene, se busca el PT_LOAD cuyo
+    // archivo contiene la tabla entera. Si ninguno, queda
+    // usize::MAX y la pila Linux omite AT_PHDR sin fingir.
+    let phdr_bytes = phnum * 56;
+    let elf_phdr_off = match phdr_vaddr {
+        Some(v) if v >= image_base && v + phdr_bytes <= max_end => {
+            (v - image_base) as usize
+        }
+        _ => loads
+            .iter()
+            .find_map(|&(off, vaddr, filesz, _, _)| {
+                if phoff >= off && phoff + phdr_bytes <= off + filesz {
+                    Some((vaddr - image_base + (phoff - off)) as usize)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(usize::MAX),
+    };
     Ok(LoaderHeader {
         entry: (entry - image_base) as usize,
         code_off: 0,
@@ -14837,9 +14878,122 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
         elf_copy_count: load_count,
         elf_reloc_count: reloc_count,
         elf_es_dyn: e_type == 3,
+        elf_phdr_off,
+        elf_phnum: phnum as usize,
         elf_page_kinds: page_kinds,
         elf_total_pages: total_pages,
     })
+}
+
+
+// M-548: pila de entrada estilo Linux para un ELF cargado,
+// primera pieza de la capa minima que el runtime Go espera
+// al arrancar. En la pagina de pila del programa (la ultima
+// de su ventana, RW+NX) se construye la forma que Linux
+// entrega en rsp: argc, argv[] terminado en NULL, envp[]
+// terminado en NULL y auxv[] terminado en AT_NULL, con las
+// cadenas y los 16 bytes de AT_RANDOM por encima y rsp
+// alineado a 16 como manda la ABI x86-64 de Linux. argv[0]
+// es el nombre 8.3 cargado y argv[1], si lo hay, el resto de
+// argumentos tal cual (la llamada 13 sigue entregando lo
+// mismo: no se rompe la ABI int 0x80). envp trae una sola
+// variable declarada, CHASEOS=1. auxv entrega AT_PHDR (solo
+// si los program headers quedaron mapeados en la imagen),
+// AT_PHENT 56, AT_PHNUM, AT_PAGESZ 4096, AT_ENTRY con la
+// direccion real de entrada y AT_RANDOM del servicio de
+// entropia del kernel. Los CHX1 no reciben esta pila: su
+// entrada sigue siendo la de siempre. Devuelve el rsp nuevo.
+unsafe fn loader_linux_stack(
+    page: u64,
+    header: &LoaderHeader,
+    nombre: &[u8],
+    args: &[u8],
+    stack_top: u64,
+) -> u64 {
+    let env: &[u8] = b"CHASEOS=1";
+    let argc: u64 = if args.is_empty() { 1 } else { 2 };
+    // Cadenas y azar pegados al techo de la pagina de pila.
+    let mut cursor = stack_top;
+    let mut poner_cadena = |bytes: &[u8]| -> u64 {
+        cursor -= (bytes.len() + 1) as u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            ptr::write_volatile((cursor as *mut u8).add(i), b);
+        }
+        ptr::write_volatile((cursor as *mut u8).add(bytes.len()), 0);
+        cursor
+    };
+    let env_ptr = poner_cadena(env);
+    let args_ptr = if args.is_empty() { 0 } else { poner_cadena(args) };
+    let nombre_ptr = poner_cadena(nombre);
+    cursor -= 16;
+    let random_ptr = cursor;
+    // AT_RANDOM de verdad del servicio de entropia; si una
+    // entrega saliera toda en cero se repite, no se finge.
+    for _ in 0..4 {
+        rng_fill(random_ptr as *mut u8, 16);
+        let mut no_cero = 0u8;
+        for i in 0..16usize {
+            no_cero |= ptr::read_volatile((random_ptr as *const u8).add(i));
+        }
+        if no_cero != 0 {
+            break;
+        }
+    }
+    // auxv: pares (tipo, valor) terminados en AT_NULL.
+    let mut auxv = [(0u64, 0u64); 8];
+    let mut aux_count = 0usize;
+    if header.elf_phdr_off != usize::MAX {
+        auxv[aux_count] = (3, page + header.elf_phdr_off as u64); // AT_PHDR
+        aux_count += 1;
+    }
+    auxv[aux_count] = (4, 56); // AT_PHENT
+    aux_count += 1;
+    auxv[aux_count] = (5, header.elf_phnum as u64); // AT_PHNUM
+    aux_count += 1;
+    auxv[aux_count] = (6, 4096); // AT_PAGESZ
+    aux_count += 1;
+    auxv[aux_count] = (9, page + header.entry as u64); // AT_ENTRY
+    aux_count += 1;
+    auxv[aux_count] = (25, random_ptr); // AT_RANDOM
+    aux_count += 1;
+    auxv[aux_count] = (0, 0); // AT_NULL
+    aux_count += 1;
+    // Palabras: argc + argv + NULL + envp + NULL + auxv.
+    let palabras = 1 + argc as usize + 1 + 1 + 1 + aux_count * 2;
+    let rsp = (cursor - (palabras * 8) as u64) & !15;
+    let mut w = rsp as *mut u64;
+    let mut poner = |valor: u64| {
+        ptr::write_volatile(w, valor);
+        w = w.add(1);
+    };
+    poner(argc);
+    poner(nombre_ptr);
+    if argc == 2 {
+        poner(args_ptr);
+    }
+    poner(0);
+    poner(env_ptr);
+    poner(0);
+    for &(tipo, valor) in &auxv[..aux_count] {
+        poner(tipo);
+        poner(valor);
+    }
+    print("cargador: ");
+    print(core::str::from_utf8_unchecked(nombre));
+    print(" pila Linux argc ");
+    print_u64(argc);
+    print(" argv/envp/auxv rsp ");
+    print_hex(rsp, 16);
+    print(" AT_PHDR ");
+    if header.elf_phdr_off != usize::MAX {
+        print_hex(page + header.elf_phdr_off as u64, 16);
+    } else {
+        print("omitido");
+    }
+    print(" AT_ENTRY ");
+    print_hex(page + header.entry as u64, 16);
+    print("\n");
+    rsp
 }
 
 // Carga y ejecuta un CHX1 o ELF64 de la raiz FAT en anillo 3. En
@@ -14979,6 +15133,14 @@ unsafe fn loader_run(arg: &[u8]) -> Result<u64, &'static str> {
         print(core::str::from_utf8_unchecked(args));
     }
     print(" (llamada 13)\n");
+    // M-548: el ELF entra con pila estilo Linux (argc/argv/
+    // envp/auxv) construida en su pagina de pila; el CHX1
+    // entra con el techo de pila de siempre, intacto.
+    let stack_top = if header.es_elf {
+        loader_linux_stack(page, &header, nombre, args, stack_top)
+    } else {
+        stack_top
+    };
     let before = SYSCALL_COUNT.load(Ordering::Relaxed);
     let pid = proc_register();
     print("cargador: proceso pid ");
@@ -15086,6 +15248,15 @@ unsafe fn report_loader() {
     // viejo de 64. Solo sale 90 si los 6000 punteros quedaron
     // relocalizados contra la direccion real de carga.
     let gopie = loader_run(b"GOPIE.ELF");
+    // M-548: AUXV.ELF (init-auxv/auxv.c, -pie) entra por un
+    // _start desnudo que captura rsp tal cual y solo sale 91
+    // si la pila Linux que construyo el cargador verifica
+    // entera en anillo 3: argc 2, argv AUXV.ELF/chase-init,
+    // envp CHASEOS=1 y auxv coherente con su propia imagen
+    // (AT_PHDR describe los PT_LOAD que contienen la
+    // entrada, AT_PAGESZ 4096, AT_ENTRY su _start real y
+    // AT_RANDOM 16 bytes no cero en la pagina de pila).
+    let auxv = loader_run(b"AUXV.ELF chase-init");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15191,6 +15362,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_GO_PIE_OK\n");
     } else {
         print("cargador: la verificacion forma Go PIE no paso, sin OK\n");
+    }
+    // M-548: el marcador de pila Linux solo sale si AUXV.ELF
+    // salio 91 (pila argc/argv/envp/auxv verificada en
+    // anillo 3 contra su propia imagen) y el nucleo sigue
+    // vivo en la version nueva.
+    if auxv == Ok(91) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_AUXV_OK\n");
+    } else {
+        print("cargador: la verificacion de pila Linux auxv no paso, sin OK\n");
     }
 }
 

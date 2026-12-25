@@ -291,7 +291,7 @@
 // imagen conserva la distribucion relativa de sus
 // segmentos: el programa se direcciona con rip (-fpie),
 // sin enlazado dinamico todavia, y la version de la
-// ventanilla es 0x000C003A.
+// ventanilla es 0x000C003B.
 // Probado en QEMU con AMPLIO.CHX (salida 83,
 // CHASEOS_RUST_LOADER_MULTIPAGE_OK), PROGELF.ELF (salida
 // 84, CHASEOS_RUST_LOADER_ELF_OK), INITELF.ELF compilado
@@ -302,12 +302,17 @@
 // MEGA.CHX (salida 88), GIGA.CHX codigo/datos de 700000
 // bytes (salida 89, CHASEOS_RUST_LOADER_2MIB_OK) y
 // GOPIE.ELF forma Go PIE con 6000 RELATIVE (salida 90,
-// CHASEOS_RUST_LOADER_GO_PIE_OK).
+// CHASEOS_RUST_LOADER_GO_PIE_OK) y AUXV.ELF verificando en
+// anillo 3 la pila de entrada estilo Linux (argc/argv/
+// envp/auxv con AT_PHDR/AT_PHENT/AT_PHNUM/AT_PAGESZ/
+// AT_ENTRY/AT_RANDOM, salida 91,
+// CHASEOS_RUST_LOADER_AUXV_OK, M-548).
 // El binario Go todavia no corre encima: su imagen
 // completa (~1,76 MiB) ya cabe en la ventana y su forma
 // ELF ya carga, pero su runtime pide llamadas Linux
-// (syscall, mmap, futex, TLS, auxv) que el kernel aun no
-// ofrece; falta esa capa o un Go reducido contra la ABI
+// (syscall, mmap, futex, TLS) que el kernel aun no ofrece
+// (la pila con auxv ya llego en M-548); falta esa capa o
+// un Go reducido contra la ABI
 // int 0x80.
 package main
 

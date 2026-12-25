@@ -2687,3 +2687,37 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m547-forma-go-pie-2026-12-25.log`.
+
+- **Pila de entrada estilo Linux para ELF cargados** (M-548,
+  marcador `CHASEOS_RUST_LOADER_AUXV_OK`, versión de la
+  ventanilla `0x000C003B`): primera pieza de la capa mínima
+  de llamadas Linux que el runtime Go espera al arrancar.
+  Para todo ELF cargado (el CHX1 entra como siempre), el
+  cargador construye en la página de pila del programa la
+  forma que Linux entrega en `rsp`: `argc`, `argv[]` con
+  NULL (nombre 8.3 y, si lo hay, el resto de argumentos tal
+  cual; la llamada 13 sigue entregando lo mismo), `envp[]`
+  con NULL y una variable declarada `CHASEOS=1`, y `auxv[]`
+  terminado en `AT_NULL` con `AT_PHDR` (solo si los program
+  headers quedaron mapeados en la imagen; en el ELF
+  artesanal de M-528 se omite sin fingir), `AT_PHENT` 56,
+  `AT_PHNUM`, `AT_PAGESZ` 4096, `AT_ENTRY` con la dirección
+  real de entrada y `AT_RANDOM` con 16 bytes del servicio
+  de entropía del kernel, con `rsp` alineado a 16. La
+  prueba es `init-auxv/auxv.c` compilado en cada corrida
+  con `cc -nostdlib -pie --hash-style=sysv`: 13888 bytes,
+  clusters 2700 a 2713, entra por un `_start` desnudo que
+  captura `rsp` tal cual y verifica en anillo 3 argc 2,
+  argv `AUXV.ELF`/`chase-init`, envp y que el auxv describe
+  su propia imagen (el `PT_PHDR` fija el sesgo de carga y un
+  `PT_LOAD` RX contiene la entrada), y salió 91, con
+  INITELF/INITPIE/GOPIE intactos saliendo 85/86/90 con la
+  pila nueva. Suite: 121 marcadores derivados, 120
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 990 ticks/s, EFI 674816 bytes. Límites
+  honestos: la pila de entrada ya es la de Linux, pero el
+  runtime Go todavía no corre encima porque pide
+  `syscall`/`mmap`/`futex`/TLS que el kernel aún no ofrece;
+  sin WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m548-pila-linux-auxv-2026-12-25.log`.

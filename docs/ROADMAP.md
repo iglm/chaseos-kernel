@@ -1545,6 +1545,31 @@ aplique, prueba en hardware real declarada como tal.
    runtime Go (o Go reducido contra int 0x80); WiFi chip
    por chip sigue esperando hardware real.
 
+6bi. ✅ M-548 pila de entrada estilo Linux para ELF
+   cargados (2026-12-25): primera pieza de la capa minima
+   Linux para el runtime Go. El cargador construye en la
+   pagina de pila de todo ELF (CHX1 intacto) argc, argv[]
+   con NULL (nombre 8.3 y argumentos tal cual, llamada 13
+   intacta), envp[] con CHASEOS=1 y auxv[] con AT_PHDR
+   (omitido sin fingir si los program headers no quedaron
+   mapeados), AT_PHENT 56, AT_PHNUM, AT_PAGESZ 4096,
+   AT_ENTRY real, AT_RANDOM 16 bytes de la entropia del
+   kernel y AT_NULL, rsp alineado a 16. AUXV.ELF
+   (init-auxv/auxv.c, -pie, 13888 bytes, clusters 2700 a
+   2713, _start desnudo capturando rsp) lo verifica en
+   anillo 3 contra su propia imagen y salio 91;
+   INITELF/INITPIE/GOPIE intactos 85/86/90. Marcador
+   CHASEOS_RUST_LOADER_AUXV_OK, version 0x000C003B. Suite:
+   121 derivados, 120 exigibles, 1 exento ath9k, 990
+   ticks/s, EFI 674816 bytes. Limites: pila Linux lista;
+   el runtime Go aun pide syscall/mmap/futex/TLS sin
+   ofrecer; sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m548-pila-linux-auxv-2026-12-25.log`.
+   Siguiente paso: entrada syscall (MSR STAR/LSTAR/SFMASK
+   con write/exit_group) o mmap sobre la ventana, una
+   pieza verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
