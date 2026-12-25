@@ -2912,7 +2912,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0036 (etapa 12, revision 48:
+//   3 version: devuelve 0x000C0037 (etapa 12, revision 49:
 //     M-534 con cargador ELF64 ET_DYN estatico y
 //     relocalizaciones R_X86_64_RELATIVE validadas, sobre
 //     el ELF de herramienta real de M-533).
@@ -3336,7 +3336,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0036;
+const SYSCALL_VERSION: u64 = 0x000C_0037;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5934,9 +5934,13 @@ unsafe fn report_syscall() {
 // se reservan 12288 bytes alineados a 4096 y la base util se
 // alinea a 8192 en tiempo de ejecucion, dentro del reserva.
 
+// M-535: ventana de usuario de 32 paginas (128 KiB). La
+// reserva lleva 8192 bytes extra para alinear la base util a
+// 8192 en ejecucion sin salirse, como desde M-421.
+const USER_WINDOW_PAGES: usize = 32;
 #[repr(C, align(4096))]
-struct UserPages([u8; 131072]);
-static mut USER_PAGES: UserPages = UserPages([0; 131072]);
+struct UserPages([u8; 139264]);
+static mut USER_PAGES: UserPages = UserPages([0; 139264]);
 static mut USER_PT: PageTable = EMPTY_TABLE;
 
 // Estado del lanzador, leido por el stub de int 0x80 en la
@@ -5962,7 +5966,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0036",
+    "cmp rax, 0x000c0037",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -7255,13 +7259,15 @@ unsafe fn prepare_user_pages_inner(
     data_copy_len: usize,
     data_len: usize,
 ) -> Option<(u64, bool, bool, bool, u64)> {
-    // M-526: multipagina. Codigo 1..=32768 bytes (hasta 8
-    // paginas RX) y datos 0..=32256 (hasta 8 paginas RW+NX),
-    // con un maximo de 16 paginas de usuario en total y 512
-    // bytes de pila garantizados tras los datos: un programa
-    // compilado reducido ya no muere en la pagina unica de
-    // 4 KiB, aunque el binario Go completo todavia no cabe.
-    if code.is_null() || code_len == 0 || code_len > 32768 || data_len > 32256
+    // M-526 multipagina, techos doblados en M-535: codigo
+    // 1..=65536 bytes (hasta 16 paginas RX) y datos
+    // 0..=65024 (hasta 16 paginas RW+NX), con un maximo de
+    // 32 paginas de usuario en total y 512 bytes de pila
+    // garantizados tras los datos. El binario Go completo
+    // (1355928 bytes medidos el 2026-12-25) todavia no cabe:
+    // el siguiente salto es una ventana de MiB con mapas por
+    // proceso, no otro doblado a ciegas.
+    if code.is_null() || code_len == 0 || code_len > 65536 || data_len > 65024
         || code_copy_len > code_len || data_copy_len > data_len
     {
         return None;
@@ -7272,10 +7278,10 @@ unsafe fn prepare_user_pages_inner(
     let code_pages = code_len.div_ceil(4096);
     let data_pages = (data_len + 512).div_ceil(4096).max(1);
     let total_pages = code_pages + data_pages;
-    if total_pages > 16 {
+    if total_pages > USER_WINDOW_PAGES {
         return None;
     }
-    let mut page_kinds = [0u8; 16];
+    let mut page_kinds = [0u8; USER_WINDOW_PAGES];
     for kind in page_kinds.iter_mut().take(code_pages) {
         *kind = 1; // RX
     }
@@ -7291,7 +7297,7 @@ unsafe fn prepare_user_pages_inner(
 
 // M-533: plan generico de paginas de usuario. Cada copia es
 // (fuente, desplazamiento destino en la ventana, bytes) y
-// cada pagina de la ventana de 16 declara su clase: 0
+// cada pagina de la ventana de 32 declara su clase: 0
 // supervisor, 1 RX de usuario, 2 RW+NX de usuario. Lo usan
 // el camino codigo/datos de siempre y el cargador ELF64 de
 // herramienta real, que conserva la distribucion relativa
@@ -7301,10 +7307,10 @@ unsafe fn prepare_user_pages_inner(
 unsafe fn prepare_user_pages_plan(
     copies: &[(*const u8, usize, usize)],
     relocs: &[(usize, usize)],
-    page_kinds: &[u8; 16],
+    page_kinds: &[u8; USER_WINDOW_PAGES],
     total_pages: usize,
 ) -> Option<(u64, bool, bool, bool, u64)> {
-    if total_pages == 0 || total_pages > 16 {
+    if total_pages == 0 || total_pages > USER_WINDOW_PAGES {
         return None;
     }
     for &(src, dest, len) in copies {
@@ -7335,11 +7341,11 @@ unsafe fn prepare_user_pages_plan(
     if !PAGING_OK.load(Ordering::Relaxed) {
         return None;
     }
-    // Base util alineada a 8192 dentro de la reserva: las 16
+    // Base util alineada a 8192 dentro de la reserva: las 32
     // paginas caen siempre en la misma pagina de 2 MiB.
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 16 * 4096 > raw + 131072 || page >= 512 * GIB {
+    if page + (USER_WINDOW_PAGES as u64) * 4096 > raw + 139264 || page >= 512 * GIB {
         return None;
     }
     if !enable_nxe() {
@@ -7355,7 +7361,7 @@ unsafe fn prepare_user_pages_plan(
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
     let code_index = ((page >> 12) & 0x1FF) as usize;
-    if code_index + 16 >= 512 {
+    if code_index + USER_WINDOW_PAGES >= 512 {
         return None; // la ventana y su vecina no caben en la tabla
     }
     if pde & PTE_HUGE != 0 {
@@ -7378,7 +7384,7 @@ unsafe fn prepare_user_pages_plan(
     // solo para la copia, se tira la TLB y al final quedan los
     // permisos W^X definitivos, tambien con TLB tirada.
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    for i in 0..16usize {
+    for i in 0..USER_WINDOW_PAGES {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
@@ -7408,9 +7414,9 @@ unsafe fn prepare_user_pages_plan(
         );
     }
     // Permisos finales W^X por clase de pagina; el resto de
-    // la ventana de 16 vuelve a supervisor: nadie hereda
+    // la ventana de 32 vuelve a supervisor: nadie hereda
     // paginas ajenas de un programa anterior.
-    for i in 0..16usize {
+    for i in 0..USER_WINDOW_PAGES {
         let flags = match page_kinds[i] {
             1 => PTE_PRESENT | PTE_USER | cache_flags,
             2 => PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | cache_flags,
@@ -7422,14 +7428,14 @@ unsafe fn prepare_user_pages_plan(
         );
     }
     asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-    for i in 0..16u64 {
+    for i in 0..(USER_WINDOW_PAGES as u64) {
         asm!("invlpg [{}]", in(reg) page + i * 4096, options(nostack));
     }
     // Verificacion releyendo cada hoja de la ventana y la
     // vecina inmediata, que debe seguir de supervisor.
     let mut leaves_user = true;
     let mut wx_ok = true;
-    for i in 0..16usize {
+    for i in 0..USER_WINDOW_PAGES {
         let leaf = ptr::read_volatile(pte(pt, code_index + i));
         match page_kinds[i] {
             1 => {
@@ -7484,8 +7490,8 @@ unsafe fn prepare_user_pages(kind: u64) -> Option<(u64, bool, bool, bool, u64)> 
     let len = (end - start) as usize;
     // El programa incrustado sigue cabiendo en una pagina de
     // codigo; si un dia crece, prepare_user_pages_from ya
-    // acepta hasta 32768 bytes en varias paginas (M-526).
-    if len == 0 || len > 32768 {
+    // acepta hasta 65536 bytes en varias paginas (M-535).
+    if len == 0 || len > 65536 {
         return None;
     }
     prepare_user_pages_from(start as *const u8, len, ptr::null(), 0)
@@ -7508,7 +7514,7 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     }
     let raw = ptr::addr_of!(USER_PAGES) as u64;
     let page = (raw + 0x1FFF) & !0x1FFF;
-    if page + 53248 > raw + 131072 || page >= 512 * GIB || !enable_nxe() {
+    if page + 53248 > raw + 139264 || page >= 512 * GIB || !enable_nxe() {
         return None;
     }
     let pdpt = ptr::addr_of_mut!(PDPT);
@@ -7521,18 +7527,18 @@ unsafe fn prepare_sched_pages(mode: u64) -> Option<u64> {
     let pde = ptr::read_volatile(pte(pd, pde_index));
     let pt = ptr::addr_of_mut!(USER_PT);
     let code_index = ((page >> 12) & 0x1FF) as usize;
-    if code_index + 12 >= 512 {
-        return None; // las 13 hojas no caben en esta tabla
+    if code_index + USER_WINDOW_PAGES >= 512 {
+        return None; // la ventana entera no cabe en esta tabla
     }
     if pde & !0xFFF != pt as u64 {
         return None; // prepare_user_pages ya partio la pagina
     }
     let cache_flags = pde & (PTE_PCD | PTE_PWT);
-    // 13 hojas del planificador y cierre de las 3 restantes de
-    // la ventana de 16: un programa amplio del cargador
-    // (M-526) pudo dejarlas USER y ningun proceso de la ronda
-    // debe heredar ese alias identidad a datos ajenos.
-    for i in 0..16usize {
+    // 13 hojas del planificador y cierre de las restantes de
+    // la ventana de 32 (M-535): un programa amplio del
+    // cargador pudo dejarlas USER y ningun proceso de la
+    // ronda debe heredar ese alias identidad a datos ajenos.
+    for i in 0..USER_WINDOW_PAGES {
         ptr::write_volatile(
             pte(pt, code_index + i),
             page + (i as u64) * 4096 | PTE_PRESENT | PTE_WRITABLE | cache_flags,
@@ -14007,15 +14013,16 @@ unsafe fn report_fat_write() {
 //   desplazamiento 4:  version u32, hoy solo 1
 //   desplazamiento 8:  tamano de cabecera u32, hoy solo 32
 //   desplazamiento 12: entrada u32, desplazamiento dentro del codigo
-//   desplazamiento 16: tamano de codigo u32, de 1 a 32768 bytes
-//   desplazamiento 20: tamano de datos u32, de 0 a 32256 bytes
+//   desplazamiento 16: tamano de codigo u32, de 1 a 65536 bytes
+//   desplazamiento 20: tamano de datos u32, de 0 a 65024 bytes
 //   desplazamiento 24: reservado u32, debe ser 0
 //   desplazamiento 28: reservado u32, debe ser 0
 // Tras la cabecera van el codigo y despues los datos, sin
 // huecos: el tamano del archivo debe ser exactamente
-// 32 + codigo + datos. M-526: el codigo se copia a paginas
-// RX de usuario y los datos a las paginas RW+NX siguientes
-// (maximo 16 paginas en total, 512 bytes de pila tras los
+// 32 + codigo + datos. M-526, ventana doblada en M-535: el
+// codigo se copia a paginas RX de usuario y los datos a las
+// paginas RW+NX siguientes (maximo 32 paginas en total, 512
+// bytes de pila tras los
 // datos; la base de datos es la primera pagina tras el
 // codigo redondeado a pagina); se entra en anillo 3 por la
 // entrada declarada, como proceso con pid, y solo conoce la
@@ -14030,8 +14037,8 @@ unsafe fn report_fat_write() {
 // ELF64 ET_EXEC x86-64 little-endian de herramienta real:
 // hasta 8 PT_LOAD R/RX/RW sin W+X (ni por segmento ni por
 // pagina mezclada), segmentos GNU de solo lectura, filesz
-// <= memsz con el BSS en cero, techos M-526 (codigo+rodata
-// <= 32768, datos <= 32256, imagen + pila <= 16 paginas) y
+// <= memsz con el BSS en cero, techos M-535 (codigo+rodata
+// <= 65536, datos <= 65024, imagen + pila <= 32 paginas) y
 // entrada dentro de un RX. La imagen conserva la
 // distribucion relativa de sus PT_LOAD en la ventana de
 // usuario: el programa debe direccionarse con rip (-fpie);
@@ -14040,7 +14047,11 @@ unsafe fn report_fat_write() {
 // validado entero (sin DT_NEEDED ni DT_JMPREL: eso seria
 // enlazado dinamico) y hasta 64 relocalizaciones
 // R_X86_64_RELATIVE aplicadas con la direccion real de
-// carga antes de fijar los permisos W^X. Limites honestos:
+// carga antes de fijar los permisos W^X. M-535: la ventana
+// de usuario pasa de 16 a 32 paginas y los techos de codigo
+// y datos se doblan; ANCHO.CHX (codigo y datos de 40000
+// bytes, imposibles con los techos viejos) lo prueba en
+// anillo 3. Limites honestos:
 // un programa cargado a la vez
 // (reusa el par de paginas de usuario, no entra a la ronda
 // del planificador todavia), solo raiz 8.3 de FAT12/16 de
@@ -14050,12 +14061,13 @@ unsafe fn report_fat_write() {
 // (139/132) porque entra por el mismo lanzador.
 
 const LOADER_HEADER: usize = 32;
-const LOADER_MAX_CODE: usize = 32768;
-const LOADER_MAX_DATA: usize = 32256;
-// M-528: el bufer crece a 128 KiB para que un ELF64 con
-// cabeceras y segmentos alineados a pagina quepa junto a los
-// techos de codigo y datos sin recortar ninguno.
-const LOADER_BUF_SIZE: usize = 131072;
+const LOADER_MAX_CODE: usize = 65536;
+const LOADER_MAX_DATA: usize = 65024;
+// M-528 el bufer crecio a 128 KiB y M-535 a 256 KiB, para
+// que un ELF64 con cabeceras y segmentos alineados a pagina
+// quepa junto a los techos de codigo y datos sin recortar
+// ninguno.
+const LOADER_BUF_SIZE: usize = 262144;
 // Argumentos del programa cargado (etapa 12v, M-443): los fija
 // loader_run antes de entrar a anillo 3 y los limpia al salir,
 // para que ningun programa herede los argumentos de otro. La
@@ -14088,7 +14100,7 @@ struct LoaderHeader {
     elf_relocs: [(usize, usize); 64],
     elf_reloc_count: usize,
     elf_es_dyn: bool,
-    elf_page_kinds: [u8; 16],
+    elf_page_kinds: [u8; USER_WINDOW_PAGES],
     elf_total_pages: usize,
 }
 
@@ -14338,8 +14350,10 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
     if data_size > LOADER_MAX_DATA {
         return Err("tamano de datos fuera de rango");
     }
-    if code_size.div_ceil(4096) + (data_size + 512).div_ceil(4096).max(1) > 16 {
-        return Err("codigo y datos pasan de 16 paginas de usuario");
+    if code_size.div_ceil(4096) + (data_size + 512).div_ceil(4096).max(1)
+        > USER_WINDOW_PAGES
+    {
+        return Err("codigo y datos pasan de 32 paginas de usuario");
     }
     if entry >= code_size {
         return Err("entrada fuera del codigo");
@@ -14361,7 +14375,7 @@ unsafe fn loader_validate(file_size: usize) -> Result<LoaderHeader, &'static str
         elf_relocs: [(0, 0); 64],
         elf_reloc_count: 0,
         elf_es_dyn: false,
-        elf_page_kinds: [0; 16],
+        elf_page_kinds: [0; USER_WINDOW_PAGES],
         elf_total_pages: 0,
     })
 }
@@ -14562,7 +14576,7 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
             }
         }
     }
-    // Techos M-526 por clase y extension total de la imagen.
+    // Techos M-535 por clase y extension total de la imagen.
     let mut code_size: u64 = 0;
     let mut data_size: u64 = 0;
     let mut min_vaddr = u64::MAX;
@@ -14586,13 +14600,13 @@ unsafe fn loader_validate_elf(file_size: usize) -> Result<LoaderHeader, &'static
     let span = max_end - image_base;
     let image_pages = span.div_ceil(4096) as usize;
     // Imagen mas una pagina de pila RW+NX, dentro de la
-    // ventana de 16 paginas de usuario.
-    if image_pages == 0 || image_pages + 1 > 16 {
-        return Err("codigo y datos pasan de 16 paginas de usuario");
+    // ventana de 32 paginas de usuario (M-535).
+    if image_pages == 0 || image_pages + 1 > USER_WINDOW_PAGES {
+        return Err("codigo y datos pasan de 32 paginas de usuario");
     }
     let total_pages = image_pages + 1;
     // Clase por pagina y copias con destino relativo.
-    let mut page_kinds = [0u8; 16];
+    let mut page_kinds = [0u8; USER_WINDOW_PAGES];
     let mut copies = [(0usize, 0usize, 0usize); 8];
     for (idx, &(p_offset, vaddr, filesz, memsz, flags)) in loads.iter().enumerate() {
         let dest = (vaddr - image_base) as usize;
@@ -14987,6 +15001,12 @@ unsafe fn report_loader() {
     // valdrian su vaddr del archivo y la comparacion contra
     // la direccion rip fallaria.
     let initpie = loader_run(b"INITPIE.ELF chase-init");
+    // M-535: ANCHO.CHX supera los techos viejos en las dos
+    // clases (codigo 40000 > 32768 y datos 40000 > 32256,
+    // entrada en el desplazamiento 39000, mensaje y magic
+    // pasados los 39000 bytes de datos) y solo sale 87 si la
+    // ventana de 32 paginas lo cargo y ejecuto entero.
+    let ancho = loader_run(b"ANCHO.CHX");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -15056,6 +15076,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LOADER_ELF_PIE_OK\n");
     } else {
         print("cargador: la verificacion ELF PIE no paso, sin OK PIE\n");
+    }
+    // M-535: el marcador de ventana ancha solo sale si
+    // ANCHO.CHX salio 87 (codigo y datos de 40000 bytes en
+    // anillo 3, imposibles con la ventana de 16 paginas) y
+    // el nucleo sigue vivo en la version nueva.
+    if ancho == Ok(87) && alive_version == SYSCALL_VERSION {
+        serial_write("CHASEOS_RUST_LOADER_WIDE_OK\n");
+    } else {
+        print("cargador: la verificacion de ventana ancha no paso, sin OK\n");
     }
 }
 

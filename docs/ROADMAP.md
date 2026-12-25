@@ -1453,6 +1453,28 @@ aplique, prueba en hardware real declarada como tal.
    es el freno; WiFi chip por chip sigue esperando
    hardware real.
 
+6be. ✅ M-535 ventana de usuario de 32 paginas y techos
+   doblados (2026-12-25): la ventana pasa de 16 a 32
+   paginas (128 KiB, reserva 139264 para alinear a 8192),
+   codigo hasta 65536, datos hasta 65024, imagen + pila
+   hasta 32 paginas, bufer del cargador 262144 y el
+   planificador cierra las 32 hojas a supervisor antes de
+   su ronda. Version 0x000C0037. En QEMU ANCHO.CHX (80032
+   bytes, clusters 200 a 278, codigo y datos de 40000
+   bytes imposibles con los techos viejos, entrada 39000,
+   mensaje y magic pasados los 39000 bytes de datos)
+   salio 87 y GRANDE.CHX con 73728 declarados se rechazo
+   limpio. Marcador CHASEOS_RUST_LOADER_WIDE_OK. Suite:
+   117 derivados, 116 exigibles, 1 exento ath9k, 1001
+   ticks/s, EFI 672768 bytes. Limites: el Go completo
+   medido ocupa 1355928 bytes (imagen ~1,76 MiB) y aun no
+   cabe; sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m535-ventana-32-paginas-2026-12-25.log`.
+   Siguiente paso: ventana de MiB con mapas por proceso
+   para el init Go de verdad, o compilar un init reducido
+   contra la ventana actual; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

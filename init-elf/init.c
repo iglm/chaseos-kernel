@@ -12,7 +12,7 @@
  *
  * Verifica desde anillo 3: BSS en cero al nacer, dato .data
  * intacto, mensaje en .rodata escrito por la llamada 1,
- * version ABI 0x000C0036 por la llamada 3, argumentos
+ * version ABI 0x000C0037 por la llamada 3, argumentos
  * "chase-init" por la llamada 13 y RAM usable mayor que cero
  * por la llamada 14. Sale 85 si todo verifica; 90..95 segun
  * el fallo, nunca un OK fingido. */
@@ -49,7 +49,7 @@ void _start(void)
     if (llamada(1, (long)mensaje, (long)sizeof(mensaje) - 1)
         != (long)sizeof(mensaje) - 1)
         salir(92);
-    if (llamada(3, 0, 0) != 0x000C0036)
+    if (llamada(3, 0, 0) != 0x000C0037)
         salir(93);
     if (llamada(13, (long)argumentos, (long)sizeof(argumentos)) != 10)
         salir(94);

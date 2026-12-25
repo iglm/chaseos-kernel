@@ -2564,3 +2564,32 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m534-elf-pie-relocalizaciones-2026-12-25.log`.
+
+- **Ventana de usuario de 32 páginas y techos doblados**
+  (M-535, marcador `CHASEOS_RUST_LOADER_WIDE_OK`, versión de
+  la ventanilla `0x000C0037`): la ventana de páginas de
+  usuario pasa de 16 a 32 páginas (128 KiB, reserva de
+  139264 bytes para alinear la base a 8192 en ejecución) y
+  los techos del cargador CHX1/ELF64 se doblan: código
+  hasta 65536 bytes, datos hasta 65024, imagen más pila
+  hasta 32 páginas y búfer de lectura de 262144 bytes. El
+  planificador cierra ahora las 32 hojas de la ventana a
+  supervisor antes de su ronda, para que ningún proceso
+  herede páginas USER de un programa amplio anterior. La
+  prueba es `ANCHO.CHX` (80032 bytes, clusters 200 a 278):
+  código y datos de 40000 bytes cada uno —imposibles con
+  los techos viejos de 32768 y 32256—, entrada en el
+  desplazamiento 39000, mensaje y magic pasados los 39000
+  bytes de datos, escritura y relectura lejanas y salida
+  87 en anillo 3; `GRANDE.CHX` ahora declara 73728 bytes
+  de código y sigue rechazándose limpio por sobredimensión.
+  Suite: 117 marcadores derivados, 116 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda medición
+  1001 ticks/s, EFI 672768 bytes. Límites honestos: el
+  binario Go completo medido el 2026-12-25 ocupa 1355928
+  bytes y su imagen en memoria ronda 1,76 MiB, así que
+  todavía no cabe; el siguiente salto es una ventana de
+  MiB con mapas por proceso, no otro doblado a ciegas.
+  Sin WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m535-ventana-32-paginas-2026-12-25.log`.
