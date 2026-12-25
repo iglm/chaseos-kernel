@@ -3123,3 +3123,62 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   de usuario; sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m570-identidad-2026-12-25.log`.
+
+- **Afinidad de CPU estilo Linux** (M-571, marcador
+  `CHASEOS_RUST_LINUX_AFINIDAD_OK`, versión de la
+  ventanilla `0x000C0044`): décima pieza de la capa
+  mínima de llamadas Linux que el runtime Go espera, tras
+  la pila de M-548, la entrada `syscall` de M-549, el TLS
+  de M-552, el `mmap` anónimo de M-555, el `futex` de
+  M-557, las llamadas chicas de arranque de M-562, el
+  `getrandom` de M-567, la preparación de hilos de M-568
+  y la identidad del sistema de M-570. Es la consulta con
+  la que el runtime Go decide cuántas CPU puede usar.
+  Hay una sola CPU de usuario, la CPU 0; los AP arrancan
+  pero todavía no ejecutan programas de usuario, así que
+  no se finge SMP de usuario. `sched_getaffinity` (204)
+  devuelve la máscara honesta inicial de solo el bit 0 y
+  el tamaño de máscara escrito, 8 bytes (un `u64`), como
+  Linux; acepta longitudes mayores escribiendo solo esos
+  8 bytes sin tocar el resto del búfer, rechaza
+  longitudes menores con -22 EINVAL, pid ajeno con -3
+  ESRCH y puntero fuera del rango propio con -14 EFAULT
+  sin escribir parcial. `sched_setaffinity` (203) guarda
+  la máscara por proceso y acepta solo máscaras que
+  incluyan la CPU 0; máscara vacía o sin CPU 0 da -22
+  EINVAL sin cambiar nada, y pid ajeno, longitud corta y
+  puntero malo también se rechazan sin efectos. Los bits
+  extra pedidos se guardan y `sched_getaffinity` los
+  relee exactos como preferencia registrada del proceso,
+  declarado que no significan ejecución en los AP
+  todavía. `getcpu` (309) escribe cpu 0, la única de
+  usuario, y nodo 0 porque no hay NUMA, declarado;
+  valida cada puntero entero antes de escribir ninguno
+  (puntero malo -14 sin tocar el bueno, en ambos
+  sentidos), tolera punteros nulos como Linux e ignora
+  el tercer argumento `tcache` como Linux moderno. La
+  prueba es `init-afinidad/afinidad.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `AFIN.ELF` de 14032 bytes, clusters 3600 a 3613, código
+  2706, datos 256, entrada 5592; desde anillo 3 verifica
+  la máscara inicial de una CPU con pid 0 y propio,
+  longitud mayor sin tocar el resto, pid ajeno -3,
+  longitud corta -22 y puntero malo -14 con centinela
+  intacto, fijar bits extra declarados y releerlos
+  exactos, rechazos sin cambiar la máscara guardada,
+  vuelta a una CPU, `getcpu` con nulos, con uno solo, con
+  puntero malo en cada sentido y con `tcache` ignorado,
+  `write(1)` vivo y sale 100 por `exit_group` con 32
+  llamadas y cs puerta `0x0043`, con IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 99/98/97/96/95/94/93/92/91/
+  85/86/90 en la misma corrida. Suite: 130 marcadores
+  derivados, 129 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 1003 ticks/s. Límites
+  honestos: una sola CPU de usuario, los AP sin programas
+  de usuario, sin NUMA; la arena `mmap` sigue acotada
+  tras la imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m571-afinidad-2026-12-25.log`.

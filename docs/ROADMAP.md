@@ -1876,6 +1876,51 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6br. ✅ M-571 afinidad de CPU estilo Linux
+   (2026-12-25): décima pieza de la capa mínima Linux
+   para el runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de M-555,
+   el futex de M-557, las llamadas chicas de M-562,
+   getrandom de M-567, la preparación de hilos de M-568
+   y la identidad de M-570. Es la consulta con la que el
+   runtime Go decide cuántas CPU puede usar. Una sola
+   CPU de usuario, la CPU 0; los AP arrancan pero no
+   ejecutan programas de usuario todavía, sin fingir
+   SMP de usuario. sched_getaffinity (204) devuelve la
+   máscara inicial de solo el bit 0 y el tamaño escrito,
+   8 bytes, como Linux; longitud mayor escribe solo esos
+   8 sin tocar el resto, longitud menor -22 EINVAL, pid
+   ajeno -3 ESRCH y puntero malo -14 EFAULT sin parcial.
+   sched_setaffinity (203) guarda la máscara por proceso
+   y acepta solo máscaras con CPU 0; vacía o sin CPU 0
+   -22 sin cambiar nada, y pid ajeno, longitud corta y
+   puntero malo sin efectos; bits extra guardados y
+   releídos exactos como preferencia registrada,
+   declarado que no ejecutan en los AP todavía.
+   getcpu (309) escribe cpu 0 y nodo 0 sin NUMA
+   declarado, valida ambos punteros antes de escribir
+   ninguno, tolera nulos e ignora tcache como Linux
+   moderno. AFIN.ELF (init-afinidad/afinidad.c, -pie,
+   14032 bytes, clusters 3600 a 3613) verifica todo eso
+   en anillo 3 con códigos de fallo 242 a 261 y sale 100
+   por exit_group, 32 llamadas, cs puerta 0x0043;
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 99/98/97/96/95/94/93/
+   92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_AFINIDAD_OK, versión 0x000C0044.
+   Suite: 130 derivados, 129 exigibles, 1 exento ath9k,
+   1003 ticks/s. Límites: una sola CPU de usuario, AP
+   sin programas de usuario, sin NUMA, sin clone ni
+   hilos de verdad todavía; arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m571-afinidad-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

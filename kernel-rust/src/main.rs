@@ -2924,10 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0043 (etapa 12, revision 61:
-//     M-570 identidad del sistema estilo Linux uname/sysinfo/
-//     getuid/geteuid/getgid/getegid/prctl PR_SET_NAME y
-//     PR_GET_NAME, sobre M-568 set_tid_address/
+//   3 version: devuelve 0x000C0044 (etapa 12, revision 62:
+//     M-571 afinidad de CPU estilo Linux sched_getaffinity/
+//     sched_setaffinity/getcpu con una sola CPU de usuario,
+//     sobre M-570 identidad del sistema estilo Linux
+//     uname/sysinfo/getuid/geteuid/getgid/getegid/prctl
+//     PR_SET_NAME y PR_GET_NAME, sobre M-568 set_tid_address/
 //     set_robust_list/get_robust_list como preparacion de
 //     clone/hilos, sobre
 //     M-567 getrandom 318 estilo Linux sobre el servicio de
@@ -3355,7 +3357,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0043;
+const SYSCALL_VERSION: u64 = 0x000C_0044;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3509,6 +3511,16 @@ static PROC_NAME_LO: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 static PROC_NAME_HI: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Mascara de afinidad por proceso de sched_setaffinity
+// (M-571): 8 bytes (un u64) con el bit 0 siempre puesto,
+// porque la CPU 0 es la unica que ejecuta programas de
+// usuario; los AP arrancan pero todavia no ejecutan
+// usuario. Nace en 1 en cada registro; los bits extra
+// que pida un proceso se guardan como su preferencia
+// registrada y sched_getaffinity los relee exactos, sin
+// fingir que esos AP ejecuten todavia.
+static PROC_AFFINITY: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(1) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
 // con pagina de datos/pila propia cada uno y pila de nucleo
@@ -3815,6 +3827,10 @@ fn proc_register_state(state: u64) -> u64 {
     // nada se hereda del hueco reciclado.
     PROC_NAME_LO[slot].store(0, Ordering::Relaxed);
     PROC_NAME_HI[slot].store(0, Ordering::Relaxed);
+    // M-571: proceso nuevo nace con afinidad honesta de
+    // una sola CPU de usuario (bit 0); nada se hereda
+    // del hueco reciclado.
+    PROC_AFFINITY[slot].store(1, Ordering::Relaxed);
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
@@ -5977,8 +5993,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 61,
-//     0x000C0043), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 62,
+//     0x000C0044), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6010,8 +6026,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.61",
-        b"#61 ChaseOS ABI 0x000C0043",
+        b"12.62",
+        b"#62 ChaseOS ABI 0x000C0044",
         b"x86_64",
         b"(none)",
     ];
@@ -6107,6 +6123,121 @@ unsafe fn linux_prctl(opcion: u64, arg2: u64) -> u64 {
         }
         _ => (-22i64) as u64, // -EINVAL: opcion no atendida
     }
+}
+
+
+// ---------------- afinidad de CPU (M-571) ----------------
+// Decima pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el
+// TLS de M-552, el mmap de M-555, el futex de M-557, las
+// llamadas chicas de M-562, getrandom de M-567, la
+// preparacion de hilos de M-568 y la identidad de M-570:
+// la consulta con la que el runtime Go decide cuantas CPU
+// puede usar, sched_getaffinity (204), sched_setaffinity
+// (203) y getcpu (309). Honestidad declarada, sin fingir
+// SMP de usuario:
+//   hay una sola CPU de usuario, la CPU 0; los AP
+//     arrancan pero todavia no ejecutan programas de
+//     usuario, asi que la mascara inicial es solo el
+//     bit 0. El tamano de mascara del kernel es 8 bytes
+//     (un u64, 64 CPU posibles en la mascara):
+//     getaffinity devuelve ese tamano escrito como
+//     Linux, acepta longitudes mayores escribiendo solo
+//     esos 8 bytes sin tocar el resto del bufer y
+//     rechaza longitudes menores con -22 EINVAL como
+//     Linux cuando len es menor que la mascara.
+//   pid 0 o el propio; otro pid devuelve -3 ESRCH
+//     porque no hay otros procesos de usuario visibles
+//     por esta via, declarado. Puntero fuera del rango
+//     propio devuelve -14 EFAULT validando los 8 bytes
+//     enteros antes de escribir o leer, sin parciales.
+//   setaffinity guarda la mascara por proceso siguiendo
+//     el patron PROC_* (PROC_AFFINITY, nace en 1) y
+//     acepta solo mascaras que incluyan la CPU 0, la
+//     unica de usuario: mascara vacia o sin CPU 0
+//     devuelve -22 EINVAL sin cambiar nada, igual que
+//     longitud menor que 8; pid ajeno -3 y puntero malo
+//     -14, tambien sin efectos. Los bits extra pedidos
+//     se guardan y getaffinity los relee exactos como
+//     preferencia registrada del proceso, declarado que
+//     no significan ejecucion en los AP todavia.
+//   getcpu escribe cpu 0 (la unica de usuario) y nodo 0
+//     (sin NUMA, declarado) en los punteros no nulos,
+//     valida cada puntero entero (4 bytes) antes de
+//     escribir ninguno (puntero malo -14 sin tocar el
+//     otro), tolera punteros nulos como Linux e ignora
+//     el tercer argumento tcache como Linux moderno.
+// Limites honestos: una sola CPU de usuario, AP sin
+// programas de usuario, sin NUMA; el runtime Go aun no
+// corre: le faltan clone/hilos de verdad y arena mayor.
+unsafe fn linux_sched_getaffinity(
+    pid_pedido: u64,
+    len: u64,
+    mascara: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid_pedido != 0 && pid_pedido != pid {
+        return (-3i64) as u64; // -ESRCH: no hay otro visible
+    }
+    if len < 8 {
+        return (-22i64) as u64; // -EINVAL: len menor que mascara
+    }
+    if !user_buffer_ok(mascara, 8) {
+        return (-14i64) as u64; // -EFAULT: sin escribir parcial
+    }
+    let valor = if pid != 0 {
+        PROC_AFFINITY[proc_slot(pid)].load(Ordering::Relaxed)
+    } else {
+        1
+    };
+    ptr::write_volatile(mascara as *mut u64, valor);
+    8
+}
+
+unsafe fn linux_sched_setaffinity(
+    pid_pedido: u64,
+    len: u64,
+    mascara: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid_pedido != 0 && pid_pedido != pid {
+        return (-3i64) as u64; // -ESRCH: sin efectos
+    }
+    if len < 8 {
+        return (-22i64) as u64; // -EINVAL: len menor que mascara
+    }
+    if !user_buffer_ok(mascara, 8) {
+        return (-14i64) as u64; // -EFAULT: sin efectos
+    }
+    let valor = ptr::read_volatile(mascara as *const u64);
+    if valor & 1 == 0 {
+        // Vacia o sin la CPU 0, la unica de usuario:
+        // -EINVAL como Linux sin CPU valida, sin cambiar.
+        return (-22i64) as u64;
+    }
+    if pid != 0 {
+        PROC_AFFINITY[proc_slot(pid)]
+            .store(valor, Ordering::Relaxed);
+    }
+    0
+}
+
+unsafe fn linux_getcpu(cpu: u64, nodo: u64) -> u64 {
+    // Validar ambos enteros antes de escribir ninguno:
+    // un puntero malo da -14 sin tocar el bueno.
+    if cpu != 0 && !user_buffer_ok(cpu, 4) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if nodo != 0 && !user_buffer_ok(nodo, 4) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if cpu != 0 {
+        ptr::write_volatile(cpu as *mut u32, 0);
+    }
+    if nodo != 0 {
+        ptr::write_volatile(nodo as *mut u32, 0);
+    }
+    0
 }
 
 #[no_mangle]
@@ -6249,6 +6380,23 @@ extern "C" fn chase_linux_syscall_handler(
             // prctl(opcion, arg2): solo PR_SET_NAME (15) y
             // PR_GET_NAME (16); otra opcion -22 (M-570).
             linux_prctl(arg1, arg2)
+        },
+        204 => unsafe {
+            // sched_getaffinity(pid, len, mascara): una
+            // sola CPU de usuario, mascara de 8 bytes
+            // guardada por proceso (M-571).
+            linux_sched_getaffinity(arg1, arg2, arg3)
+        },
+        203 => unsafe {
+            // sched_setaffinity(pid, len, mascara): solo
+            // mascaras con la CPU 0; bits extra guardados
+            // como preferencia, sin fingir AP (M-571).
+            linux_sched_setaffinity(arg1, arg2, arg3)
+        },
+        309 => unsafe {
+            // getcpu(cpu, nodo, tcache): cpu 0 y nodo 0
+            // sin NUMA; tcache ignorado declarado (M-571).
+            linux_getcpu(arg1, arg2)
         },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
@@ -7338,7 +7486,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0043",
+    "cmp rax, 0x000c0044",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16687,6 +16835,19 @@ unsafe fn report_loader() {
     // caracteres, punteros malos -14 sin cambiar el nombre
     // y opcion desconocida -22, y sale 99 por exit_group.
     let ident_elf = loader_run(b"IDENT.ELF");
+    // M-571: AFIN.ELF (init-afinidad/afinidad.c, -pie)
+    // verifica la afinidad de CPU desde anillo 3: mascara
+    // inicial honesta de una sola CPU de usuario con pid 0
+    // y propio, longitud mayor sin tocar el resto, pid
+    // ajeno -3, longitud corta -22 y puntero malo -14 con
+    // centinela, fijar bits extra declarados y releerlos
+    // exactos, mascara vacia o sin CPU 0 -22 sin cambiar
+    // la guardada, pid ajeno/longitud/puntero malos sin
+    // efectos, vuelta a una CPU, getcpu cpu 0 y nodo 0
+    // sin NUMA con nulos tolerados, puntero malo en cada
+    // sentido sin tocar el bueno y tcache ignorado, y
+    // sale 100 por exit_group.
+    let afin_elf = loader_run(b"AFIN.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16882,6 +17043,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_IDENTIDAD_OK\n");
     } else {
         print("cargador: la verificacion identidad Linux no paso, sin OK\n");
+    }
+    // M-571: el marcador afinidad solo sale si AFIN.ELF
+    // salio 100 (sched_getaffinity/sched_setaffinity/
+    // getcpu verificados en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if afin_elf == Ok(100) && alive_version == SYSCALL_VERSION {
+        print("cargador: afinidad Linux sched_getaffinity/sched_setaffinity/getcpu verificada, una sola CPU de usuario todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_AFINIDAD_OK\n");
+    } else {
+        print("cargador: la verificacion afinidad Linux no paso, sin OK\n");
     }
 }
 
