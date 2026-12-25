@@ -656,6 +656,28 @@ aplique, prueba en hardware real declarada como tal.
    sugerencia impresa en terminal, como ensayo del init
    Go reducido; WiFi chip por chip sigue esperando
    hardware real.
+6ad. ✅ M-490 init CHX1 de prueba (2026-12-24): INIT.CHX
+   (2153 bytes, codigo 585, datos 1536, clusters FAT
+   16→17→18) junta argumentos (llamada 13, exige
+   "chase-init" exacto), RAM usable (llamada 14 selector
+   0) y la sugerencia impresa con los umbrales de
+   chase-init-go (0 desconocida sale 82, <2048 humilde
+   78, <4096 pequeno 79, <8192 mediano 80, resto grande
+   81); el nucleo calcula el tramo esperado desde su
+   cuenta de RAM y solo emite el marcador si coincide.
+   En QEMU: argumentos chase-init, sugerencia equipo
+   humilde, salida 78, 7 llamadas, RAM 198 MiB. Marcador
+   `CHASEOS_RUST_INIT_CHX_OK`. Suite: 91 derivados, 90
+   exigibles, 1 exento ath9k, 996 ticks/s, EFI 615424
+   bytes. Limites: ensayo CHX1, el binario Go aun no
+   corre encima (sin ELF ni relocalizacion), sin hubs,
+   sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m490-init-chx-2026-12-24.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado) o la primera ventanilla que le falte
+   (reloj/fecha legible); WiFi chip por chip sigue
+   esperando hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -10464,6 +10464,36 @@ unsafe fn report_loader() {
     let malo = loader_run(b"MALO.CHX");
     let grande = loader_run(b"GRANDE.CHX");
     let prog = loader_run(b"PROG.CHX chase-init");
+    // M-490: init CHX1 de prueba, ensayo del init Go reducido
+    // antes de compilar Go para este espacio de usuario. Junta
+    // las dos ventanillas que el init necesita: recoge sus
+    // argumentos con la llamada 13 (exige "chase-init" exacto),
+    // lee la RAM usable con la llamada 14 selector 0 y aplica
+    // los mismos umbrales de sugerencia de chase-init-go
+    // (0 desconocida, <2048 humilde, <4096 pequeno, <8192
+    // mediano, resto grande), imprimiendo la sugerencia en
+    // terminal y saliendo 82/78/79/80/81 segun el tramo. El
+    // nucleo calcula el tramo esperado desde su propia cuenta
+    // de RAM: si el programa imprimiera otra sugerencia o
+    // saliera con otro codigo, no hay marcador.
+    let init = loader_run(b"INIT.CHX chase-init");
+    let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
+    let init_esperado: u64 = if ram_mib == 0 {
+        82
+    } else if ram_mib < 2048 {
+        78
+    } else if ram_mib < 4096 {
+        79
+    } else if ram_mib < 8192 {
+        80
+    } else {
+        81
+    };
+    print("cargador: init CHX1 RAM usable MiB ");
+    print_u64(ram_mib);
+    print(" salida esperada ");
+    print_u64(init_esperado);
+    print(" (argumentos llamada 13 + RAM llamada 14 + sugerencia)\n");
     let alive_version = syscall(3, 0, 0);
     print("cargador: nucleo vivo tras cargar desde FAT: version ");
     print_hex(alive_version, 8);
@@ -10471,12 +10501,18 @@ unsafe fn report_loader() {
     let ok = malo == Err("magic no es CHX1")
         && grande == Err("tamano de codigo fuera de rango")
         && prog == Ok(77)
+        && init == Ok(init_esperado)
         && alive_version == SYSCALL_VERSION;
     if ok {
         serial_write("CHASEOS_RUST_LOADER_OK\n");
         // Etapa 12v (M-443): PROG.CHX solo sale 77 si la
         // llamada 13 le entrego exactamente "chase-init".
         serial_write("CHASEOS_RUST_LOADER_ARGS_OK\n");
+        // M-490: INIT.CHX solo sale con el codigo del tramo
+        // de RAM si la llamada 13 le entrego "chase-init", la
+        // llamada 14 le dio la RAM y la sugerencia impresa
+        // coincide con los umbrales de chase-init-go.
+        serial_write("CHASEOS_RUST_INIT_CHX_OK\n");
     } else {
         print("cargador: alguna verificacion no paso, sin OK\n");
     }

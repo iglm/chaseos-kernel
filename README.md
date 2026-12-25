@@ -1301,6 +1301,33 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   relocalización todavía), sin hubs, sin WiFi real todavía.
   Evidencia
   `evidencia/prueba-qemu-m489-init-sysinfo-2026-12-24.log`.
+- **Init CHX1 de prueba** (M-490, marcador
+  `CHASEOS_RUST_INIT_CHX_OK`): el siguiente paso declarado
+  tras la llamada 14 era juntar las dos ventanillas que el
+  init reducido necesita, y eso hace `INIT.CHX` (2153 bytes,
+  código 585, datos 1536, clusters FAT 16→17→18), un
+  programa CHX1 de anillo 3 ensamblado en el arnés como
+  ensayo del init Go reducido antes de compilar Go para
+  este espacio de usuario. Recoge sus argumentos con la
+  llamada 13 exigiendo `chase-init` exacto, lee la RAM
+  usable con la llamada 14 selector 0 y aplica los mismos
+  umbrales de sugerencia de `chase-init-go` (0 desconocida
+  sale 82, menos de 2048 MiB humilde 78, menos de 4096
+  pequeño 79, menos de 8192 mediano 80, resto grande 81),
+  imprimiendo argumentos y sugerencia en terminal. El
+  núcleo calcula el tramo esperado desde su propia cuenta
+  de RAM y solo emite el marcador si la salida coincide.
+  En QEMU (256 MiB): `init CHX1: argumentos chase-init`,
+  `init CHX1: sugerencia equipo humilde: solo herramientas
+  locales o API propia; modelo local no recomendado`,
+  salida 78 con 7 llamadas y CS `0x002b`, RAM usable
+  198 MiB. Suite: 91 marcadores derivados, 90 exigibles
+  en QEMU y 1 exento ath9k de hardware real, segunda
+  medición 996 ticks/s, EFI 615424 bytes. Límites
+  honestos: es un ensayo CHX1, el binario Go todavía no
+  corre encima (sin ELF ni relocalización todavía), sin
+  hubs, sin WiFi real todavía. Evidencia
+  `evidencia/prueba-qemu-m490-init-chx-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el
