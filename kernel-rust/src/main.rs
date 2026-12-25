@@ -2924,9 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0042 (etapa 12, revision 60:
-//     M-568 set_tid_address/set_robust_list/get_robust_list
-//     estilo Linux como preparacion de clone/hilos, sobre
+//   3 version: devuelve 0x000C0043 (etapa 12, revision 61:
+//     M-570 identidad del sistema estilo Linux uname/sysinfo/
+//     getuid/geteuid/getgid/getegid/prctl PR_SET_NAME y
+//     PR_GET_NAME, sobre M-568 set_tid_address/
+//     set_robust_list/get_robust_list como preparacion de
+//     clone/hilos, sobre
 //     M-567 getrandom 318 estilo Linux sobre el servicio de
 //     entropia existente, sobre las llamadas chicas de
 //     arranque de M-562, el futex minimo de
@@ -3352,7 +3355,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0042;
+const SYSCALL_VERSION: u64 = 0x000C_0043;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3497,6 +3500,14 @@ static PROC_CLEAR_TID: [AtomicU64; PROC_SLOTS] =
 static PROC_ROBUST_HEAD: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 static PROC_ROBUST_LEN: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Nombre por proceso de prctl PR_SET_NAME (M-570): 16
+// bytes con NUL (15 caracteres como maximo, como el comm
+// de Linux), guardado en dos u64 por hueco. Nace vacio en
+// cada registro; PR_GET_NAME lo devuelve entero.
+static PROC_NAME_LO: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_NAME_HI: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
@@ -3800,6 +3811,10 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_CLEAR_TID[slot].store(0, Ordering::Relaxed);
     PROC_ROBUST_HEAD[slot].store(0, Ordering::Relaxed);
     PROC_ROBUST_LEN[slot].store(0, Ordering::Relaxed);
+    // M-570: proceso nuevo nace con nombre prctl vacio;
+    // nada se hereda del hueco reciclado.
+    PROC_NAME_LO[slot].store(0, Ordering::Relaxed);
+    PROC_NAME_HI[slot].store(0, Ordering::Relaxed);
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
@@ -5949,6 +5964,151 @@ unsafe fn linux_get_robust_list(
     0
 }
 
+
+// ---------------- identidad del sistema (M-570) ----------------
+// Novena pieza de la capa minima que el runtime Go espera,
+// tras la pila de M-548, la entrada syscall de M-549, el
+// TLS de M-552, el mmap de M-555, el futex de M-557, las
+// llamadas chicas de M-562, getrandom de M-567 y la
+// preparacion de hilos de M-568: las llamadas de identidad
+// que glibc y el runtime Go hacen al arrancar, uname (63),
+// sysinfo (99), getuid (102), geteuid (107), getgid (104),
+// getegid (108) y prctl (157) PR_SET_NAME (15) y
+// PR_GET_NAME (16). Honestidad declarada, sin fingir:
+//   uname devuelve sysname ChaseOS (no se finge Linux),
+//     nodename chaseos, release y version derivados de la
+//     version ABI de la ventanilla (etapa 12, revision 61,
+//     0x000C0043), machine x86_64 y domainname (none)
+//     porque no hay dominio de red configurado. El bufer
+//     entero (390 bytes, 6 campos de 65) se valida con
+//     user_buffer_ok o devuelve -14 EFAULT sin escribir
+//     un byte; el relleno de cada campo queda en cero.
+//   sysinfo devuelve uptime real de los ticks APIC a
+//     1000 Hz, totalram real de las paginas usables del
+//     mapa UEFI y freeram como esa memoria usable menos
+//     la arena bump del nucleo ya consumida, procs real
+//     contando los huecos corriendo o listos y mem_unit
+//     1; loads, sharedram, bufferram, swap y memoria alta
+//     quedan en cero declarados porque no se miden ni
+//     existen todavia. Bufer entero (112 bytes) validado
+//     o -14 EFAULT sin tocar el centinela.
+//   uid/euid/gid/egid son 0 fijos: todavia no hay sistema
+//     de usuarios ni permisos, un solo usuario dueno de
+//     la maquina, declarado; no se finge una cuenta.
+//   prctl solo atiende PR_SET_NAME y PR_GET_NAME con el
+//     nombre por proceso de 16 bytes con NUL (15
+//     caracteres, corte como el comm de Linux, nace
+//     vacio); puntero malo -14 EFAULT sin cambiar el
+//     nombre y opcion desconocida -22 EINVAL declarado.
+// Limites honestos: sin usuarios ni permisos, sin dominio,
+// sin carga promedio ni swap; el runtime Go aun no corre:
+// le faltan clone/hilos de verdad y una arena mayor.
+unsafe fn linux_uname(destino: u64) -> u64 {
+    if !user_buffer_ok(destino, 390) {
+        return (-14i64) as u64; // -EFAULT: sin escribir parcial
+    }
+    let campos: [&[u8]; 6] = [
+        b"ChaseOS",
+        b"chaseos",
+        b"12.61",
+        b"#61 ChaseOS ABI 0x000C0043",
+        b"x86_64",
+        b"(none)",
+    ];
+    for i in 0..390u64 {
+        ptr::write_volatile((destino + i) as *mut u8, 0);
+    }
+    for (campo, texto) in campos.iter().enumerate() {
+        for (j, byte) in texto.iter().enumerate() {
+            ptr::write_volatile(
+                (destino + (campo * 65 + j) as u64) as *mut u8,
+                *byte,
+            );
+        }
+    }
+    0
+}
+
+unsafe fn linux_sysinfo(destino: u64) -> u64 {
+    if !user_buffer_ok(destino, 112) {
+        return (-14i64) as u64; // -EFAULT: sin tocar centinela
+    }
+    for i in 0..112u64 {
+        ptr::write_volatile((destino + i) as *mut u8, 0);
+    }
+    let uptime = (APIC_TICKS.load(Ordering::Relaxed) / 1000) as i64;
+    let totalram = USABLE_PAGES * 4096;
+    let freeram = totalram.saturating_sub(ARENA_USED);
+    let mut procs: u16 = 0;
+    for slot in 0..PROC_SLOTS {
+        let estado = PROC_STATE[slot].load(Ordering::Relaxed);
+        if estado == 1 || estado == 3 {
+            procs += 1;
+        }
+    }
+    ptr::write_volatile(destino as *mut i64, uptime);
+    ptr::write_volatile((destino + 32) as *mut u64, totalram);
+    ptr::write_volatile((destino + 40) as *mut u64, freeram);
+    ptr::write_volatile((destino + 80) as *mut u16, procs);
+    ptr::write_volatile((destino + 104) as *mut u32, 1);
+    0
+}
+
+unsafe fn linux_prctl(opcion: u64, arg2: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    match opcion {
+        15 => {
+            // PR_SET_NAME: leer hasta el NUL o 15
+            // caracteres, validando byte a byte; un
+            // puntero que se sale antes del NUL da -14
+            // sin cambiar el nombre guardado.
+            let mut nombre = [0u8; 16];
+            for i in 0..15u64 {
+                if !user_buffer_ok(arg2 + i, 1) {
+                    return (-14i64) as u64; // -EFAULT
+                }
+                let byte =
+                    ptr::read_volatile((arg2 + i) as *const u8);
+                if byte == 0 {
+                    break;
+                }
+                nombre[i as usize] = byte;
+            }
+            if pid != 0 {
+                let slot = proc_slot(pid);
+                PROC_NAME_LO[slot].store(
+                    u64::from_le_bytes(nombre[0..8].try_into().unwrap()),
+                    Ordering::Relaxed,
+                );
+                PROC_NAME_HI[slot].store(
+                    u64::from_le_bytes(nombre[8..16].try_into().unwrap()),
+                    Ordering::Relaxed,
+                );
+            }
+            0
+        }
+        16 => {
+            // PR_GET_NAME: escribe los 16 bytes exactos.
+            if !user_buffer_ok(arg2, 16) {
+                return (-14i64) as u64; // -EFAULT
+            }
+            let (lo, hi) = if pid != 0 {
+                let slot = proc_slot(pid);
+                (
+                    PROC_NAME_LO[slot].load(Ordering::Relaxed),
+                    PROC_NAME_HI[slot].load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0)
+            };
+            ptr::write_volatile(arg2 as *mut u64, lo);
+            ptr::write_volatile((arg2 + 8) as *mut u64, hi);
+            0
+        }
+        _ => (-22i64) as u64, // -EINVAL: opcion no atendida
+    }
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -6068,6 +6228,27 @@ extern "C" fn chase_linux_syscall_handler(
             // get_robust_list(pid, head_ptr, len_ptr): solo
             // pid 0 o el propio; otro -3 ESRCH declarado.
             linux_get_robust_list(arg1, arg2, arg3)
+        },
+        63 => unsafe {
+            // uname(destino): identidad honesta ChaseOS,
+            // sin fingir Linux (M-570).
+            linux_uname(arg1)
+        },
+        99 => unsafe {
+            // sysinfo(destino): uptime y memoria reales,
+            // resto ceros declarados (M-570).
+            linux_sysinfo(arg1)
+        },
+        102 | 107 | 104 | 108 => {
+            // getuid/geteuid/getgid/getegid: 0 fijo
+            // declarado, sin sistema de usuarios todavia
+            // (M-570); no se finge una cuenta.
+            0
+        }
+        157 => unsafe {
+            // prctl(opcion, arg2): solo PR_SET_NAME (15) y
+            // PR_GET_NAME (16); otra opcion -22 (M-570).
+            linux_prctl(arg1, arg2)
         },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
@@ -7157,7 +7338,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0042",
+    "cmp rax, 0x000c0043",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16496,6 +16677,16 @@ unsafe fn report_loader() {
     // salir el nucleo anuncia que escribio 0 en
     // clear_child_tid.
     let hilos_elf = loader_run(b"HILOS.ELF");
+    // M-570: IDENT.ELF (init-identidad/ident.c, -pie)
+    // verifica la identidad del sistema desde anillo 3:
+    // uname honesto ChaseOS con puntero malo -14 sin tocar
+    // lo bueno, sysinfo con uptime y memoria reales y
+    // ceros declarados con centinela intacto ante puntero
+    // malo, uid/euid/gid/egid 0 fijos sin usuarios, prctl
+    // PR_SET_NAME/PR_GET_NAME por proceso con corte a 15
+    // caracteres, punteros malos -14 sin cambiar el nombre
+    // y opcion desconocida -22, y sale 99 por exit_group.
+    let ident_elf = loader_run(b"IDENT.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -16681,6 +16872,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_HILOS_OK\n");
     } else {
         print("cargador: la verificacion hilos Linux no paso, sin OK\n");
+    }
+    // M-570: el marcador identidad solo sale si IDENT.ELF
+    // salio 99 (uname/sysinfo/uid/gid/prctl verificados en
+    // anillo 3) y el nucleo sigue vivo en la version
+    // nueva.
+    if ident_elf == Ok(99) && alive_version == SYSCALL_VERSION {
+        print("cargador: identidad Linux uname/sysinfo/uid/gid/prctl verificada, sin usuarios todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_IDENTIDAD_OK\n");
+    } else {
+        print("cargador: la verificacion identidad Linux no paso, sin OK\n");
     }
 }
 

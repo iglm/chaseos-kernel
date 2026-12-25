@@ -1833,6 +1833,49 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bq. ✅ M-570 identidad del sistema estilo Linux
+   (2026-12-25): novena pieza de la capa mínima Linux
+   para el runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de M-555,
+   el futex de M-557, las llamadas chicas de M-562,
+   getrandom de M-567 y la preparación de hilos de
+   M-568. uname (63) devuelve la identidad honesta del
+   kernel propio (sysname ChaseOS sin fingir Linux,
+   nodename chaseos, release 12.61 y version derivadas
+   de la ABI 0x000C0043, machine x86_64, domainname
+   (none) sin dominio configurado), búfer de 390 bytes
+   validado entero o -14 EFAULT sin escribir parcial.
+   sysinfo (99) trae uptime real de ticks APIC,
+   totalram real del mapa UEFI, freeram como usable
+   menos la arena del núcleo, procs real y mem_unit 1,
+   con carga, swap y demás en ceros declarados; puntero
+   malo -14 sin tocar el centinela. getuid (102),
+   geteuid (107), getgid (104) y getegid (108) devuelven
+   0 fijos declarados, sin sistema de usuarios todavía.
+   prctl (157) PR_SET_NAME/PR_GET_NAME guarda el nombre
+   por proceso de 16 bytes con NUL y corte a 15
+   caracteres, nace vacío, puntero malo -14 sin cambiar
+   el nombre y opción desconocida -22 EINVAL.
+   IDENT.ELF (init-identidad/ident.c, -pie, 14048 bytes,
+   clusters 3500 a 3513) verifica todo eso en anillo 3
+   con códigos de fallo 223 a 240 y sale 99 por
+   exit_group, 19 llamadas, cs puerta 0x0043; HILOS/
+   AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 98/97/96/95/94/93/92/91/85/86/
+   90. Marcador CHASEOS_RUST_LINUX_IDENTIDAD_OK, versión
+   0x000C0043. Suite: 129 derivados, 128 exigibles, 1
+   exento ath9k, 1007 ticks/s. Límites: sin usuarios ni
+   permisos, sin dominio, sin carga promedio ni swap
+   medidos, sin clone ni hilos de verdad todavía; arena
+   mmap acotada tras la imagen, el runtime Go todavía no
+   corre por clone/hilos y arena mayor, un solo CPU de
+   usuario; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m570-identidad-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

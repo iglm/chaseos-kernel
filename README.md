@@ -3063,3 +3063,63 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m568-hilos-2026-12-25.log`.
+
+- **Identidad del sistema estilo Linux** (M-570,
+  marcador `CHASEOS_RUST_LINUX_IDENTIDAD_OK`, versión de
+  la ventanilla `0x000C0043`): novena pieza de la capa
+  mínima de llamadas Linux que el runtime Go espera, tras
+  la pila de M-548, la entrada `syscall` de M-549, el TLS
+  de M-552, el `mmap` anónimo de M-555, el `futex` de
+  M-557, las llamadas chicas de arranque de M-562, el
+  `getrandom` de M-567 y la preparación de hilos de
+  M-568. Son las llamadas de identidad que glibc y el
+  runtime Go hacen al arrancar: `uname` (63) devuelve la
+  identidad honesta del kernel propio, `sysname` ChaseOS
+  sin fingir Linux, `nodename` chaseos, `release` 12.61 y
+  `version` derivadas de la versión ABI de la ventanilla,
+  `machine` x86_64 y `domainname` (none) porque no hay
+  dominio de red configurado; el búfer entero de 390
+  bytes (6 campos de 65) se valida o devuelve -14 EFAULT
+  sin escribir parcial. `sysinfo` (99) devuelve `uptime`
+  real de los ticks APIC, `totalram` real de las páginas
+  usables del mapa UEFI y `freeram` como esa memoria
+  usable menos la arena del núcleo ya consumida, `procs`
+  real contando los procesos corriendo o listos y
+  `mem_unit` 1; carga promedio, memoria compartida,
+  búferes, swap y memoria alta quedan en ceros declarados
+  porque no se miden ni existen todavía, y un puntero
+  malo da -14 sin tocar el centinela. `getuid` (102),
+  `geteuid` (107), `getgid` (104) y `getegid` (108)
+  devuelven 0 fijos declarados: todavía no hay sistema de
+  usuarios ni permisos, un solo usuario dueño de la
+  máquina, sin fingir una cuenta. `prctl` (157) atiende
+  `PR_SET_NAME` (15) y `PR_GET_NAME` (16) con el nombre
+  por proceso de 16 bytes con NUL, corte a 15 caracteres
+  como el `comm` de Linux y nacimiento vacío; puntero
+  malo da -14 sin cambiar el nombre y una opción
+  desconocida da -22 EINVAL declarado. La prueba es
+  `init-identidad/ident.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `IDENT.ELF` de
+  14048 bytes, clusters 3500 a 3513, código 2598, datos
+  776, entrada 5320; desde anillo 3 verifica los seis
+  campos exactos de `uname` con relleno en cero, puntero
+  malo -14 sin tocar lo bueno, `sysinfo` con cifras
+  reales y ceros declarados con centinela intacto, uid y
+  gid en 0, nombre `prctl` vacío al nacer, exacto tras
+  fijarlo y cortado a 15 caracteres con nombre largo,
+  punteros malos -14 sin cambiar el nombre, opción
+  desconocida -22, `write(1)` vivo y sale 99 por
+  `exit_group` con 19 llamadas y cs puerta `0x0043`, con
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite: 129 marcadores
+  derivados, 128 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 1007 ticks/s. Límites
+  honestos: todavía no hay usuarios ni permisos, ni
+  dominio de red, ni carga promedio ni swap medidos; la
+  arena `mmap` sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; un solo CPU
+  de usuario; sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m570-identidad-2026-12-25.log`.
