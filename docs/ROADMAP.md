@@ -2173,6 +2173,74 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6bx. ✅ M-578 epoll estilo Linux (2026-12-25):
+   decimosexta pieza de la capa mínima Linux para el
+   runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de
+   M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574, los descriptores de M-575 y las
+   tuberías de M-576. epoll_create1 (291), epoll_ctl
+   (233), epoll_wait (232) y epoll_pwait (281), lo que
+   usa el netpoller de Go: 4 instancias por proceso
+   como descripciones nuevas en la tabla de 16 fds,
+   duplicables y cerrables (dup comparte la instancia,
+   cerrar el último descriptor la libera con sus
+   vigilancias), 8 vigilancias declaradas por
+   instancia con descripción vigilada, eventos
+   pedidos y data de 64 bits exacta. Solo
+   EPOLL_CLOEXEC (otra bandera -22 sin crear), tabla
+   llena o sin instancia libre -24 EMFILE sin crear;
+   ADD/MOD/DEL reales con duplicado -17, inexistente
+   -2, op mala -22, epfd/fd malo -9, vigilar un epoll
+   -40 ELOOP declarado sin anidado, puntero malo -14
+   sin efectos, DEL con nulo como Linux moderno,
+   vigilancias llenas -28 ENOSPC declarado, bit
+   desconocido -22; EPOLLET/EPOLLONESHOT aceptados y
+   guardados con entrega siempre por nivel declarada,
+   sin fingir edge-triggered ni oneshot. epoll_wait
+   con listos reales de tubería y consola, HUP/ERR
+   siempre reportados como Linux, RDHUP pedido, data
+   exacta en epoll_event empaquetado de 12 bytes,
+   maxevents <= 0 -22, puntero malo con listos -14
+   sin parcial y sin listos 0 con cualquier timeout,
+   sin bloqueo real todavía declarado. epoll_pwait
+   valida la máscara y la ignora declarado. Cerrar el
+   último descriptor de lo vigilado quita la
+   vigilancia; un dup la mantiene. read/write sobre
+   el fd epoll -9, ioctl -25 sin fingir bytes, F_GETFL
+   O_RDWR como Linux. EPOLL.ELF (init-epoll/epoll.c,
+   -pie, 18176 bytes, clusters 4200 a 4217, código
+   5812, datos 384, entrada 8582) verifica todo eso en
+   anillo 3, códigos de fallo 308 a 319 y sale 106 por
+   exit_group, 163 llamadas, cs puerta 0x0043;
+   TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+   FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 105/104/103/102/101/100/99/98/97/96/95/
+   94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_EPOLL_OK, versión 0x000C004A.
+   Suite: 136 derivados, 135 exigibles, 1 exento
+   ath9k, 994 ticks/s.
+   Límites: sin bloqueo real en epoll_wait, sin
+   edge-triggered ni oneshot de verdad, sin epoll
+   anidado, capacidad fija declarada de 4 instancias
+   y 8 vigilancias, sin archivos/sockets que vigilar
+   todavía, read de consola -38 declarado; sin clone
+   ni hilos de verdad todavía; arena mmap acotada
+   tras la imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m578-epoll-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

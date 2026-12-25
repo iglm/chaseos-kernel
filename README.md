@@ -3534,3 +3534,87 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m576-tuberia-2026-12-25.log`.
+
+- **epoll estilo Linux** (M-578, marcador
+  `CHASEOS_RUST_LINUX_EPOLL_OK`, versión de la
+  ventanilla `0x000C004A`): decimosexta pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574, los descriptores de M-575 y las
+  tuberías de M-576. Son `epoll_create1` (291),
+  `epoll_ctl` (233), `epoll_wait` (232) y
+  `epoll_pwait` (281), lo que usa el netpoller de Go:
+  4 instancias por proceso como descripciones nuevas
+  en la tabla de 16 fds, duplicables y cerrables como
+  cualquier fd (un `dup` comparte la instancia y
+  cerrar el último descriptor la libera con sus
+  vigilancias), cada una con 8 vigilancias declaradas
+  que guardan la descripción vigilada, los eventos
+  pedidos y la `data` de 64 bits exacta. Semántica de
+  Linux declarada, sin fingir: `epoll_create1` acepta
+  solo `EPOLL_CLOEXEC` (otra bandera -22 EINVAL sin
+  crear nada) y tabla llena o sin instancia libre da
+  -24 EMFILE sin crear nada; `epoll_ctl` ADD/MOD/DEL
+  reales con ADD duplicado -17 EEXIST, MOD/DEL
+  inexistente -2 ENOENT, op mala -22, `epfd` que no es
+  epoll o fd vigilado malo -9 EBADF, vigilar un fd
+  epoll -40 ELOOP declarado sin epoll anidado
+  todavía, puntero de evento malo -14 EFAULT sin
+  efectos, DEL con puntero nulo aceptado como el
+  Linux moderno, vigilancias llenas -28 ENOSPC
+  declarado y bit de evento desconocido -22;
+  `EPOLLET` y `EPOLLONESHOT` se aceptan y se guardan
+  pero la entrega es siempre por nivel
+  (level-triggered) declarado, sin fingir
+  edge-triggered ni oneshot. `epoll_wait` devuelve
+  los listos reales de tubería y consola (lectura con
+  datos `EPOLLIN`, vacía sin escritores `EPOLLHUP`
+  siempre reportado como Linux y `EPOLLRDHUP` si se
+  pidió, escritura con espacio `EPOLLOUT`, sin
+  lectores `EPOLLERR` siempre reportado, consola de
+  salida `EPOLLOUT` y consola de entrada sin datos
+  nunca lista) con la `data` exacta en el
+  `epoll_event` empaquetado de x86_64 de 12 bytes;
+  `maxevents <= 0` da -22, puntero malo con listos
+  -14 sin escribir parcial, y sin listos devuelve 0
+  con timeout 0, mayor o -1 porque no hay bloqueo
+  real todavía, declarado igual que las tuberías de
+  M-576. `epoll_pwait` valida la máscara
+  (`sigsetsize` 8 exacto o -22, puntero malo -14) y
+  la ignora declarado porque las señales se guardan
+  sin entregarse todavía. Cerrar el último descriptor
+  de una descripción vigilada quita su vigilancia de
+  todas las instancias y un `dup` la mantiene.
+  `read`/`write` sobre un fd epoll dan -9 EBADF,
+  `ioctl` da -25 ENOTTY sin fingir bytes y `fcntl`
+  `F_GETFL` dice `O_RDWR` como Linux. La prueba es
+  `init-epoll/epoll.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `EPOLL.ELF`
+  de 18176 bytes, clusters 4200 a 4217, código 5812,
+  datos 384, entrada 8582; desde anillo 3 verifica
+  todo lo anterior y sale 106 por `exit_group` con
+  163 llamadas y cs puerta `0x0043`, con
+  TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 105/104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 136 marcadores derivados, 135 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 994 ticks/s. Límites honestos: sin bloqueo
+  real en `epoll_wait`, sin edge-triggered ni oneshot
+  de verdad, sin epoll anidado, capacidad fija
+  declarada de 4 instancias y 8 vigilancias por
+  proceso, sin archivos ni sockets que vigilar
+  todavía (consola y tuberías), `read` de consola
+  sigue -38 declarado; la arena `mmap` sigue acotada
+  tras la imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de verdad y
+  una arena mayor; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m578-epoll-2026-12-25.log`.

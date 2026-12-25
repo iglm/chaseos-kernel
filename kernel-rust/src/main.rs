@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0049 (etapa 12, revision 67:
-//     M-576 tuberias estilo Linux pipe/pipe2 con read/write
+//   3 version: devuelve 0x000C004A (etapa 12, revision 68:
+//     M-578 epoll estilo Linux epoll_create1/epoll_ctl/
+//     epoll_wait/epoll_pwait sobre descriptores y
+//     tuberias, sobre M-576 tuberias estilo Linux
+//     pipe/pipe2 con read/write
 //     reales sobre bufer en memoria por proceso, sobre
 //     M-575 descriptores de consola estilo Linux close/
 //     dup/dup2/dup3/fcntl/ioctl con tabla por proceso de
@@ -3370,7 +3373,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0049;
+const SYSCALL_VERSION: u64 = 0x000C_004A;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3609,6 +3612,31 @@ static PROC_PIPE_LEN: [[AtomicU64; PIPE_SLOTS]; PROC_SLOTS] =
 static PROC_PIPE_DATA: [[[AtomicU8; PIPE_CAP]; PIPE_SLOTS]; PROC_SLOTS] =
     [const { [const { [const { AtomicU8::new(0) }; PIPE_CAP] }; PIPE_SLOTS] };
         PROC_SLOTS];
+// Instancias epoll por proceso (M-578): 4 instancias
+// como descripciones nuevas 24+i en la tabla de M-575,
+// duplicables y cerrables como cualquier fd; cerrar el
+// ultimo descriptor libera la instancia y sus
+// vigilancias. Cada instancia guarda hasta 8
+// vigilancias declaradas: descripcion vigilada (0 =
+// hueco libre), eventos pedidos y data de 64 bits
+// exacta. Cada proceso nace sin instancias.
+const EPOLL_SLOTS: usize = 4;
+const EPOLL_WATCH_SLOTS: usize = 8;
+static PROC_EPOLL_DESC: [[[AtomicU64; EPOLL_WATCH_SLOTS]; EPOLL_SLOTS];
+    PROC_SLOTS] = [const {
+    [const { [const { AtomicU64::new(0) }; EPOLL_WATCH_SLOTS] };
+        EPOLL_SLOTS]
+}; PROC_SLOTS];
+static PROC_EPOLL_EVENTS: [[[AtomicU64; EPOLL_WATCH_SLOTS]; EPOLL_SLOTS];
+    PROC_SLOTS] = [const {
+    [const { [const { AtomicU64::new(0) }; EPOLL_WATCH_SLOTS] };
+        EPOLL_SLOTS]
+}; PROC_SLOTS];
+static PROC_EPOLL_DATA: [[[AtomicU64; EPOLL_WATCH_SLOTS]; EPOLL_SLOTS];
+    PROC_SLOTS] = [const {
+    [const { [const { AtomicU64::new(0) }; EPOLL_WATCH_SLOTS] };
+        EPOLL_SLOTS]
+}; PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -3982,6 +4010,18 @@ fn proc_register_state(state: u64) -> u64 {
     for tuberia in 0..PIPE_SLOTS {
         PROC_PIPE_HEAD[slot][tuberia].store(0, Ordering::Relaxed);
         PROC_PIPE_LEN[slot][tuberia].store(0, Ordering::Relaxed);
+    }
+    // M-578: proceso nuevo nace sin instancias epoll ni
+    // vigilancias; nada se hereda del hueco reciclado.
+    for instancia in 0..EPOLL_SLOTS {
+        for vigilancia in 0..EPOLL_WATCH_SLOTS {
+            PROC_EPOLL_DESC[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+            PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+            PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+        }
     }
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
@@ -6000,6 +6040,7 @@ fn linux_close(fd: u64) -> u64 {
     };
     PROC_FD[slot][fd as usize].store(0, Ordering::Relaxed);
     fd_limpiar_nonblock_si_ultimo(slot, entrada & 0xff);
+    epoll_limpiar_si_ultimo(slot, entrada & 0xff);
     0
 }
 
@@ -6044,6 +6085,7 @@ fn linux_dup2_comun(viejo: u64, nuevo: u64, cloexec: bool) -> u64 {
     );
     if reemplazada != 0 && reemplazada != entrada & 0xff {
         fd_limpiar_nonblock_si_ultimo(slot, reemplazada);
+        epoll_limpiar_si_ultimo(slot, reemplazada);
     }
     nuevo
 }
@@ -6099,7 +6141,9 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
         }
         3 => {
             // F_GETFL: modo honesto + O_NONBLOCK compartido.
-            let acceso = if fd_desc_lectura(descripcion) {
+            let acceso = if fd_desc_epoll(descripcion).is_some() {
+                2 // O_RDWR: un fd epoll, como Linux (M-578)
+            } else if fd_desc_lectura(descripcion) {
                 0
             } else {
                 1
@@ -6433,6 +6477,442 @@ unsafe fn linux_write_tuberia(
     PROC_PIPE_LEN[slot][tuberia]
         .store(len + n, Ordering::Relaxed);
     Some(n)
+}
+
+
+// ---------------- epoll estilo Linux (M-578) ----------------
+// Decimosexta pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574, los
+// descriptores de M-575 y las tuberias de M-576:
+// epoll_create1 (291), epoll_ctl (233), epoll_wait
+// (232) y epoll_pwait (281), lo que usa el netpoller de
+// Go para esperar descriptores sin girar. Cuatro
+// instancias por proceso como descripciones nuevas
+// 24+i en la tabla de 16 fds de M-575, duplicables y
+// cerrables como cualquier fd (un dup comparte la
+// instancia, cerrar el ultimo descriptor la libera con
+// sus vigilancias y una nueva nace vacia), cada una con
+// 8 vigilancias declaradas que guardan la descripcion
+// vigilada, los eventos pedidos y la data de 64 bits
+// exacta. Cada proceso nace sin instancias.
+// Semantica de Linux declarada, sin fingir:
+//   epoll_create1 acepta solo EPOLL_CLOEXEC (02000000,
+//     el O_CLOEXEC de siempre); otra bandera -22 EINVAL
+//     sin crear nada; tabla de fds llena o sin instancia
+//     libre -24 EMFILE sin crear nada; FD_CLOEXEC segun
+//     la bandera y dup lo limpia, como el resto.
+//   epoll_ctl ADD/MOD/DEL reales sobre la descripcion
+//     vigilada: ADD de una descripcion ya vigilada -17
+//     EEXIST (la clave es la descripcion, no el numero
+//     de fd, declarado: un dup de lo vigilado no se
+//     puede anadir dos veces), MOD/DEL de una no
+//     vigilada -2 ENOENT, op mala -22, epfd que no es
+//     epoll o fd vigilado invalido/cerrado -9 EBADF,
+//     vigilar cualquier fd epoll (el propio incluido)
+//     -40 ELOOP declarado, sin epoll anidado todavia,
+//     puntero de evento malo en ADD/MOD -14 EFAULT sin
+//     efectos, DEL ignora el puntero como el Linux
+//     moderno (nulo aceptado), capacidad de vigilancias
+//     llena -28 ENOSPC declarado y bit de evento
+//     desconocido -22 sin efectos. EPOLLET y
+//     EPOLLONESHOT se aceptan y se guardan, pero la
+//     entrega es siempre por nivel (level-triggered)
+//     declarado: no se finge edge-triggered ni oneshot;
+//     quien espera por nivel recibe el evento mientras
+//     siga listo, que es correcto y solo despierta de
+//     mas, como el netpoller de Go tolera re-verificando.
+//   epoll_wait devuelve los listos reales segun el
+//     estado: extremo de lectura de tuberia con datos
+//     EPOLLIN, vacia sin escritores EPOLLHUP (siempre
+//     reportado aunque no se pida, como Linux) y
+//     EPOLLRDHUP si se pidio, extremo de escritura con
+//     espacio EPOLLOUT, sin lectores EPOLLERR (siempre
+//     reportado, como Linux, sin EPOLLOUT), consola de
+//     salida escribible EPOLLOUT y consola de entrada
+//     sin datos nunca lista (read de consola sigue -38
+//     declarado). Solo se reporta lo pedido mas
+//     EPOLLERR/EPOLLHUP, con la data exacta de cada
+//     vigilancia en el struct epoll_event empaquetado
+//     de x86_64 (u32 eventos + u64 data en el byte 4,
+//     12 bytes por evento). maxevents <= 0 -22, epfd
+//     malo -9 y puntero malo con listos que escribir
+//     -14 sin escribir parcial. Sin listos devuelve 0
+//     con timeout 0, mayor o -1: no hay bloqueo real
+//     todavia, declarado igual que las tuberias de
+//     M-576, porque corre un solo programa y nadie
+//     produciria el evento mientras espera.
+//   epoll_pwait valida la mascara si viene (sigsetsize
+//     8 exacto o -22, puntero malo -14) y la ignora
+//     declarado, porque las senales se guardan sin
+//     entregarse todavia (M-573); el resto es epoll_wait.
+//   Cerrar el ultimo descriptor de una descripcion
+//     vigilada quita su vigilancia de todas las
+//     instancias, declarado; cerrar un dup mientras
+//     queda otro descriptor de la misma descripcion la
+//     mantiene, como la descripcion de Linux. No se
+//     afirma la semantica completa de descripciones
+//     compartidas entre procesos porque todavia no hay
+//     procesos que compartan tabla.
+//   read/write sobre un fd epoll dan -9 EBADF como
+//     Linux, ioctl (FIONREAD incluido) -25 ENOTTY sin
+//     fingir bytes y fcntl F_GETFL dice O_RDWR como
+//     Linux, con O_NONBLOCK guardado por descripcion
+//     declarado sin efecto porque la espera no bloquea.
+// Limites honestos: sin bloqueo real en epoll_wait, sin
+// edge-triggered ni oneshot de verdad, sin epoll
+// anidado, capacidad fija declarada de 4 instancias y
+// 8 vigilancias por proceso, sin archivos ni sockets
+// que vigilar todavia (consola y tuberias), read de
+// consola -38 declarado y el runtime Go aun no corre:
+// le faltan clone/hilos de verdad y una arena mayor;
+// sin WiFi real todavia.
+fn fd_desc_epoll(descripcion: u64) -> Option<usize> {
+    if (24..24 + EPOLL_SLOTS as u64).contains(&descripcion) {
+        Some((descripcion - 24) as usize)
+    } else {
+        None
+    }
+}
+
+// Al cerrarse el ultimo descriptor de una descripcion:
+// su vigilancia sale de todas las instancias y, si era
+// una instancia epoll, esta se libera con las suyas.
+fn epoll_limpiar_si_ultimo(slot: usize, descripcion: u64) {
+    if fd_descripcion_refs(slot, descripcion) != 0 {
+        return;
+    }
+    for instancia in 0..EPOLL_SLOTS {
+        for vigilancia in 0..EPOLL_WATCH_SLOTS {
+            if PROC_EPOLL_DESC[slot][instancia][vigilancia]
+                .load(Ordering::Relaxed)
+                == descripcion
+            {
+                PROC_EPOLL_DESC[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+                PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+                PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(instancia) = fd_desc_epoll(descripcion) {
+        for vigilancia in 0..EPOLL_WATCH_SLOTS {
+            PROC_EPOLL_DESC[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+            PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+            PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                .store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+fn linux_epoll_create1(banderas: u64) -> u64 {
+    // Solo EPOLL_CLOEXEC (02000000 = O_CLOEXEC).
+    if banderas & !0x8_0000 != 0 {
+        return (-22i64) as u64; // -EINVAL: sin crear nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-24i64) as u64; // -EMFILE: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // Instancia libre: ningun descriptor de su
+    // descripcion; nace sin vigilancias.
+    let mut elegida = None;
+    for instancia in 0..EPOLL_SLOTS {
+        if fd_descripcion_refs(slot, 24 + instancia as u64) == 0 {
+            elegida = Some(instancia);
+            break;
+        }
+    }
+    let instancia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    let descripcion = 24 + instancia as u64;
+    let fd = fd_asignar(slot, 0, descripcion, banderas & 0x8_0000 != 0);
+    if fd == (-24i64) as u64 {
+        return fd; // -EMFILE: tabla llena, sin crear nada
+    }
+    for vigilancia in 0..EPOLL_WATCH_SLOTS {
+        PROC_EPOLL_DESC[slot][instancia][vigilancia]
+            .store(0, Ordering::Relaxed);
+        PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+            .store(0, Ordering::Relaxed);
+        PROC_EPOLL_DATA[slot][instancia][vigilancia]
+            .store(0, Ordering::Relaxed);
+    }
+    PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize]
+        .store(0, Ordering::Relaxed);
+    fd
+}
+
+unsafe fn linux_epoll_ctl(
+    epfd: u64,
+    op: u64,
+    fd: u64,
+    evento: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada_ep = match fd_entry(slot, epfd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let instancia = match fd_desc_epoll(entrada_ep & 0xff) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: no es epoll
+    };
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: fd vigilado
+    };
+    let descripcion = entrada & 0xff;
+    if op != 1 && op != 2 && op != 3 {
+        return (-22i64) as u64; // -EINVAL: op desconocida
+    }
+    // Vigilar un fd epoll, el propio incluido: -ELOOP
+    // declarado, sin epoll anidado todavia.
+    if fd_desc_epoll(descripcion).is_some() {
+        return (-40i64) as u64; // -ELOOP
+    }
+    // Vigilancia existente de esa descripcion, si la hay.
+    let mut existente = None;
+    let mut libre = None;
+    for vigilancia in 0..EPOLL_WATCH_SLOTS {
+        let guardada = PROC_EPOLL_DESC[slot][instancia][vigilancia]
+            .load(Ordering::Relaxed);
+        if guardada == descripcion {
+            existente = Some(vigilancia);
+        } else if guardada == 0 && libre.is_none() {
+            libre = Some(vigilancia);
+        }
+    }
+    if op == 2 {
+        // DEL: el puntero se ignora, nulo aceptado como
+        // el Linux moderno.
+        return match existente {
+            Some(vigilancia) => {
+                PROC_EPOLL_DESC[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+                PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+                PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                    .store(0, Ordering::Relaxed);
+                0
+            }
+            None => (-2i64) as u64, // -ENOENT
+        };
+    }
+    // ADD/MOD leen el epoll_event empaquetado de x86_64
+    // (u32 eventos + u64 data en el byte 4, 12 bytes)
+    // entero antes de tocar nada: puntero malo -14 sin
+    // efectos.
+    if !user_buffer_ok(evento, 12) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let mut eventos: u32 = 0;
+    for i in 0..4u64 {
+        eventos |= (ptr::read_volatile((evento + i) as *const u8)
+            as u32)
+            << (8 * i);
+    }
+    let mut data: u64 = 0;
+    for i in 0..8u64 {
+        data |= (ptr::read_volatile((evento + 4 + i) as *const u8)
+            as u64)
+            << (8 * i);
+    }
+    // Bits conocidos: IN/PRI/OUT/ERR/HUP/RDHUP y
+    // ET/ONESHOT aceptados y guardados con entrega por
+    // nivel declarada; otro bit -22 sin efectos.
+    const CONOCIDOS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x2000
+        | 0x4000_0000 | 0x8000_0000;
+    if eventos & !CONOCIDOS != 0 {
+        return (-22i64) as u64; // -EINVAL: bit desconocido
+    }
+    if op == 1 {
+        if existente.is_some() {
+            return (-17i64) as u64; // -EEXIST
+        }
+        let vigilancia = match libre {
+            Some(v) => v,
+            None => return (-28i64) as u64, // -ENOSPC declarado
+        };
+        PROC_EPOLL_DESC[slot][instancia][vigilancia]
+            .store(descripcion, Ordering::Relaxed);
+        PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+            .store(eventos as u64, Ordering::Relaxed);
+        PROC_EPOLL_DATA[slot][instancia][vigilancia]
+            .store(data, Ordering::Relaxed);
+        0
+    } else {
+        // MOD
+        match existente {
+            Some(vigilancia) => {
+                PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+                    .store(eventos as u64, Ordering::Relaxed);
+                PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                    .store(data, Ordering::Relaxed);
+                0
+            }
+            None => (-2i64) as u64, // -ENOENT
+        }
+    }
+}
+
+// Eventos reales de una descripcion vigilada segun su
+// estado, sin filtrar por lo pedido todavia.
+fn epoll_listos(slot: usize, descripcion: u64) -> u32 {
+    const IN: u32 = 0x1;
+    const OUT: u32 = 0x4;
+    const ERR: u32 = 0x8;
+    const HUP: u32 = 0x10;
+    const RDHUP: u32 = 0x2000;
+    if descripcion == 1 {
+        // Consola de entrada sin datos: nunca lista,
+        // read sigue -38 declarado.
+        return 0;
+    }
+    if descripcion == 2 || descripcion == 3 {
+        return OUT; // consola de salida escribible
+    }
+    if let Some(tuberia) = fd_desc_tuberia(descripcion) {
+        let len = PROC_PIPE_LEN[slot][tuberia].load(Ordering::Relaxed);
+        if fd_desc_lectura(descripcion) {
+            let mut listos = 0;
+            if len > 0 {
+                listos |= IN;
+            }
+            if fd_descripcion_refs(slot, descripcion + 1) == 0 {
+                // Sin escritores: HUP siempre, RDHUP si
+                // se pidio, como Linux.
+                listos |= HUP | RDHUP;
+            }
+            return listos;
+        }
+        if fd_descripcion_refs(slot, descripcion - 1) == 0 {
+            // Sin lectores: ERR, como Linux, sin OUT.
+            return ERR;
+        }
+        if len < PIPE_CAP as u64 {
+            return OUT;
+        }
+        return 0; // llena: no lista para escribir
+    }
+    0
+}
+
+unsafe fn linux_epoll_wait(
+    epfd: u64,
+    eventos: u64,
+    maxevents: u64,
+    _timeout: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada_ep = match fd_entry(slot, epfd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let instancia = match fd_desc_epoll(entrada_ep & 0xff) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: no es epoll
+    };
+    let maximo = maxevents as u32 as i32;
+    if maximo <= 0 {
+        return (-22i64) as u64; // -EINVAL: maxevents <= 0
+    }
+    // Listos reales por nivel: lo pedido mas ERR/HUP,
+    // que Linux reporta siempre. Sin listos se devuelve
+    // 0 con cualquier timeout: sin bloqueo real todavia,
+    // declarado (un solo programa, nadie produciria el
+    // evento mientras espera).
+    let mut listos: [(u32, u64); EPOLL_WATCH_SLOTS] =
+        [(0, 0); EPOLL_WATCH_SLOTS];
+    let mut n: usize = 0;
+    for vigilancia in 0..EPOLL_WATCH_SLOTS {
+        if n >= maximo as usize {
+            break;
+        }
+        let descripcion = PROC_EPOLL_DESC[slot][instancia][vigilancia]
+            .load(Ordering::Relaxed);
+        if descripcion == 0 {
+            continue;
+        }
+        let pedidos = PROC_EPOLL_EVENTS[slot][instancia][vigilancia]
+            .load(Ordering::Relaxed) as u32;
+        let reales = epoll_listos(slot, descripcion);
+        let reportados = reales & (pedidos | 0x8 | 0x10);
+        if reportados != 0 {
+            listos[n] = (
+                reportados,
+                PROC_EPOLL_DATA[slot][instancia][vigilancia]
+                    .load(Ordering::Relaxed),
+            );
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0;
+    }
+    // El bufer entero de lo que se va a escribir se
+    // valida antes de escribir un byte: puntero malo
+    // -14 sin parcial.
+    if !user_buffer_ok(eventos, (n * 12) as u64) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    for i in 0..n {
+        let base = eventos + (i * 12) as u64;
+        for j in 0..4u64 {
+            ptr::write_volatile(
+                (base + j) as *mut u8,
+                (listos[i].0 >> (8 * j)) as u8,
+            );
+        }
+        for j in 0..8u64 {
+            ptr::write_volatile(
+                (base + 4 + j) as *mut u8,
+                (listos[i].1 >> (8 * j)) as u8,
+            );
+        }
+    }
+    n as u64
+}
+
+unsafe fn linux_epoll_pwait(
+    epfd: u64,
+    eventos: u64,
+    maxevents: u64,
+    timeout: u64,
+    mascara: u64,
+    tamano_mascara: u64,
+) -> u64 {
+    // La mascara se valida si viene y se ignora
+    // declarado: las senales se guardan sin entregarse
+    // todavia (M-573).
+    if mascara != 0 {
+        if tamano_mascara != 8 {
+            return (-22i64) as u64; // -EINVAL: sigsetsize
+        }
+        if !user_buffer_ok(mascara, 8) {
+            return (-14i64) as u64; // -EFAULT
+        }
+    }
+    linux_epoll_wait(epfd, eventos, maxevents, timeout)
 }
 
 // ---------------- futex minimo estilo Linux (M-557) ----------------
@@ -6797,8 +7277,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 67,
-//     0x000C0049), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 68,
+//     0x000C004A), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6830,8 +7310,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.67",
-        b"#67 ChaseOS ABI 0x000C0049",
+        b"12.68",
+        b"#68 ChaseOS ABI 0x000C004A",
         b"x86_64",
         b"(none)",
     ];
@@ -7455,6 +7935,28 @@ extern "C" fn chase_linux_syscall_handler(
             // O_NONBLOCK, extremos en la tabla (M-576).
             linux_pipe2(arg1, arg2)
         }
+        291 => {
+            // epoll_create1(banderas): solo EPOLL_CLOEXEC,
+            // instancia en la tabla (M-578).
+            linux_epoll_create1(arg1)
+        }
+        233 => unsafe {
+            // epoll_ctl(epfd, op, fd, evento): ADD/MOD/DEL
+            // reales sobre la descripcion vigilada.
+            linux_epoll_ctl(arg1, arg2, arg3, arg4)
+        },
+        232 => unsafe {
+            // epoll_wait(epfd, eventos, maxevents,
+            // timeout): listos reales por nivel, sin
+            // bloqueo real todavia declarado.
+            linux_epoll_wait(arg1, arg2, arg3, arg4)
+        },
+        281 => unsafe {
+            // epoll_pwait(epfd, eventos, maxevents,
+            // timeout, mascara, sigsetsize): mascara
+            // validada e ignorada declarada.
+            linux_epoll_pwait(arg1, arg2, arg3, arg4, arg5, arg6)
+        },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
@@ -8752,7 +9254,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0049",
+    "cmp rax, 0x000c004a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -18188,6 +18690,22 @@ unsafe fn report_loader() {
     // -24 sin crear y reutilizacion de la tuberia
     // liberada naciendo vacia, y sale 105 por exit_group.
     let tubo_elf = loader_run(b"TUBO.ELF");
+    // M-578: EPOLL.ELF (init-epoll/epoll.c, -pie)
+    // verifica epoll desde anillo 3: epoll_create1 con
+    // EPOLL_CLOEXEC y errores exactos sin crear nada,
+    // epoll_ctl ADD/MOD/DEL con -17/-2/-22/-9/-40/-14/
+    // -28 exactos y DEL con nulo, epoll_wait con listos
+    // reales de tuberia y consola, HUP/ERR siempre
+    // reportados, RDHUP pedido, data exacta, nivel
+    // disparado declarado sin fingir ET/ONESHOT, timeout
+    // sin bloqueo real declarado, epoll_pwait con
+    // mascara validada e ignorada, read/write/ioctl
+    // sobre el fd epoll honestos, cerrar el ultimo
+    // descriptor quitando la vigilancia, dup compartiendo
+    // la instancia y liberacion al cerrar el ultimo,
+    // capacidad de vigilancias e instancias declarada, y
+    // sale 106 por exit_group.
+    let epoll_elf = loader_run(b"EPOLL.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -18444,6 +18962,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_TUBERIA_OK\n");
     } else {
         print("cargador: la verificacion tuberias Linux no paso, sin OK\n");
+    }
+    // M-578: el marcador epoll solo sale si EPOLL.ELF
+    // salio 106 (epoll_create1/epoll_ctl/epoll_wait/
+    // epoll_pwait verificados en anillo 3 sobre
+    // descriptores y tuberias) y el nucleo sigue vivo en
+    // la version nueva.
+    if epoll_elf == Ok(106) && alive_version == SYSCALL_VERSION {
+        print("cargador: epoll Linux epoll_create1/epoll_ctl/epoll_wait/epoll_pwait verificadas, nivel disparado sin bloqueo real todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_EPOLL_OK\n");
+    } else {
+        print("cargador: la verificacion epoll Linux no paso, sin OK\n");
     }
 }
 
