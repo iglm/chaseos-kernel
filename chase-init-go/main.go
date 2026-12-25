@@ -16,6 +16,16 @@
 // el arranque (selector 2); otro selector devuelve -22 y un
 // RTC fuera de rango devuelve -5 sin inventar fecha.
 // Verificada desde anillo 3 con CHASEOS_RUST_INIT_CLOCK_OK.
+// Contrato de registro (M-493): encima del kernel propio la
+// llamada 16 registro anexa una linea imprimible de 1 a 128
+// bytes a un registro acotado de 4096 bytes en memoria del
+// nucleo, con prefijo de fecha/hora RTC, segundos desde el
+// arranque y pid puesto por el nucleo; devuelve los bytes
+// anexados con prefijo, -22 si el texto no es imprimible o
+// la longitud sale de rango, -14 si el bufer sale del rango
+// del proceso y -28 si la linea no cabe entera (sin rotacion
+// ni disco todavia). El comando `registro` lo relee.
+// Verificada desde anillo 3 con CHASEOS_RUST_INIT_LOG_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

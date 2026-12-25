@@ -703,6 +703,31 @@ aplique, prueba en hardware real declarada como tal.
    ampliado) o la siguiente ventanilla que le falte
    (escritura de archivos o red para el init); WiFi chip
    por chip sigue esperando hardware real.
+6af. ✅ M-493 llamada 16 registro fechado para el init
+   (2026-12-24): linea imprimible de 1 a 128 bytes anexada
+   a un registro acotado de 4096 bytes en memoria, con
+   prefijo del nucleo (fecha/hora RTC, segundos desde el
+   arranque y pid); no imprimible o longitud fuera de
+   rango `-22`, bufer fuera del rango del proceso `-14`,
+   sin caber entera `-28` sin escritura parcial, comando
+   `registro` relee. Version de la ventanilla
+   `0x000C0019`. En QEMU: anexado 62 bytes desde anillo 0,
+   rechazos `-22`, linea del init desde anillo 3 con su
+   pid antes de salir 42, `registro` mostro 3 lineas y
+   185 bytes; `chase-init-go` documenta el contrato.
+   Marcador `CHASEOS_RUST_INIT_LOG_OK`. Suite: 93
+   derivados, 92 exigibles, 1 exento ath9k, 1001 ticks/s,
+   EFI 621568 bytes. Limites: solo memoria (se pierde al
+   apagar), sin rotacion ni persistencia en disco todavia,
+   el binario Go aun no corre encima (sin ELF ni
+   relocalizacion), sin hubs, sin WiFi real todavia.
+   Evidencia
+   `evidencia/prueba-qemu-m493-init-log-2026-12-24.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado), persistir el registro en disco acotado o la
+   ventanilla de red para el init; WiFi chip por chip
+   sigue esperando hardware real.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

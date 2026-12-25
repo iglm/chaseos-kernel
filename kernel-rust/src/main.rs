@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0018 (etapa 12, revision 24:
-//     M-491 con llamada 15 reloj para el init de Chase Go).
+//   3 version: devuelve 0x000C0019 (etapa 12, revision 25:
+//     M-493 con llamada 16 registro fechado para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -2987,6 +2987,19 @@ unsafe fn idt_init() {
 //     ni reloj de anfitrion; fecha y hora son dos lecturas,
 //     asi que a medianoche pueden caer en dias distintos,
 //     limite declarado.
+//  16 registro (M-493): rdi = puntero, rsi = longitud
+//     (1..=128, solo ASCII imprimible 0x20..=0x7E, sin saltos
+//     de linea inyectables); el nucleo antepone fecha y hora
+//     RTC, segundos desde el arranque y pid de quien llama, y
+//     anexa la linea a un registro acotado de 4096 bytes en
+//     memoria que el comando `registro` relee. Devuelve los
+//     bytes anexados con prefijo y salto final. Nulo o
+//     longitud fuera de rango o texto no imprimible devuelve
+//     -22, desde anillo 3 un bufer fuera de su rango -14, y
+//     si la linea no cabe entera devuelve -28 sin escribir
+//     nada a medias: todavia no hay rotacion ni disco, limite
+//     declarado. Es donde el init deja constancia fechada
+//     antes de tener archivo escribible propio.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -2995,7 +3008,14 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0018;
+const SYSCALL_VERSION: u64 = 0x000C_0019;
+// Registro fechado del init (M-493, llamada 16): bufer acotado
+// en memoria del nucleo, solo anexar, sin rotacion todavia.
+const LOG_MAX: usize = 4096;
+const LOG_LINE_MAX: u64 = 128;
+static mut LOG_BUF: [u8; LOG_MAX] = [0; LOG_MAX];
+static mut LOG_LEN: usize = 0;
+static mut LOG_LINES: u64 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -3380,6 +3400,74 @@ fn user_buffer_ok(arg1: u64, arg2: u64) -> bool {
     }
 }
 
+// Anexa una linea al registro fechado (M-493). El prefijo lo
+// pone el nucleo, no quien llama: fecha/hora RTC (o sin-rtc si
+// el RTC no verifica, sin inventar fecha), segundos desde el
+// arranque y pid (0 = nucleo). Si la linea entera no cabe en
+// lo que queda del bufer, no se escribe nada y se devuelve
+// Err(-28): un registro a medias enganaria al leerlo.
+unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
+    let mut line = [0u8; 192];
+    let mut n = 0usize;
+    let mut push = |line: &mut [u8; 192], n: &mut usize, b: u8| {
+        line[*n] = b;
+        *n += 1;
+    };
+    let mut push_num = |line: &mut [u8; 192], n: &mut usize, mut v: u64, width: usize| {
+        let mut digits = [b'0'; 20];
+        let mut d = 0usize;
+        if v == 0 {
+            d = 1;
+        }
+        while v > 0 {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+        }
+        let total = core::cmp::max(d, width);
+        for i in (0..total).rev() {
+            let b = if i < d { digits[i] } else { b'0' };
+            line[*n] = b;
+            *n += 1;
+        }
+    };
+    push(&mut line, &mut n, b'[');
+    match rtc_now() {
+        Some((year, month, day, hour, min, sec)) => {
+            push_num(&mut line, &mut n, year * 10_000 + month * 100 + day, 8);
+            push(&mut line, &mut n, b' ');
+            push_num(&mut line, &mut n, hour * 10_000 + min * 100 + sec, 6);
+        }
+        None => {
+            for &b in b"sin-rtc" {
+                push(&mut line, &mut n, b);
+            }
+        }
+    }
+    for &b in b" +" {
+        push(&mut line, &mut n, b);
+    }
+    push_num(&mut line, &mut n, APIC_TICKS.load(Ordering::Relaxed) / 1000, 1);
+    for &b in b"s pid " {
+        push(&mut line, &mut n, b);
+    }
+    push_num(&mut line, &mut n, pid, 1);
+    for &b in b"] " {
+        push(&mut line, &mut n, b);
+    }
+    for &b in text {
+        push(&mut line, &mut n, b);
+    }
+    push(&mut line, &mut n, b'\n');
+    if LOG_LEN + n > LOG_MAX {
+        return Err(-28);
+    }
+    LOG_BUF[LOG_LEN..LOG_LEN + n].copy_from_slice(&line[..n]);
+    LOG_LEN += n;
+    LOG_LINES += 1;
+    Ok(n)
+}
+
 #[no_mangle]
 extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u64) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3692,6 +3780,35 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             2 => APIC_TICKS.load(Ordering::Relaxed) / 1000,
             _ => (-22i64) as u64,
         },
+        // 16 registro (M-493): ver la ABI arriba. El texto se
+        // valida entero antes de tocar el registro: un byte
+        // no imprimible (incluido el salto de linea) rechaza
+        // la linea completa sin anexar nada.
+        16 => {
+            if arg1 == 0 || arg2 == 0 || arg2 > LOG_LINE_MAX {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            let mut text = [0u8; LOG_LINE_MAX as usize];
+            for i in 0..arg2 {
+                let byte = unsafe { ptr::read_volatile((arg1 + i) as *const u8) };
+                if !(0x20..=0x7E).contains(&byte) {
+                    return (-22i64) as u64;
+                }
+                text[i as usize] = byte;
+            }
+            let pid = if caller_cs & 3 == 3 {
+                CURRENT_PID.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            match unsafe { log_append(pid, &text[..arg2 as usize]) } {
+                Ok(n) => n as u64,
+                Err(e) => e as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -3904,6 +4021,22 @@ unsafe fn report_syscall() {
     print(" selector invalido devolvio ");
     print_i64(clock_bad as i64);
     print(" (llamada 15, fecha/hora RTC y arranque)\n");
+    // M-493: llamada 16 registro desde anillo 0; el programa
+    // de anillo 3 anexa tambien su linea antes de salir 42 y
+    // el comando `registro` relee ambas con su prefijo.
+    let log_msg = b"registro desde anillo 0 (syscall)";
+    let log_written = syscall(16, log_msg.as_ptr() as u64, log_msg.len() as u64);
+    let log_bad_len = syscall(16, log_msg.as_ptr() as u64, LOG_LINE_MAX + 1);
+    let log_bad_byte = syscall(16, b"salto\ninterno".as_ptr() as u64, 13);
+    print("syscall registro anexado bytes ");
+    print_u64(log_written);
+    print(" lineas ");
+    print_u64(LOG_LINES);
+    print(" longitud invalida devolvio ");
+    print_i64(log_bad_len as i64);
+    print(" no imprimible devolvio ");
+    print_i64(log_bad_byte as i64);
+    print(" (llamada 16, registro fechado del init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -3942,7 +4075,10 @@ unsafe fn report_syscall() {
         && clock_time <= 235959
         && clock_uptime < 86400
         && clock_bad as i64 == -22
-        && after == before + 27
+        && log_written > log_msg.len() as u64
+        && log_bad_len as i64 == -22
+        && log_bad_byte as i64 == -22
+        && after == before + 30
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4003,7 +4139,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0018",
+    "cmp rax, 0x000c0019",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -4252,6 +4388,32 @@ global_asm!(
     "int 0x80",
     "cmp rax, -22",
     "jne 3f",
+    // M-493: llamada 16 registro desde anillo 3, como la
+    // usara el init: anexa su linea fechada (el retorno trae
+    // prefijo y salto, asi que supera el texto), un salto de
+    // linea inyectado devuelve -22 y un puntero al nucleo
+    // -14, sin anexar nada en ninguno de los dos rechazos.
+    "mov rax, 16",
+    "lea rdi, [rip + chase_user_log_msg]",
+    "lea rsi, [rip + chase_user_log_msg_end]",
+    "sub rsi, rdi",
+    "int 0x80",
+    "cmp rax, rsi",
+    "jbe 3f",
+    "cmp rax, 192",
+    "ja 3f",
+    "mov rax, 16",
+    "lea rdi, [rip + chase_user_msg]",
+    "mov rsi, 36",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 16",
+    "mov rdi, 0x1000",
+    "mov rsi, 8",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -4263,6 +4425,9 @@ global_asm!(
     "chase_user_msg:",
     ".ascii \"usuario anillo 3: hola por int 0x80\\n\"",
     "chase_user_msg_end:",
+    "chase_user_log_msg:",
+    ".ascii \"init anillo 3 listo (llamada 16)\"",
+    "chase_user_log_msg_end:",
     "chase_user_program_end:",
 );
 
@@ -6053,6 +6218,26 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_CLOCK_OK\n");
     } else {
         print("usuario reloj: la llamada 15 no verifico, sin OK\n");
+    }
+    // M-493: el programa normal solo salio 42 si la llamada
+    // 16 anexo su linea desde anillo 3 y rechazo el salto
+    // inyectado y el puntero al nucleo; aqui el nucleo relee
+    // el registro y exige la linea del init con su pid y la
+    // de anillo 0 antes de emitir el marcador.
+    let log_text = core::str::from_utf8_unchecked(&LOG_BUF[..LOG_LEN]);
+    print("usuario registro lineas ");
+    print_u64(LOG_LINES);
+    print(" bytes ");
+    print_u64(LOG_LEN as u64);
+    print(" (llamada 16 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && LOG_LINES >= 2
+        && log_text.contains("] init anillo 3 listo (llamada 16)\n")
+        && log_text.contains("pid 0] registro desde anillo 0 (syscall)\n")
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_OK\n");
+    } else {
+        print("usuario registro: la llamada 16 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -18927,6 +19112,7 @@ unsafe fn print_help() {
     print("  audio     AC97: tono 440 Hz por DMA y microfono con nivel RMS\n");
     print("  usb       xHCI: enumeracion EP0 y teclado HID persistente a la terminal\n");
     print("  syscall   puerta int 0x80: escribir, ticks, version, errores\n");
+    print("  registro  registro fechado del init (llamada 16, acotado en memoria)\n");
     print("  rng       entropia: virtio-rng, RDRAND/RDSEED, llamada 12 aleatorio\n");
     print("  usuario   programa anillo 3 (sale 42, duerme 50 ticks), #PF (139) y #UD (132) recuperados\n");
     print("  cargador  prueba CHX1 desde FAT: rechazos limpios y PROG.CHX en anillo 3 (sale 77)\n");
@@ -19060,6 +19246,19 @@ unsafe fn execute(line: &[u8]) {
         report_audio();
     } else if eq(cmd, "usb") || eq(cmd, "xhci") {
         report_usb();
+    } else if eq(cmd, "registro") {
+        // M-493: relee el registro fechado que anexa la
+        // llamada 16 (init y nucleo), tal cual quedo.
+        print("registro fechado: lineas ");
+        print_u64(LOG_LINES);
+        print(" bytes ");
+        print_u64(LOG_LEN as u64);
+        print(" de ");
+        print_u64(LOG_MAX as u64);
+        print("\n");
+        if LOG_LEN > 0 {
+            print(core::str::from_utf8_unchecked(&LOG_BUF[..LOG_LEN]));
+        }
     } else if eq(cmd, "syscall") || eq(cmd, "llamadas") {
         report_syscall();
     } else if eq(cmd, "rng") || eq(cmd, "aleatorio") || eq(cmd, "entropia") {

@@ -1723,3 +1723,35 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   ni relocalización), sin hubs, sin WiFi real todavía.
   Evidencia
   `evidencia/prueba-qemu-m491-init-clock-2026-12-24.log`.
+- **Llamada 16 registro fechado para el init** (M-493,
+  marcador `CHASEOS_RUST_INIT_LOG_OK`, versión de la
+  ventanilla `0x000C0019`): el init ya podía leer RAM
+  (llamada 14) y reloj (llamada 15); ahora puede dejar
+  constancia fechada sin archivo escribible todavía. La
+  llamada 16 anexa una línea imprimible de 1 a 128 bytes
+  a un registro acotado de 4096 bytes en memoria del
+  núcleo, con prefijo puesto por el núcleo (fecha y hora
+  RTC, segundos desde el arranque y pid de quien llama)
+  y devuelve los bytes anexados con prefijo y salto
+  final. Texto no imprimible (incluido un salto de línea
+  inyectado) o longitud fuera de rango devuelve `-22`,
+  un búfer fuera del rango del proceso `-14`, y si la
+  línea no cabe entera `-28` sin escribir nada a medias;
+  el comando `registro` relee lo anexado. En QEMU:
+  `syscall registro anexado bytes 62 lineas 1 longitud
+  invalida devolvio -22 no imprimible devolvio -22`, el
+  programa de anillo 3 anexó `init anillo 3 listo
+  (llamada 16)` con su pid y rechazó el salto inyectado
+  y el puntero al núcleo antes de salir 42, y `registro`
+  mostró 3 líneas y 185 bytes (la de anillo 0 y las dos
+  corridas de `usuario`). `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 93
+  marcadores derivados, 92 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 1001 ticks/s,
+  EFI 621568 bytes. Límites honestos: el registro vive
+  solo en memoria (se pierde al apagar), sin rotación
+  (lleno devuelve `-28`), sin persistencia en disco
+  todavía, el binario Go todavía no corre encima (sin
+  ELF ni relocalización), sin hubs, sin WiFi real
+  todavía. Evidencia
+  `evidencia/prueba-qemu-m493-init-log-2026-12-24.log`.
