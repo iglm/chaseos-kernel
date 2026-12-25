@@ -2174,3 +2174,47 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   hubs, sin WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m510-init-dhcp-renovacion-debida-2026-12-25.log`.
+- **Temporizador automático de renovación DHCP para el
+  init** (M-511, marcador
+  `CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK`, versión de la
+  ventanilla `0x000C0027`): la llamada 27 arma un disparo
+  único para cuando llegue el T1 (la mitad del arriendo):
+  selector 1 arma y devuelve los segundos hasta el disparo
+  (0 si ya toca, o sin tarjeta/arriendo sin armar nada),
+  0 desarma (1 si estaba armado), 2 consulta si está
+  armado y 3 cuenta los disparos que renovaron de verdad;
+  selector desconocido o segundo argumento distinto de
+  cero devuelve -22 sin cambiar nada. Al llegar el T1 el
+  reposo de la terminal renueva solo con el mismo Request
+  verificado de la llamada 23, cuenta el disparo y se
+  desarma (el init lo rearma tras cada renovación, como
+  una alarma de un solo disparo, y así nunca gira
+  renovando en bucle); sin respuesta queda armado y
+  reintenta como mucho cada 60 s, un NAK verificado lo
+  desarma, y detener la tarjeta (25) o liberar el
+  arriendo (26) también. En QEMU el disparo real se probó
+  encogiendo el arriendo guardado a 2 s para simular la
+  llegada del T1 sin esperar 12 horas:
+  `dhcp renovacion automatica: arriendo renovado restante
+  s 86400 disparos 1` y `syscall dhcp temporizador armado
+  1 disparos 1 toca en s 43200 restante s 86400` en anillo
+  0, y el programa de anillo 3 armó y consultó el
+  temporizador antes de salir 42, con la repetición del
+  núcleo en los mismos valores. La prueba destapó y se
+  corrigió un defecto real: armar con menos de 60 s de
+  arranque saturaba el último intento a cero y la puerta
+  de reintento bloqueaba el primer disparo hasta el
+  minuto de encendido; ahora la resta es envolvente.
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 107 marcadores derivados, 106
+  exigibles en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 1021 ticks/s, EFI 651264 bytes.
+  Límites honestos: el disparo ocurre en el reposo de la
+  terminal, no en una IRQ, así que un comando largo lo
+  retrasa hasta volver al prompt; las colas quedan en la
+  arena sin reutilizar en cada ciclo iniciar/detener,
+  solo virtio-net legacy, el binario Go todavía no corre
+  encima (sin ELF ni relocalización), sin hubs, sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m511-init-dhcp-temporizador-2026-12-25.log`.

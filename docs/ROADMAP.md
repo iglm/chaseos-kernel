@@ -1113,6 +1113,39 @@ aplique, prueba en hardware real declarada como tal.
    disco acotado; WiFi chip por chip sigue esperando
    hardware real.
 
+6at. ✅ M-511 temporizador automatico de renovacion DHCP
+   (2026-12-25): la llamada 27 arma un disparo unico para
+   el T1 (selector 1 devuelve los segundos hasta el
+   disparo, 0 desarma, 2 consulta, 3 cuenta disparos;
+   selector o argumento invalido -22 sin cambiar nada).
+   Al llegar el T1 el reposo de la terminal renueva solo
+   con el Request verificado de la llamada 23, cuenta el
+   disparo y se desarma; el init rearma tras cada
+   renovacion. Sin respuesta reintenta cada 60 s; NAK,
+   detener (25) o liberar (26) lo desarma. Version de la
+   ventanilla `0x000C0027`. En QEMU el disparo real se
+   probo encogiendo el arriendo guardado a 2 s para
+   simular el T1: renovo contra el servidor, disparos 1,
+   armado de nuevo con toca en s 43200, en anillo 0,
+   anillo 3 y repeticion del nucleo. La prueba destapo un
+   defecto real corregido: armar con menos de 60 s de
+   arranque bloqueaba el primer disparo hasta el minuto
+   de encendido por saturacion a cero; resta envolvente.
+   Marcador `CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK`.
+   Suite: 107 derivados, 106 exigibles, 1 exento ath9k,
+   1021 ticks/s, EFI 651264 bytes. Limites: disparo en el
+   reposo de la terminal y no en IRQ (un comando largo
+   lo retrasa), colas en la arena sin reutilizar por
+   ciclo, solo virtio-net legacy, el binario Go aun no
+   corre encima (sin ELF ni relocalizacion), sin hubs,
+   sin WiFi real todavia. Evidencia
+   `evidencia/prueba-qemu-m511-init-dhcp-temporizador-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para este
+   espacio de usuario (ELF/relocalizacion o formato CHX
+   ampliado) o persistencia del registro en disco
+   acotado; WiFi chip por chip sigue esperando hardware
+   real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

@@ -176,6 +176,23 @@
 // (selector 11); el temporizador automatico en el nucleo
 // todavia no existe. Verificado desde anillo 3 con
 // CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK.
+// Contrato de temporizador automatico de renovacion DHCP
+// (M-511): la llamada 27 con rsi en 0 (otro valor o
+// selector desconocido devuelve -22 sin cambiar nada):
+// selector 0 desarma (1 si estaba armado), 1 arma un
+// disparo unico para el T1 sobre la tarjeta y el arriendo
+// guardados y devuelve los segundos hasta el disparo (0
+// si ya toca, o sin tarjeta/arriendo sin armar nada), 2
+// consulta si esta armado y 3 cuenta los disparos que
+// renovaron de verdad. Al llegar el T1 el nucleo renueva
+// solo en el reposo de la terminal, cuenta el disparo y
+// se desarma: el init lo rearma tras cada renovacion. Sin
+// respuesta queda armado y reintenta cada 60 s; detener
+// la tarjeta (25) o liberar el arriendo (26) lo desarma.
+// Verificado desde anillo 3 con
+// CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK, con el disparo
+// real probado encogiendo el arriendo guardado para
+// simular la llegada del T1.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

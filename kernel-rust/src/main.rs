@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0026 (etapa 12, revision 38:
-//     M-510 con selectores 12/13 de renovacion DHCP debida).
+//   3 version: devuelve 0x000C0027 (etapa 12, revision 39:
+//     M-511 con temporizador automatico de renovacion DHCP).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3193,6 +3193,29 @@ unsafe fn idt_init() {
 //     red avisando al servidor en vez de dejar vencer el
 //     arriendo en silencio; que el servidor lo procese no
 //     se puede verificar sin respuesta, limite declarado.
+//  27 temporizador automatico de renovacion DHCP (M-511):
+//     rdi = selector, rsi debe ser 0 (otro valor, o selector
+//     desconocido, devuelve -22 sin cambiar nada).
+//     0 desarmar: devuelve 1 si estaba armado, 0 si no.
+//     1 armar: sobre la tarjeta y el arriendo guardados
+//     arma un disparo unico para cuando llegue el T1 (la
+//     mitad del arriendo, selector 12 de la llamada 18) y
+//     devuelve los segundos hasta ese disparo (0 si ya
+//     toca); sin tarjeta o sin arriendo devuelve 0 y no
+//     arma nada. 2 consultar: 1 armado, 0 no. 3 contador
+//     de disparos automaticos que renovaron de verdad.
+//     Al llegar el T1 el bucle en reposo de la terminal
+//     renueva solo (mismo Request verificado de la llamada
+//     23), cuenta el disparo y se desarma: el init vuelve
+//     a armarlo tras cada renovacion, como una alarma de
+//     un solo disparo, y asi nunca gira renovando en
+//     bucle. Si el servidor no responde queda armado y
+//     reintenta como mucho cada 60 s; un NAK verificado
+//     invalida el arriendo y lo desarma. Detener la
+//     tarjeta (25) o liberar el arriendo (26) tambien lo
+//     desarma. Limite declarado: el disparo ocurre en el
+//     reposo de la terminal, no en una IRQ: un comando
+//     largo lo retrasa hasta volver al prompt.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3201,7 +3224,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0026;
+const SYSCALL_VERSION: u64 = 0x000C_0027;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3223,6 +3246,12 @@ static mut DHCP_DNS: [u8; 4] = [0; 4];
 static mut DHCP_SERVER: [u8; 4] = [0; 4];
 static mut DHCP_LEASE_SECS: u32 = 0;
 static mut DHCP_ACQUIRED_TICK: u64 = 0;
+// Temporizador automatico de renovacion DHCP (M-511,
+// llamada 27): disparo unico armado por el init para el
+// T1; el reposo de la terminal lo dispara y lo desarma.
+static mut DHCP_AUTO_RENEW_ARMED: bool = false;
+static mut DHCP_AUTO_RENEW_COUNT: u64 = 0;
+static mut DHCP_AUTO_RENEW_LAST_TICK: u64 = 0;
 // Tarjeta virtio-net persistente (M-502): el comando `red`,
 // cuando ARP verifica, ya no reinicia el dispositivo ni
 // devuelve las colas a la arena; guarda aqui io, colas
@@ -3772,6 +3801,72 @@ unsafe fn dhcp_renewal_due() -> bool {
         .saturating_sub(DHCP_ACQUIRED_TICK)
         / 1000;
     elapsed >= DHCP_LEASE_SECS as u64 / 2
+}
+
+// Temporizador automatico de renovacion DHCP (M-511,
+// llamada 27): armar guarda el disparo unico para el T1 y
+// deja el ultimo intento 60 s en el pasado, para que un
+// arriendo ya debido dispare en el primer reposo y no
+// espere un minuto. La resta es envolvente (wrapping):
+// con menos de 60 s de arranque, saturar a cero dejaria
+// el ultimo intento en el tick 0 y la puerta de 60 s del
+// disparo bloquearia el primer disparo hasta el minuto
+// de arranque (medido en QEMU, M-511). Sin tarjeta o sin
+// arriendo no arma.
+unsafe fn dhcp_auto_renew_arm() -> u64 {
+    if !NET_LIVE || !DHCP_LEASE_VALID {
+        return 0;
+    }
+    DHCP_AUTO_RENEW_ARMED = true;
+    DHCP_AUTO_RENEW_LAST_TICK = APIC_TICKS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(60_000);
+    dhcp_renewal_due_in_secs()
+}
+
+// Disparo del temporizador (M-511): lo llama el reposo de
+// la terminal en cada vuelta y la prueba de anillo 0 con
+// el arriendo encogido para simular la llegada del T1
+// sin esperar medio arriendo. Devuelve true si
+// intento renovar (y ya imprimio el resultado); false si
+// no tocaba, no estaba armado o aun no pasan 60 s desde
+// el intento anterior. Renueva con el mismo Request
+// verificado de la llamada 23; al renovar cuenta el
+// disparo y se desarma (un solo disparo: el init rearma).
+// Sin respuesta queda armado para reintentar cada 60 s;
+// un NAK invalida el arriendo y lo desarma. Se llama con
+// interrupciones vivas y las deja vivas: la renovacion
+// hace cli al volver y aqui se restaura sti.
+unsafe fn dhcp_auto_renew_poll() -> bool {
+    if !DHCP_AUTO_RENEW_ARMED
+        || !NET_LIVE
+        || !DHCP_LEASE_VALID
+        || !dhcp_renewal_due()
+    {
+        return false;
+    }
+    let now = APIC_TICKS.load(Ordering::Relaxed);
+    if now.wrapping_sub(DHCP_AUTO_RENEW_LAST_TICK) < 60_000 {
+        return false;
+    }
+    DHCP_AUTO_RENEW_LAST_TICK = now;
+    let remaining = dhcp_renew_persistent();
+    asm!("sti", options(nomem, nostack));
+    if remaining > 0 {
+        DHCP_AUTO_RENEW_ARMED = false;
+        DHCP_AUTO_RENEW_COUNT += 1;
+        print("\ndhcp renovacion automatica: arriendo renovado restante s ");
+        print_u64(remaining);
+        print(" disparos ");
+        print_u64(DHCP_AUTO_RENEW_COUNT);
+        print(" (temporizador de un disparo, llamada 27)\n");
+    } else if !DHCP_LEASE_VALID {
+        DHCP_AUTO_RENEW_ARMED = false;
+        print("\ndhcp renovacion automatica: servidor rechazo el arriendo, temporizador desarmado (llamada 27)\n");
+    } else {
+        print("\ndhcp renovacion automatica: sin respuesta, reintento en 60 s (llamada 27)\n");
+    }
+    true
 }
 
 // IPv4 empaquetada para la llamada 18: (a<<24)|(b<<16)|
@@ -4510,6 +4605,36 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
             }
             unsafe { dhcp_release_persistent() }
         }
+        // 27 temporizador automatico de renovacion DHCP
+        // (M-511): ver la ABI arriba. Selector desconocido
+        // o rsi distinto de cero devuelve -22 sin cambiar
+        // el estado del temporizador.
+        27 => {
+            if arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            match arg1 {
+                0 => unsafe {
+                    let estaba = DHCP_AUTO_RENEW_ARMED;
+                    DHCP_AUTO_RENEW_ARMED = false;
+                    if estaba {
+                        1
+                    } else {
+                        0
+                    }
+                },
+                1 => unsafe { dhcp_auto_renew_arm() },
+                2 => unsafe {
+                    if DHCP_AUTO_RENEW_ARMED {
+                        1
+                    } else {
+                        0
+                    }
+                },
+                3 => unsafe { DHCP_AUTO_RENEW_COUNT },
+                _ => (-22i64) as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5008,6 +5133,66 @@ unsafe fn report_syscall() {
     print(" restante s ");
     print_u64(dhcp_due_remaining);
     print(" (llamada 18 selectores 12/13, reloj de renovacion DHCP para el init)\n");
+    // M-511: temporizador automatico de renovacion DHCP
+    // desde anillo 0: selector y argumento invalidos -22
+    // sin armar, armar devuelve los segundos hasta el T1,
+    // consultar 1, desarmar 1 y consultar 0. Despues el
+    // disparo real: se encoge el arriendo guardado a 2 s
+    // con adquisicion hace 2 s para simular la llegada del
+    // T1 sin esperar 12 horas (atrasar el tick medio
+    // arriendo saturaria a cero con menos de 12 horas de
+    // arranque y no simularia nada), se arma (devuelve 0,
+    // ya toca) y se
+    // llama al mismo dhcp_auto_renew_poll que usa el
+    // reposo de la terminal: debe renovar de verdad contra
+    // el servidor, contar el disparo, desarmarse solo y
+    // dejar el arriendo fresco. Si el disparo fallara se
+    // restaura el tick guardado para no corromper el
+    // estado. Al final se rearma para el uso real.
+    let auto_bad = syscall(27, 99, 0);
+    let auto_bad_arg = syscall(27, 1, 1);
+    let auto_arm = syscall(27, 1, 0);
+    let auto_armed = syscall(27, 2, 0);
+    let auto_disarm = syscall(27, 0, 0);
+    let auto_disarmed = syscall(27, 2, 0);
+    let auto_saved_tick = unsafe { DHCP_ACQUIRED_TICK };
+    let auto_saved_secs = unsafe { DHCP_LEASE_SECS };
+    if net_present == 1 {
+        unsafe {
+            DHCP_LEASE_SECS = 2;
+            DHCP_ACQUIRED_TICK = APIC_TICKS
+                .load(Ordering::Relaxed)
+                .saturating_sub(2000);
+        }
+    }
+    let auto_arm_due = syscall(27, 1, 0);
+    let auto_attempted = unsafe { dhcp_auto_renew_poll() };
+    // Si renovo, el Ack ya restauro arriendo y tick reales;
+    // si no, el arriendo encogido de la simulacion se
+    // restaura para no corromper el estado guardado.
+    if net_present == 1 && unsafe { DHCP_LEASE_SECS } == 2 {
+        unsafe {
+            DHCP_LEASE_SECS = auto_saved_secs;
+            DHCP_ACQUIRED_TICK = auto_saved_tick;
+        }
+    }
+    let auto_after_armed = syscall(27, 2, 0);
+    let auto_count = syscall(27, 3, 0);
+    let auto_remaining = syscall(18, 11, 0);
+    let auto_due_in = syscall(18, 12, 0);
+    let auto_arm_final = syscall(27, 1, 0);
+    let auto_final_armed = syscall(27, 2, 0);
+    print("syscall dhcp temporizador armado ");
+    print_u64(auto_final_armed);
+    print(" disparos ");
+    print_u64(auto_count);
+    print(" toca en s ");
+    print_u64(auto_due_in);
+    print(" restante s ");
+    print_u64(auto_remaining);
+    print(" argumento invalido devolvio ");
+    print_i64(auto_bad as i64);
+    print(" (llamada 27, temporizador automatico de renovacion DHCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5140,7 +5325,36 @@ unsafe fn report_syscall() {
             && dhcp_due_in + 10 >= dhcp_due_total / 2
             && dhcp_due_remaining > dhcp_due_in)
             || (net_present == 0 && dhcp_due_in == 0 && dhcp_due == 0))
-        && after == before + 88
+        && auto_bad as i64 == -22
+        && auto_bad_arg as i64 == -22
+        && ((net_present == 1
+            && auto_arm > 0
+            && auto_arm <= dhcp_due_total / 2
+            && auto_armed == 1
+            && auto_disarm == 1
+            && auto_disarmed == 0
+            && auto_arm_due == 0
+            && auto_attempted
+            && auto_after_armed == 0
+            && auto_count >= 1
+            && auto_due_in > 0
+            && auto_remaining > auto_due_in
+            && auto_arm_final > 0
+            && auto_final_armed == 1)
+            || (net_present == 0
+                && auto_arm == 0
+                && auto_armed == 0
+                && auto_disarm == 0
+                && auto_disarmed == 0
+                && auto_arm_due == 0
+                && !auto_attempted
+                && auto_after_armed == 0
+                && auto_count == 0
+                && auto_remaining == 0
+                && auto_due_in == 0
+                && auto_arm_final == 0
+                && auto_final_armed == 0))
+        && after == before + 101
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5201,7 +5415,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0026",
+    "cmp rax, 0x000c0027",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5893,6 +6107,40 @@ global_asm!(
     "test rax, rax",
     "jne 3f",
     "9:",
+    // M-511: temporizador automatico de renovacion DHCP
+    // desde anillo 3, como lo armara el init: selector
+    // invalido -22 sin armar, armar devuelve los segundos
+    // hasta el T1 (positivo con red, 0 honesto sin ella)
+    // y consultar confirma armado 1 si armo (nunca mayor
+    // que 1); el contador de disparos es un numero sano.
+    "mov rax, 27",
+    "mov rdi, 99",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 27",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "mov r8, rax",
+    "mov rax, 27",
+    "mov rdi, 2",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1",
+    "ja 3f",
+    "test r8, r8",
+    "je 9f",
+    "test rax, rax",
+    "je 3f",
+    "9:",
+    "mov rax, 27",
+    "mov rdi, 3",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1000000",
+    "ja 3f",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
@@ -8235,6 +8483,48 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_DHCP_RENEW_DUE_OK\n");
     } else {
         print("usuario dhcp renovacion: los selectores 12/13 no verificaron, sin OK\n");
+    }
+    // M-511: el programa normal solo salio 42 si armo el
+    // temporizador automatico desde anillo 3 (selector
+    // invalido -22, armar con segundos hasta el T1 y
+    // consultar armado); aqui el nucleo relee armado,
+    // disparos y reloj, y exige al menos un disparo real
+    // contado (el de la prueba de anillo 0 con el T1
+    // simulado) antes del marcador. La repeticion del
+    // nucleo de arriba detuvo, libero y reinicio la red,
+    // lo que desarma el temporizador: aqui se rearma como
+    // haria el init tras reiniciar la tarjeta.
+    let auto_arm = syscall(27, 1, 0);
+    let auto_armed = syscall(27, 2, 0);
+    let auto_count = syscall(27, 3, 0);
+    let auto_due_in = syscall(18, 12, 0);
+    let auto_remaining = syscall(18, 11, 0);
+    print("usuario dhcp temporizador armado ");
+    print_u64(auto_armed);
+    print(" disparos ");
+    print_u64(auto_count);
+    print(" toca en s ");
+    print_u64(auto_due_in);
+    print(" restante s ");
+    print_u64(auto_remaining);
+    print(" (llamada 27 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1
+            && auto_arm > 0
+            && auto_armed == 1
+            && auto_count >= 1
+            && auto_due_in > 0
+            && auto_remaining > auto_due_in)
+            || (dhcp_live == 0
+                && auto_arm == 0
+                && auto_armed == 0
+                && auto_count == 0
+                && auto_due_in == 0
+                && auto_remaining == 0))
+    {
+        serial_write("CHASEOS_RUST_INIT_DHCP_AUTO_RENEW_OK\n");
+    } else {
+        print("usuario dhcp temporizador: la llamada 27 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -13674,6 +13964,7 @@ unsafe fn net_stop_persistent() -> u64 {
     DHCP_SERVER = [0; 4];
     DHCP_LEASE_SECS = 0;
     DHCP_ACQUIRED_TICK = 0;
+    DHCP_AUTO_RENEW_ARMED = false;
     if estaba_viva {
         1
     } else {
@@ -13848,6 +14139,7 @@ unsafe fn dhcp_release_persistent() -> u64 {
     DHCP_SERVER = [0; 4];
     DHCP_LEASE_SECS = 0;
     DHCP_ACQUIRED_TICK = 0;
+    DHCP_AUTO_RENEW_ARMED = false;
     1
 }
 
@@ -22736,6 +23028,16 @@ unsafe fn shell() -> ! {
                             "CHASEOS_RUST_USB_MOUSE_DRAG_OK\n",
                         );
                     }
+                    continue;
+                }
+                // M-511: temporizador automatico de
+                // renovacion DHCP en el reposo de la
+                // terminal: si el init lo armo y llego el
+                // T1, el nucleo renueva solo aqui (sin
+                // comando ni tecla) y se redibuja el
+                // prompt tras la linea que imprime.
+                if dhcp_auto_renew_poll() {
+                    print_prompt();
                     continue;
                 }
                 if APIC_OK.load(Ordering::Relaxed) {
