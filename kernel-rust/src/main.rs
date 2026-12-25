@@ -2924,10 +2924,13 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004A (etapa 12, revision 68:
-//     M-578 epoll estilo Linux epoll_create1/epoll_ctl/
-//     epoll_wait/epoll_pwait sobre descriptores y
-//     tuberias, sobre M-576 tuberias estilo Linux
+//   3 version: devuelve 0x000C004B (etapa 12, revision 69:
+//     M-581 eventfd estilo Linux eventfd2 con contador
+//     de 64 bits y modo semaforo sobre descriptores,
+//     tuberias y epoll, sobre M-578 epoll estilo Linux
+//     epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
+//     sobre descriptores y tuberias, sobre M-576
+//     tuberias estilo Linux
 //     pipe/pipe2 con read/write
 //     reales sobre bufer en memoria por proceso, sobre
 //     M-575 descriptores de consola estilo Linux close/
@@ -3373,7 +3376,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004A;
+const SYSCALL_VERSION: u64 = 0x000C_004B;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3637,6 +3640,22 @@ static PROC_EPOLL_DATA: [[[AtomicU64; EPOLL_WATCH_SLOTS]; EPOLL_SLOTS];
     [const { [const { AtomicU64::new(0) }; EPOLL_WATCH_SLOTS] };
         EPOLL_SLOTS]
 }; PROC_SLOTS];
+// Instancias eventfd por proceso (M-581): 4 instancias
+// como descripciones nuevas 28+i en la tabla de M-575,
+// tras las epoll 24..27, duplicables y cerrables como
+// cualquier fd; cerrar el ultimo descriptor libera la
+// instancia y una nueva nace con su initval. Cada una
+// guarda el contador de 64 bits y si nacio en modo
+// EFD_SEMAPHORE. Cada proceso nace sin instancias.
+const EVENTFD_SLOTS: usize = 4;
+static PROC_EVENTFD_COUNT: [[AtomicU64; EVENTFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; EVENTFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_EVENTFD_SEMAPHORE: [[AtomicU64; EVENTFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; EVENTFD_SLOTS] };
+        PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -4022,6 +4041,14 @@ fn proc_register_state(state: u64) -> u64 {
             PROC_EPOLL_DATA[slot][instancia][vigilancia]
                 .store(0, Ordering::Relaxed);
         }
+    }
+    // M-581: proceso nuevo nace sin instancias eventfd;
+    // nada se hereda del hueco reciclado.
+    for instancia in 0..EVENTFD_SLOTS {
+        PROC_EVENTFD_COUNT[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_EVENTFD_SEMAPHORE[slot][instancia]
+            .store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
@@ -6141,8 +6168,10 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
         }
         3 => {
             // F_GETFL: modo honesto + O_NONBLOCK compartido.
-            let acceso = if fd_desc_epoll(descripcion).is_some() {
-                2 // O_RDWR: un fd epoll, como Linux (M-578)
+            let acceso = if fd_desc_epoll(descripcion).is_some()
+                || fd_desc_eventfd(descripcion).is_some()
+            {
+                2 // O_RDWR: fd epoll/eventfd, como Linux
             } else if fd_desc_lectura(descripcion) {
                 0
             } else {
@@ -6388,6 +6417,11 @@ unsafe fn linux_read(fd: u64, bufer: u64, cuenta: u64) -> u64 {
         None => return (-9i64) as u64, // -EBADF
     };
     let descripcion = entrada & 0xff;
+    // M-581: un fd eventfd se lee con su semantica de
+    // contador de 64 bits, no como tuberia ni consola.
+    if let Some(instancia) = fd_desc_eventfd(descripcion) {
+        return linux_read_eventfd(slot, instancia, bufer, cuenta);
+    }
     if !fd_desc_lectura(descripcion) {
         return (-9i64) as u64; // -EBADF: extremo de escritura
     }
@@ -6611,6 +6645,14 @@ fn epoll_limpiar_si_ultimo(slot: usize, descripcion: u64) {
                 .store(0, Ordering::Relaxed);
         }
     }
+    // M-581: si era una instancia eventfd, esta se
+    // libera y una nueva nacera con su initval.
+    if let Some(instancia) = fd_desc_eventfd(descripcion) {
+        PROC_EVENTFD_COUNT[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_EVENTFD_SEMAPHORE[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
 }
 
 fn linux_epoll_create1(banderas: u64) -> u64 {
@@ -6810,6 +6852,21 @@ fn epoll_listos(slot: usize, descripcion: u64) -> u32 {
         }
         return 0; // llena: no lista para escribir
     }
+    if let Some(instancia) = fd_desc_eventfd(descripcion) {
+        // M-581: EPOLLIN si el contador es mayor que 0 y
+        // EPOLLOUT si aun cabe sumar sin pasar del tope
+        // UINT64_MAX-1, como Linux.
+        let contador = PROC_EVENTFD_COUNT[slot][instancia]
+            .load(Ordering::Relaxed);
+        let mut listos = 0;
+        if contador > 0 {
+            listos |= IN;
+        }
+        if contador < u64::MAX - 1 {
+            listos |= OUT;
+        }
+        return listos;
+    }
     0
 }
 
@@ -6913,6 +6970,199 @@ unsafe fn linux_epoll_pwait(
         }
     }
     linux_epoll_wait(epfd, eventos, maxevents, timeout)
+}
+
+// ---------------- eventfd estilo Linux (M-581) ----------------
+// Decimoseptima pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall
+// de M-549, el TLS de M-552, el mmap de M-555, el
+// futex de M-557, las llamadas chicas de M-562,
+// getrandom de M-567, la preparacion de hilos de
+// M-568, la identidad de M-570, la afinidad de M-571,
+// los limites de M-572, las senales de M-573, madvise
+// de M-574, los descriptores de M-575, las tuberias de
+// M-576 y el epoll de M-578: eventfd2 (290), lo que
+// usa el netpoller de Go para despertarse. Cuatro
+// instancias por proceso como descripciones nuevas
+// 28+i en la tabla de 16 fds de M-575, tras las epoll
+// 24..27, duplicables y cerrables como cualquier fd
+// (un dup comparte contador y semaforo, cerrar el
+// ultimo descriptor libera la instancia y una nueva
+// nace con su initval). Cada proceso nace sin
+// instancias en proc_register_state.
+// Semantica de Linux declarada, sin fingir:
+//   eventfd2 acepta solo EFD_CLOEXEC (02000000),
+//     EFD_NONBLOCK (04000) y EFD_SEMAPHORE (01); otra
+//     bandera -22 EINVAL sin crear nada; tabla de fds
+//     llena o sin instancia libre -24 EMFILE sin crear
+//     nada; FD_CLOEXEC y O_NONBLOCK segun la bandera,
+//     dup limpia el primero y comparte el segundo por
+//     descripcion, como el resto.
+//   read con bufer menor de 8 bytes -22 EINVAL;
+//     contador en 0 devuelve -11 EAGAIN declarado sin
+//     bloqueo real todavia, igual que tuberias y
+//     epoll, porque corre un solo programa y nadie
+//     sumaria mientras espera; con contador mayor que
+//     0 devuelve 8 bytes: en modo normal el contador
+//     entero y lo pone a 0, en modo EFD_SEMAPHORE
+//     devuelve 1 y decrementa en 1. Puntero malo -14
+//     EFAULT sin consumir el contador, validado antes
+//     de tocarlo.
+//   write con bufer menor de 8 -22; el valor
+//     0xFFFFFFFFFFFFFFFF -22 EINVAL como Linux; si
+//     contador mas valor pasaria de UINT64_MAX-1
+//     devuelve -11 EAGAIN declarado sin sumar parcial;
+//     puntero malo -14 sin efectos; el exito devuelve
+//     8 y solo se leen los primeros 8 bytes.
+//   Un fd eventfd se puede vigilar con epoll de M-578
+//     (no es fd epoll, no da ELOOP): readiness EPOLLIN
+//     si el contador es mayor que 0 y EPOLLOUT si es
+//     menor que UINT64_MAX-1, con la data exacta.
+//     Cerrar el ultimo descriptor quita la vigilancia
+//     como el resto, y un dup la mantiene.
+//   fcntl F_GETFL dice O_RDWR (mas O_NONBLOCK si nacio
+//     asi o se fijo, compartido por descripcion como
+//     el resto), F_GETFD/F_SETFD como el resto, ioctl
+//     -25 ENOTTY honesto y F_GETPIPE_SZ -22. La
+//     instancia sigue funcionando tras los errores.
+// Limites honestos: sin bloqueo real en read/write de
+// eventfd (-11 declarado), capacidad fija declarada
+// de 4 instancias por proceso, sin archivos ni
+// sockets todavia y el runtime Go aun no corre: le
+// faltan clone/hilos de verdad y una arena mayor; sin
+// WiFi real todavia.
+fn fd_desc_eventfd(descripcion: u64) -> Option<usize> {
+    if (28..28 + EVENTFD_SLOTS as u64).contains(&descripcion) {
+        Some((descripcion - 28) as usize)
+    } else {
+        None
+    }
+}
+
+fn linux_eventfd2(initval: u64, banderas: u64) -> u64 {
+    // Solo EFD_SEMAPHORE (01), EFD_NONBLOCK (04000 =
+    // O_NONBLOCK) y EFD_CLOEXEC (02000000 = O_CLOEXEC).
+    if banderas & !(0x1 | 0x800 | 0x8_0000) != 0 {
+        return (-22i64) as u64; // -EINVAL: sin crear nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-24i64) as u64; // -EMFILE: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // Instancia libre: ningun descriptor de su
+    // descripcion; nace con su initval.
+    let mut elegida = None;
+    for instancia in 0..EVENTFD_SLOTS {
+        if fd_descripcion_refs(slot, 28 + instancia as u64) == 0 {
+            elegida = Some(instancia);
+            break;
+        }
+    }
+    let instancia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    let descripcion = 28 + instancia as u64;
+    let fd = fd_asignar(slot, 0, descripcion, banderas & 0x8_0000 != 0);
+    if fd == (-24i64) as u64 {
+        return fd; // -EMFILE: tabla llena, sin crear nada
+    }
+    // initval es u32 en Linux: se guarda entero.
+    PROC_EVENTFD_COUNT[slot][instancia]
+        .store(initval & 0xFFFF_FFFF, Ordering::Relaxed);
+    PROC_EVENTFD_SEMAPHORE[slot][instancia].store(
+        if banderas & 0x1 != 0 { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
+    PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize].store(
+        if banderas & 0x800 != 0 { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
+    fd
+}
+
+unsafe fn linux_read_eventfd(
+    slot: usize,
+    instancia: usize,
+    bufer: u64,
+    cuenta: u64,
+) -> u64 {
+    if cuenta < 8 {
+        return (-22i64) as u64; // -EINVAL: bufer menor de 8
+    }
+    let contador = PROC_EVENTFD_COUNT[slot][instancia]
+        .load(Ordering::Relaxed);
+    if contador == 0 {
+        // Sin bloqueo real todavia, declarado igual que
+        // tuberias y epoll: un solo programa.
+        return (-11i64) as u64; // -EAGAIN
+    }
+    // El puntero se valida antes de consumir: malo -14
+    // sin tocar el contador.
+    if !user_buffer_ok(bufer, 8) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let valor = if PROC_EVENTFD_SEMAPHORE[slot][instancia]
+        .load(Ordering::Relaxed)
+        != 0
+    {
+        PROC_EVENTFD_COUNT[slot][instancia]
+            .store(contador - 1, Ordering::Relaxed);
+        1
+    } else {
+        PROC_EVENTFD_COUNT[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        contador
+    };
+    for i in 0..8u64 {
+        ptr::write_volatile(
+            (bufer + i) as *mut u8,
+            (valor >> (8 * i)) as u8,
+        );
+    }
+    8
+}
+
+// Escritura a eventfd: Some(resultado) si el fd es una
+// instancia eventfd, None si es consola o tuberia.
+unsafe fn linux_write_eventfd(
+    fd: u64,
+    bufer: u64,
+    cuenta: u64,
+) -> Option<u64> {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return None;
+    }
+    let slot = proc_slot(pid);
+    let entrada = fd_entry(slot, fd)?;
+    let instancia = fd_desc_eventfd(entrada & 0xff)?;
+    if cuenta < 8 {
+        return Some((-22i64) as u64); // -EINVAL: menor de 8
+    }
+    if !user_buffer_ok(bufer, 8) {
+        return Some((-14i64) as u64); // -EFAULT: sin efectos
+    }
+    let mut valor: u64 = 0;
+    for i in 0..8u64 {
+        valor |= (ptr::read_volatile((bufer + i) as *const u8)
+            as u64)
+            << (8 * i);
+    }
+    if valor == u64::MAX {
+        return Some((-22i64) as u64); // -EINVAL, como Linux
+    }
+    let contador = PROC_EVENTFD_COUNT[slot][instancia]
+        .load(Ordering::Relaxed);
+    if valor > (u64::MAX - 1) - contador {
+        // Pasaria de UINT64_MAX-1: -EAGAIN declarado sin
+        // sumar parcial, sin bloqueo real todavia.
+        return Some((-11i64) as u64);
+    }
+    PROC_EVENTFD_COUNT[slot][instancia]
+        .store(contador + valor, Ordering::Relaxed);
+    Some(8)
 }
 
 // ---------------- futex minimo estilo Linux (M-557) ----------------
@@ -7277,8 +7527,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 68,
-//     0x000C004A), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 69,
+//     0x000C004B), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -7310,8 +7560,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.68",
-        b"#68 ChaseOS ABI 0x000C004A",
+        b"12.69",
+        b"#69 ChaseOS ABI 0x000C004B",
         b"x86_64",
         b"(none)",
     ];
@@ -7922,8 +8172,9 @@ extern "C" fn chase_linux_syscall_handler(
     match num {
         0 => unsafe {
             // read(fd, bufer, cuenta): tuberia real en
-            // memoria (M-576); consola sigue -ENOSYS
-            // declarado, extremo de escritura -EBADF.
+            // memoria (M-576) y contador eventfd (M-581);
+            // consola sigue -ENOSYS declarado, extremo de
+            // escritura -EBADF.
             linux_read(arg1, arg2, arg3)
         },
         22 => {
@@ -7957,12 +8208,23 @@ extern "C" fn chase_linux_syscall_handler(
             // validada e ignorada declarada.
             linux_epoll_pwait(arg1, arg2, arg3, arg4, arg5, arg6)
         },
+        290 => {
+            // eventfd2(initval, banderas): contador de 64
+            // bits con modo semaforo en la tabla (M-581).
+            linux_eventfd2(arg1, arg2)
+        }
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
             // stdout/stderr escribe, cerrado o de solo
             // lectura -EBADF como Linux. A una tuberia
-            // copia de verdad a su bufer (M-576).
+            // copia de verdad a su bufer (M-576) y a un
+            // eventfd suma su contador (M-581).
+            if let Some(resultado) =
+                unsafe { linux_write_eventfd(arg1, arg2, arg3) }
+            {
+                return resultado;
+            }
             if let Some(resultado) =
                 unsafe { linux_write_tuberia(arg1, arg2, arg3) }
             {
@@ -9254,7 +9516,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004a",
+    "cmp rax, 0x000c004b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -18706,6 +18968,21 @@ unsafe fn report_loader() {
     // capacidad de vigilancias e instancias declarada, y
     // sale 106 por exit_group.
     let epoll_elf = loader_run(b"EPOLL.ELF");
+    // M-581: EVFD.ELF (init-eventfd/eventfd.c, -pie)
+    // verifica eventfd desde anillo 3: eventfd2 con
+    // EFD_CLOEXEC/EFD_NONBLOCK/EFD_SEMAPHORE y errores
+    // exactos sin crear nada, read/write del contador
+    // de 64 bits con -22/-11/-14 exactos y desborde
+    // -11 sin sumar parcial, semaforo decrementando de
+    // a 1, dup compartiendo el contador, reutilizacion
+    // tras cerrar el ultimo naciendo con su initval,
+    // vigilancia con epoll con EPOLLIN solo con
+    // contador mayor que 0 y EPOLLOUT fuera del tope,
+    // cerrar el ultimo quitando la vigilancia,
+    // fcntl/ioctl honestos, capacidad de instancias y
+    // tabla llena declaradas, y sale 107 por
+    // exit_group.
+    let evfd_elf = loader_run(b"EVFD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -18973,6 +19250,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_EPOLL_OK\n");
     } else {
         print("cargador: la verificacion epoll Linux no paso, sin OK\n");
+    }
+    // M-581: el marcador eventfd solo sale si EVFD.ELF
+    // salio 107 (eventfd2 verificado en anillo 3 sobre
+    // descriptores, tuberias y epoll) y el nucleo sigue
+    // vivo en la version nueva.
+    if evfd_elf == Ok(107) && alive_version == SYSCALL_VERSION {
+        print("cargador: eventfd Linux eventfd2 verificado, contador y semaforo sin bloqueo real todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_EVENTFD_OK\n");
+    } else {
+        print("cargador: la verificacion eventfd Linux no paso, sin OK\n");
     }
 }
 

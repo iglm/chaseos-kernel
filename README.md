@@ -3618,3 +3618,78 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   una arena mayor; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m578-epoll-2026-12-25.log`.
+
+- **eventfd estilo Linux** (M-581, marcador
+  `CHASEOS_RUST_LINUX_EVENTFD_OK`, versión de la
+  ventanilla `0x000C004B`): decimoséptima pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574, los descriptores de M-575, las
+  tuberías de M-576 y el epoll de M-578. Es
+  `eventfd2` (290), lo que usa el netpoller de Go
+  para despertarse: 4 instancias por proceso como
+  descripciones nuevas en la tabla de 16 fds tras las
+  de epoll, duplicables y cerrables como cualquier fd
+  (un `dup` comparte contador y semáforo y cerrar el
+  último descriptor libera la instancia, y una nueva
+  nace con su `initval`). Semántica de Linux
+  declarada, sin fingir: `eventfd2` acepta solo
+  `EFD_CLOEXEC`, `EFD_NONBLOCK` y `EFD_SEMAPHORE`
+  (otra bandera -22 EINVAL sin crear nada) y tabla
+  llena o sin instancia libre da -24 EMFILE sin crear
+  nada. `read` con búfer menor de 8 bytes da -22,
+  contador en 0 da -11 EAGAIN declarado sin bloqueo
+  real todavía (igual que tuberías y epoll, corre un
+  solo programa), en modo normal devuelve el contador
+  de 64 bits y lo pone a 0, en modo `EFD_SEMAPHORE`
+  devuelve 1 y decrementa en 1, y puntero malo da -14
+  EFAULT sin consumir el contador. `write` con búfer
+  menor de 8 da -22, el valor
+  `0xFFFFFFFFFFFFFFFF` da -22 como Linux, si contador
+  más valor pasaría de `UINT64_MAX-1` da -11 EAGAIN
+  declarado sin sumar parcial, puntero malo -14 sin
+  efectos y el éxito devuelve 8. Un fd eventfd se
+  puede vigilar con epoll (no es fd epoll, no da
+  ELOOP): `EPOLLIN` si el contador es mayor que 0 y
+  `EPOLLOUT` si es menor que `UINT64_MAX-1`, con la
+  `data` exacta, y cerrar el último descriptor quita
+  la vigilancia como el resto. `fcntl` `F_GETFL` dice
+  `O_RDWR` (más `O_NONBLOCK` si nació así o se fijó,
+  compartido por descripción), `F_GETFD`/`F_SETFD`
+  como el resto, `dup` limpia `FD_CLOEXEC`, `ioctl`
+  da -25 ENOTTY honesto y `F_GETPIPE_SZ` -22; la
+  instancia sigue funcionando tras los errores. La
+  prueba es `init-eventfd/eventfd.c` compilado en
+  cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `EVFD.ELF` de 18160 bytes,
+  clusters 4300 a 4317, código 5523, datos 384,
+  entrada 8377; desde anillo 3 verifica todo lo
+  anterior (incluido vigilarlo con epoll viendo
+  `EPOLLIN` solo con el contador mayor que 0, el
+  semáforo decrementando de a 1, el desborde -11, la
+  reutilización tras cerrar el último y el `dup`
+  compartiendo el contador) y sale 107 por
+  `exit_group` con 163 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 320 a 331, y con
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 106/105/104/103/102/101/
+  100/99/98/97/96/95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 137 marcadores derivados, 136
+  exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 997 ticks/s. Límites
+  honestos: sin bloqueo real en `read`/`write` de
+  eventfd (-11 declarado), capacidad fija declarada
+  de 4 instancias por proceso, sin archivos ni
+  sockets todavía; la arena `mmap` sigue acotada tras
+  la imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m581-eventfd-2026-12-25.log`.

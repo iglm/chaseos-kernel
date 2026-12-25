@@ -2241,6 +2241,67 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6by. ✅ M-581 eventfd estilo Linux (2026-12-25):
+   decimoséptima pieza de la capa mínima Linux para el
+   runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de
+   M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574, los descriptores de M-575, las
+   tuberías de M-576 y el epoll de M-578. eventfd2
+   (290), lo que usa el netpoller de Go para
+   despertarse: 4 instancias por proceso como
+   descripciones nuevas en la tabla de 16 fds tras las
+   de epoll, duplicables y cerrables (dup comparte
+   contador y semáforo, cerrar el último descriptor
+   libera la instancia y una nueva nace con su
+   initval). Solo EFD_CLOEXEC/EFD_NONBLOCK/
+   EFD_SEMAPHORE (otra bandera -22 sin crear), tabla
+   llena o sin instancia libre -24 EMFILE sin crear;
+   read menor de 8 -22, contador en 0 -11 EAGAIN
+   declarado sin bloqueo real todavía, modo normal
+   devolviendo el contador de 64 bits y poniéndolo a
+   0 y semáforo devolviendo 1 decrementando en 1,
+   puntero malo -14 sin consumir; write menor de 8
+   -22, valor UINT64_MAX -22 como Linux y desborde
+   sobre UINT64_MAX-1 -11 sin sumar parcial, puntero
+   malo -14 sin efectos, éxito 8. Vigilable con epoll
+   sin ELOOP: EPOLLIN solo con contador mayor que 0 y
+   EPOLLOUT fuera del tope, data exacta, cerrar el
+   último quitando la vigilancia. F_GETFL O_RDWR con
+   O_NONBLOCK compartido por descripción, ioctl -25
+   y F_GETPIPE_SZ -22 honestos, instancia viva tras
+   los errores. EVFD.ELF (init-eventfd/eventfd.c,
+   -pie, 18160 bytes, clusters 4300 a 4317, código
+   5523, datos 384, entrada 8377) verifica todo eso
+   en anillo 3, códigos de fallo 320 a 331 y sale 107
+   por exit_group, 163 llamadas, cs puerta 0x0043;
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+   RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+   GOPIE intactos 106/105/104/103/102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_EVENTFD_OK, versión 0x000C004B.
+   Suite: 137 derivados, 136 exigibles, 1 exento
+   ath9k, 997 ticks/s.
+   Límites: sin bloqueo real en read/write de eventfd
+   (-11 declarado), capacidad fija declarada de 4
+   instancias por proceso, sin archivos/sockets
+   todavía; sin clone ni hilos de verdad todavía;
+   arena mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena mayor;
+   sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m581-eventfd-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
