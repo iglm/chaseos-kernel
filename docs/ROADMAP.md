@@ -1921,6 +1921,52 @@ aplique, prueba en hardware real declarada como tal.
    verificable por corrida; WiFi chip por chip sigue
    esperando hardware real.
 
+6bs. ✅ M-572 límites de recursos estilo Linux
+   (2026-12-25): undécima pieza de la capa mínima Linux
+   para el runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de M-555,
+   el futex de M-557, las llamadas chicas de M-562,
+   getrandom de M-567, la preparación de hilos de M-568,
+   la identidad de M-570 y la afinidad de M-571. Es la
+   consulta con la que glibc y el runtime Go miran pila
+   y descriptores al arrancar: getrlimit (97),
+   setrlimit (160) y prlimit64 (302), struct rlimit de
+   dos u64 (blando y duro). Valores de nacimiento
+   honestos sin fingir capacidad: DATA/RSS/AS la ventana
+   de 511 páginas (2093056 bytes), STACK la página de
+   pila inicial (4096), NOFILE los tres descriptores de
+   consola, NPROC los 8 huecos, cero en CORE/MEMLOCK/
+   LOCKS/SIGPENDING/MSGQUEUE/NICE/RTPRIO/RTTIME porque
+   no existe todavía e infinito en CPU/FSIZE porque
+   nadie los frena todavía. Guardados por proceso y
+   releídos exactos, sin aplicar como freno en
+   mmap/write/clone todavía, declarado. Recurso mayor
+   que 15 -22 EINVAL, puntero malo -14 EFAULT sin
+   parciales, blando mayor que duro -22 sin cambiar
+   nada; uid 0 declarado puede subir el duro como root.
+   prlimit64 pid 0 o propio, ajeno -3 ESRCH declarado,
+   nulos como Linux y viejo de antes del cambio.
+   LIM.ELF (init-limites/limites.c, -pie, 14024 bytes,
+   clusters 3700 a 3713, código 3447,
+   datos 256, entrada 6077) verifica todo eso en anillo
+   3 con códigos de fallo 220 a 241 y sale 101 por
+   exit_group, 50 llamadas, cs puerta 0x0043; AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+   TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   100/99/98/97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_LIMITES_OK, versión 0x000C0045.
+   Suite: 131 derivados, 130 exigibles, 1 exento ath9k,
+   992 ticks/s.
+   Límites: guardados sin aplicar como freno, sin clone
+   ni hilos de verdad todavía; arena mmap acotada tras
+   la imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m572-limites-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

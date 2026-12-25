@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0044 (etapa 12, revision 62:
-//     M-571 afinidad de CPU estilo Linux sched_getaffinity/
+//   3 version: devuelve 0x000C0045 (etapa 12, revision 63:
+//     M-572 limites de recursos estilo Linux getrlimit/
+//     setrlimit/prlimit64 guardados por proceso con valores
+//     honestos de la ventana y la consola, sobre M-571
+//     afinidad de CPU estilo Linux sched_getaffinity/
 //     sched_setaffinity/getcpu con una sola CPU de usuario,
 //     sobre M-570 identidad del sistema estilo Linux
 //     uname/sysinfo/getuid/geteuid/getgid/getegid/prctl
@@ -3357,7 +3360,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0044;
+const SYSCALL_VERSION: u64 = 0x000C_0045;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3521,6 +3524,40 @@ static PROC_NAME_HI: [AtomicU64; PROC_SLOTS] =
 // fingir que esos AP ejecuten todavia.
 static PROC_AFFINITY: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(1) }; PROC_SLOTS];
+// Limites de recursos por proceso de getrlimit/setrlimit/
+// prlimit64 (M-572): 16 recursos de Linux (0 CPU a 15
+// RTTIME), blando y duro por hueco. Nacen en los valores
+// honestos de rlimit_default en cada registro; nada se
+// hereda del hueco reciclado. Todavia no se aplican como
+// freno en mmap/write/clone: se guardan y se releen
+// exactos, declarado, y los valores iniciales ya dicen
+// la verdad de la maquina (ventana de 511 paginas, pila
+// de una pagina, tres descriptores de consola, sin
+// volcados de nucleo ni memoria bloqueada).
+static PROC_RLIM_SOFT: [[AtomicU64; 16]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 16] }; PROC_SLOTS];
+static PROC_RLIM_HARD: [[AtomicU64; 16]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 16] }; PROC_SLOTS];
+
+// Valores honestos de nacimiento de cada limite (M-572):
+// ventana de usuario de 511 paginas (2093056 bytes) para
+// DATA/RSS/AS, pila inicial de una pagina (4096), tres
+// descriptores (0/1/2 de consola) para NOFILE, huecos de
+// proceso (8) para NPROC, cero donde la capacidad no
+// existe todavia (CORE, MEMLOCK, LOCKS, SIGPENDING,
+// MSGQUEUE, NICE, RTPRIO, RTTIME) e infinito declarado
+// en CPU y FSIZE, que nadie frena todavia.
+fn rlimit_default(recurso: usize) -> (u64, u64) {
+    const VENTANA: u64 = 511 * 4096;
+    match recurso {
+        0 | 1 => (u64::MAX, u64::MAX), // CPU, FSIZE
+        2 | 5 | 9 => (VENTANA, VENTANA), // DATA, RSS, AS
+        3 => (4096, 4096),             // STACK: una pagina
+        6 => (PROC_SLOTS as u64, PROC_SLOTS as u64), // NPROC
+        7 => (3, 3),                   // NOFILE: consola 0/1/2
+        _ => (0, 0),
+    }
+}
 
 // Cola de listos (etapa 12l, M-430): dos procesos de anillo 3
 // con pagina de datos/pila propia cada uno y pila de nucleo
@@ -3831,6 +3868,13 @@ fn proc_register_state(state: u64) -> u64 {
     // una sola CPU de usuario (bit 0); nada se hereda
     // del hueco reciclado.
     PROC_AFFINITY[slot].store(1, Ordering::Relaxed);
+    // M-572: proceso nuevo nace con los limites honestos
+    // de rlimit_default; nada se hereda del hueco reciclado.
+    for recurso in 0..16 {
+        let (blando, duro) = rlimit_default(recurso);
+        PROC_RLIM_SOFT[slot][recurso].store(blando, Ordering::Relaxed);
+        PROC_RLIM_HARD[slot][recurso].store(duro, Ordering::Relaxed);
+    }
     unsafe { wrmsr(0xC000_0100, 0) };
     pid
 }
@@ -5993,8 +6037,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 62,
-//     0x000C0044), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 63,
+//     0x000C0045), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -6026,8 +6070,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.62",
-        b"#62 ChaseOS ABI 0x000C0044",
+        b"12.63",
+        b"#63 ChaseOS ABI 0x000C0045",
         b"x86_64",
         b"(none)",
     ];
@@ -6240,6 +6284,154 @@ unsafe fn linux_getcpu(cpu: u64, nodo: u64) -> u64 {
     0
 }
 
+
+// ---------------- limites de recursos (M-572) ----------------
+// Undecima pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570 y la afinidad de M-571: getrlimit (97),
+// setrlimit (160) y prlimit64 (302), la consulta con la
+// que glibc y el runtime Go miran pila y descriptores
+// al arrancar. struct rlimit de Linux x86-64: dos u64,
+// rlim_cur (blando) y rlim_max (duro), 16 bytes.
+// Honestidad declarada, sin fingir:
+//   los valores de nacimiento salen de rlimit_default y
+//     dicen la verdad de hoy: DATA/RSS/AS la ventana de
+//     511 paginas (2093056 bytes), STACK la pagina de
+//     pila inicial (4096), NOFILE los tres descriptores
+//     de consola (0/1/2), NPROC los 8 huecos de proceso,
+//     cero en CORE/MEMLOCK/LOCKS/SIGPENDING/MSGQUEUE/
+//     NICE/RTPRIO/RTTIME porque esa capacidad no existe
+//     todavia, e infinito (u64::MAX, RLIM_INFINITY) en
+//     CPU y FSIZE porque nadie los frena todavia.
+//   se guardan por proceso (PROC_RLIM_SOFT/HARD, nacen
+//     en rlimit_default en cada registro) y se releen
+//     exactos; todavia NO se aplican como freno en
+//     mmap/write/clone, declarado: bajar STACK no
+//     encoge la pila ni subir NOFILE crea descriptores.
+//   recurso mayor que 15 devuelve -22 EINVAL; puntero
+//     fuera del rango propio -14 EFAULT validando los
+//     16 bytes enteros antes de leer o escribir, sin
+//     parciales; blando mayor que duro -22 EINVAL sin
+//     cambiar nada, como Linux. Como uid es 0 declarado
+//     (M-570), subir el duro se permite como a root en
+//     Linux y queda guardado; no se finge un EPERM de
+//     usuario sin privilegios que aqui no existe.
+//   prlimit64 acepta pid 0 o el propio; otro pid -3
+//     ESRCH porque no hay otros procesos de usuario
+//     visibles por esta via, declarado. Nuevo nulo solo
+//     consulta, viejo nulo solo fija, ambos nulos no
+//     hacen nada y devuelven 0 como Linux; si el nuevo
+//     es invalido no se escribe el viejo ni se cambia
+//     nada, y el viejo entregado es el de antes del
+//     cambio, como Linux.
+// Limites honestos: limites guardados sin aplicar como
+// freno todavia; el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor.
+unsafe fn linux_getrlimit(recurso: u64, destino: u64) -> u64 {
+    if recurso > 15 {
+        return (-22i64) as u64; // -EINVAL: recurso desconocido
+    }
+    if !user_buffer_ok(destino, 16) {
+        return (-14i64) as u64; // -EFAULT: sin escribir parcial
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let (blando, duro) = if pid != 0 {
+        let slot = proc_slot(pid);
+        (
+            PROC_RLIM_SOFT[slot][recurso as usize]
+                .load(Ordering::Relaxed),
+            PROC_RLIM_HARD[slot][recurso as usize]
+                .load(Ordering::Relaxed),
+        )
+    } else {
+        rlimit_default(recurso as usize)
+    };
+    ptr::write_volatile(destino as *mut u64, blando);
+    ptr::write_volatile((destino + 8) as *mut u64, duro);
+    0
+}
+
+unsafe fn linux_setrlimit(recurso: u64, origen: u64) -> u64 {
+    if recurso > 15 {
+        return (-22i64) as u64; // -EINVAL: recurso desconocido
+    }
+    if !user_buffer_ok(origen, 16) {
+        return (-14i64) as u64; // -EFAULT: sin cambiar nada
+    }
+    let blando = ptr::read_volatile(origen as *const u64);
+    let duro = ptr::read_volatile((origen + 8) as *const u64);
+    if blando > duro {
+        return (-22i64) as u64; // -EINVAL: blando mayor que duro
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid != 0 {
+        let slot = proc_slot(pid);
+        PROC_RLIM_SOFT[slot][recurso as usize]
+            .store(blando, Ordering::Relaxed);
+        PROC_RLIM_HARD[slot][recurso as usize]
+            .store(duro, Ordering::Relaxed);
+    }
+    0
+}
+
+unsafe fn linux_prlimit64(
+    pid_pedido: u64,
+    recurso: u64,
+    nuevo: u64,
+    viejo: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid_pedido != 0 && pid_pedido != pid {
+        return (-3i64) as u64; // -ESRCH: no hay otro visible
+    }
+    if recurso > 15 {
+        return (-22i64) as u64; // -EINVAL: recurso desconocido
+    }
+    // Validar ambos enteros antes de tocar ninguno: un
+    // puntero malo da -14 sin escribir el viejo ni fijar.
+    if nuevo != 0 && !user_buffer_ok(nuevo, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if viejo != 0 && !user_buffer_ok(viejo, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let (blando_viejo, duro_viejo) = if pid != 0 {
+        let slot = proc_slot(pid);
+        (
+            PROC_RLIM_SOFT[slot][recurso as usize]
+                .load(Ordering::Relaxed),
+            PROC_RLIM_HARD[slot][recurso as usize]
+                .load(Ordering::Relaxed),
+        )
+    } else {
+        rlimit_default(recurso as usize)
+    };
+    if nuevo != 0 {
+        let blando = ptr::read_volatile(nuevo as *const u64);
+        let duro = ptr::read_volatile((nuevo + 8) as *const u64);
+        if blando > duro {
+            // -EINVAL sin escribir el viejo ni cambiar nada.
+            return (-22i64) as u64;
+        }
+        if pid != 0 {
+            let slot = proc_slot(pid);
+            PROC_RLIM_SOFT[slot][recurso as usize]
+                .store(blando, Ordering::Relaxed);
+            PROC_RLIM_HARD[slot][recurso as usize]
+                .store(duro, Ordering::Relaxed);
+        }
+    }
+    if viejo != 0 {
+        // El viejo es el de antes del cambio, como Linux.
+        ptr::write_volatile(viejo as *mut u64, blando_viejo);
+        ptr::write_volatile((viejo + 8) as *mut u64, duro_viejo);
+    }
+    0
+}
+
 #[no_mangle]
 extern "C" fn chase_linux_syscall_handler(
     num: u64,
@@ -6397,6 +6589,21 @@ extern "C" fn chase_linux_syscall_handler(
             // getcpu(cpu, nodo, tcache): cpu 0 y nodo 0
             // sin NUMA; tcache ignorado declarado (M-571).
             linux_getcpu(arg1, arg2)
+        },
+        97 => unsafe {
+            // getrlimit(recurso, destino): valores honestos
+            // guardados por proceso (M-572).
+            linux_getrlimit(arg1, arg2)
+        },
+        160 => unsafe {
+            // setrlimit(recurso, origen): blando <= duro o
+            // -22 sin cambiar nada (M-572).
+            linux_setrlimit(arg1, arg2)
+        },
+        302 => unsafe {
+            // prlimit64(pid, recurso, nuevo, viejo): pid 0 o
+            // propio, viejo de antes del cambio (M-572).
+            linux_prlimit64(arg1, arg2, arg3, arg4)
         },
         39 | 186 => {
             // getpid / gettid: mismo numero mientras no
@@ -7486,7 +7693,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0044",
+    "cmp rax, 0x000c0045",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -16848,6 +17055,18 @@ unsafe fn report_loader() {
     // sentido sin tocar el bueno y tcache ignorado, y
     // sale 100 por exit_group.
     let afin_elf = loader_run(b"AFIN.ELF");
+    // M-572: LIM.ELF (init-limites/limites.c, -pie)
+    // verifica los limites de recursos desde anillo 3:
+    // valores honestos de nacimiento (ventana, pila de
+    // una pagina, tres descriptores, cero donde no hay
+    // capacidad, infinito en CPU/FSIZE), recurso malo
+    // -22 y puntero malo -14 con centinela, fijar y
+    // releer exacto, blando mayor que duro -22 sin
+    // cambiar nada, prlimit64 pid 0 y propio con viejo
+    // de antes del cambio, pid ajeno -3, punteros malos
+    // en cada sentido sin tocar el bueno, nulos y sale
+    // 101 por exit_group.
+    let lim_elf = loader_run(b"LIM.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -17053,6 +17272,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_AFINIDAD_OK\n");
     } else {
         print("cargador: la verificacion afinidad Linux no paso, sin OK\n");
+    }
+    // M-572: el marcador limites solo sale si LIM.ELF
+    // salio 101 (getrlimit/setrlimit/prlimit64
+    // verificados en anillo 3) y el nucleo sigue vivo
+    // en la version nueva.
+    if lim_elf == Ok(101) && alive_version == SYSCALL_VERSION {
+        print("cargador: limites Linux getrlimit/setrlimit/prlimit64 verificados, guardados sin aplicar como freno todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_LIMITES_OK\n");
+    } else {
+        print("cargador: la verificacion limites Linux no paso, sin OK\n");
     }
 }
 

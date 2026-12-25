@@ -3182,3 +3182,64 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m571-afinidad-2026-12-25.log`.
+
+- **Límites de recursos estilo Linux** (M-572, marcador
+  `CHASEOS_RUST_LINUX_LIMITES_OK`, versión de la
+  ventanilla `0x000C0045`): undécima pieza de la capa
+  mínima de llamadas Linux que el runtime Go espera, tras
+  la pila de M-548, la entrada `syscall` de M-549, el TLS
+  de M-552, el `mmap` anónimo de M-555, el `futex` de
+  M-557, las llamadas chicas de arranque de M-562, el
+  `getrandom` de M-567, la preparación de hilos de M-568,
+  la identidad del sistema de M-570 y la afinidad de CPU
+  de M-571. Es la consulta con la que glibc y el runtime
+  Go miran pila y descriptores al arrancar:
+  `getrlimit` (97), `setrlimit` (160) y `prlimit64`
+  (302), con el `struct rlimit` de Linux x86-64 de dos
+  `u64` (blando y duro, 16 bytes). Los valores de
+  nacimiento dicen la verdad de hoy y no se finge
+  capacidad que no existe: DATA, RSS y AS la ventana de
+  usuario de 511 páginas (2093056 bytes); STACK la página
+  de pila inicial (4096); NOFILE los tres descriptores de
+  consola (0/1/2); NPROC los 8 huecos de proceso; cero en
+  CORE, MEMLOCK, LOCKS, SIGPENDING, MSGQUEUE, NICE,
+  RTPRIO y RTTIME porque esa capacidad no existe todavía;
+  e infinito (`RLIM_INFINITY`) en CPU y FSIZE porque
+  nadie los frena todavía. Se guardan por proceso y se
+  releen exactos, pero todavía no se aplican como freno
+  en `mmap`/`write`/`clone`, declarado: bajar STACK no
+  encoge la pila ni subir NOFILE crea descriptores.
+  Recurso mayor que 15 da -22 EINVAL, puntero fuera del
+  rango propio da -14 EFAULT validando los 16 bytes
+  enteros sin parciales y blando mayor que duro da -22
+  sin cambiar nada, como Linux; como uid es 0 declarado,
+  subir el duro se permite como a root y queda guardado.
+  `prlimit64` acepta pid 0 o el propio, otro pid da -3
+  ESRCH declarado, nuevo nulo solo consulta, viejo nulo
+  solo fija, ambos nulos devuelven 0 y el viejo entregado
+  es el de antes del cambio, como Linux. La prueba es
+  `init-limites/limites.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `LIM.ELF` de
+  14024 bytes, clusters 3700 a 3713, código
+  3447, datos 256, entrada 6077; desde anillo 3
+  verifica los 16 valores de nacimiento exactos, recurso
+  malo y puntero malo con centinela intacto, fijar NOFILE
+  y STACK y releerlos exactos, blando mayor que duro
+  rechazado sin cambiar nada, `prlimit64` con pid 0 y
+  propio entregando el viejo de antes, pid ajeno -3,
+  recurso malo -22, punteros malos en cada sentido sin
+  tocar el bueno ni fijar, nulos, infinito fijado y
+  releído, vuelta a los valores honestos, `write(1)` vivo
+  y sale 101 por `exit_group` con 50
+  llamadas y cs puerta `0x0043`, con AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 100/99/98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite: 131 marcadores
+  derivados, 130 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 992 ticks/s. Límites honestos: límites guardados sin
+  aplicar como freno todavía; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m572-limites-2026-12-25.log`.
