@@ -97,6 +97,20 @@
 // de rango devuelve -22 sin enviar una trama. Todavia no
 // manda ni recibe datos de aplicacion, limite declarado.
 // Verificada desde anillo 3 con CHASEOS_RUST_INIT_TCP_OK.
+// Contrato de intercambio TCP (M-504): la llamada 22 recibe
+// un bufer fijo de 536 bytes del proceso (cabecera de tres
+// u64: destino IPv4 empaquetada | puerto << 32, longitud de
+// la peticion 1 a 256 y capacidad de respuesta 1 a 256;
+// luego 256 bytes de peticion y 256 de respuesta). Envia la
+// peticion tras el apreton verificado, copia la respuesta en
+// orden de seq hasta la capacidad y cierra verificado;
+// devuelve los bytes copiados, o 0 honesto sin tarjeta, sin
+// arriendo, sin respuesta o sin cierre verificado. Destino
+// o longitudes invalidos devuelven -22 y un bufer fuera del
+// rango del proceso -14. Una peticion acotada por llamada,
+// sin retransmision todavia. Verificada desde anillo 3 con
+// CHASEOS_RUST_INIT_TCP_DATA_OK y el servidor local de la
+// prueba contando las peticiones por ruta.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main

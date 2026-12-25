@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0020 (etapa 12, revision 32:
-//     M-503 con conexion TCP para el init).
+//   3 version: devuelve 0x000C0021 (etapa 12, revision 33:
+//     M-504 con intercambio TCP para el init).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3085,8 +3085,30 @@ unsafe fn idt_init() {
 //     inventada. IP cero o puerto fuera de rango devuelve
 //     -22 sin enviar una trama. Todavia no manda ni recibe
 //     datos de aplicacion: es el apreton de manos y el
-//     cierre, limite declarado; el envio llega encima de
-//     esta misma conexion verificada.
+//     cierre, limite declarado; el envio es la llamada 22.
+//  22 intercambio TCP (M-504): rdi = puntero a un bufer
+//     fijo de 536 bytes del llamante, rsi = 536 exacto.
+//     Cabecera de tres u64 little-endian: destino
+//     (IPv4 empaquetada | puerto << 32), longitud de la
+//     peticion (1..=256) y capacidad de respuesta
+//     (1..=256); despues 256 bytes de peticion y 256 de
+//     respuesta. Sobre la tarjeta persistente y el
+//     arriendo vigente abre TCP como la llamada 21,
+//     envia la peticion con PSH+ACK tras el SYN-ACK
+//     verificado, copia la respuesta en orden de seq
+//     (ack de nuestros datos y checksums verificados,
+//     segmentos fuera de orden no se copian) hasta la
+//     capacidad, y cierra verificado (FIN del par con
+//     nuestro FIN+ACK, o cierre activo con ACK del par).
+//     Devuelve los bytes de respuesta copiados, o 0
+//     honesto si no hay tarjeta persistente, arriendo
+//     vigente, respuesta o cierre verificado: nunca
+//     datos inventados ni una respuesta a medias como
+//     buena. Destino/longitudes invalidos o rsi != 536
+//     devuelve -22 sin enviar una trama; desde anillo 3
+//     un bufer fuera de su rango devuelve -14 sin leer
+//     ni escribir un byte. Una sola peticion acotada por
+//     llamada, sin retransmision ni ventana todavia.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3095,7 +3117,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0020;
+const SYSCALL_VERSION: u64 = 0x000C_0021;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3142,6 +3164,9 @@ static mut NET_RX_IDX: u16 = 0;
 static mut NET_TX_IDX: u16 = 0;
 static mut NET_DNS_SEQ: u16 = 0;
 static mut NET_TCP_SEQ: u16 = 0;
+// Repeticiones del intercambio TCP en el comando usuario
+// (M-504): elige el guestfwd de la prueba por corrida.
+static mut TCP_DATA_REPEAT: u64 = 0;
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 // CS guardado en el marco de la ultima int 0x80: 0x08 si llamo
 // el nucleo, 0x2B si llamo el programa de usuario. Es la prueba
@@ -4269,6 +4294,63 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 0
             }
         }
+        // 22 intercambio TCP (M-504): ver la ABI arriba. La
+        // validacion entera va antes que la red y la copia
+        // de vuelta solo ocurre con respuesta verificada.
+        22 => {
+            if arg1 == 0 || arg2 != 536 {
+                return (-22i64) as u64;
+            }
+            if caller_cs & 3 == 3 && !user_buffer_ok(arg1, arg2) {
+                return (-14i64) as u64;
+            }
+            let base = arg1 as *const u8;
+            let read_u64 = |off: usize| -> u64 {
+                let mut v: u64 = 0;
+                for i in 0..8 {
+                    v |= (unsafe { ptr::read_volatile(base.add(off + i)) } as u64) << (8 * i);
+                }
+                v
+            };
+            let destino = read_u64(0);
+            let send_len = read_u64(8);
+            let recv_cap = read_u64(16);
+            let ip_packed = destino & 0xFFFF_FFFF;
+            let puerto = destino >> 32;
+            if ip_packed == 0
+                || puerto == 0
+                || puerto > 65535
+                || send_len == 0
+                || send_len > 256
+                || recv_cap == 0
+                || recv_cap > 256
+            {
+                return (-22i64) as u64;
+            }
+            let mut peticion = [0u8; 256];
+            for i in 0..send_len as usize {
+                peticion[i] = unsafe { ptr::read_volatile(base.add(24 + i)) };
+            }
+            let mut respuesta = [0u8; 256];
+            let dst = unpack_ip(ip_packed);
+            let recibidos = unsafe {
+                tcp_exchange_persistent(
+                    &dst,
+                    puerto as u16,
+                    &peticion[..send_len as usize],
+                    &mut respuesta[..recv_cap as usize],
+                )
+            };
+            if recibidos == 0 {
+                return 0;
+            }
+            for i in 0..recibidos {
+                unsafe {
+                    ptr::write_volatile((arg1 as *mut u8).add(24 + 256 + i), respuesta[i])
+                };
+            }
+            recibidos as u64
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -4622,6 +4704,44 @@ unsafe fn report_syscall() {
     print(" puerto cero devolvio ");
     print_i64(tcp_bad_port as i64);
     print(" (llamada 21, conectar TCP para el init)\n");
+    // M-504: llamada 22 intercambio TCP desde anillo 0. La
+    // peticion GET /init0 a 10.0.2.101:8080 (segundo guestfwd
+    // de la prueba: el de 10.0.2.100 queda medio abierto
+    // tras el HTTP de `red` y no reenvia datos nuevos,
+    // medido M-504) sale de verdad al servidor local
+    // de la prueba (que la cuenta y la exige por nombre) y
+    // la respuesta debe traer la marca del servidor en el
+    // bufer; sin arriendo devuelve 0 honesto. Tamano de
+    // bufer distinto de 536 y peticion vacia devuelven -22.
+    let mut tcp_buf = [0u8; 536];
+    let tcp_req: &[u8] = b"GET /init0 HTTP/1.0\r\nHost: chaseos\r\n\r\n";
+    let destino = pack_ip(&[10, 0, 2, 101]) | (8080u64 << 32);
+    for i in 0..8 {
+        tcp_buf[i] = (destino >> (8 * i)) as u8;
+        tcp_buf[8 + i] = ((tcp_req.len() as u64) >> (8 * i)) as u8;
+        tcp_buf[16 + i] = (256u64 >> (8 * i)) as u8;
+    }
+    tcp_buf[24..24 + tcp_req.len()].copy_from_slice(tcp_req);
+    let tcp_data = syscall(22, tcp_buf.as_ptr() as u64, 536);
+    let tcp_mark: &[u8] = b"CHASEOS-TCP-ETAPA10D";
+    let tcp_data_mark = tcp_data as usize >= tcp_mark.len()
+        && tcp_buf[24 + 256..24 + 256 + tcp_data as usize]
+            .windows(tcp_mark.len())
+            .any(|w| w == tcp_mark);
+    let tcp_data_bad_size = syscall(22, tcp_buf.as_ptr() as u64, 535);
+    for i in 0..8 {
+        tcp_buf[8 + i] = 0;
+    }
+    let tcp_data_bad_len = syscall(22, tcp_buf.as_ptr() as u64, 536);
+    print("syscall tcp datos 10.0.2.101:8080 recibidos ");
+    print_u64(tcp_data);
+    print(" marca ");
+    print(if tcp_data_mark { "si" } else { "no" });
+    print(" tamano invalido devolvio ");
+    print_i64(tcp_data_bad_size as i64);
+    print(" peticion vacia devolvio ");
+    print_i64(tcp_data_bad_len as i64);
+    print(" (llamada 22, intercambio TCP para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -4700,7 +4820,11 @@ unsafe fn report_syscall() {
         && ((dhcp_live == 1 && tcp_conn == 1) || (dhcp_live == 0 && tcp_conn == 0))
         && tcp_bad_ip as i64 == -22
         && tcp_bad_port as i64 == -22
-        && after == before + 54
+        && ((dhcp_live == 1 && tcp_data > 0 && tcp_data_mark)
+            || (dhcp_live == 0 && tcp_data == 0 && !tcp_data_mark))
+        && tcp_data_bad_size as i64 == -22
+        && tcp_data_bad_len as i64 == -22
+        && after == before + 57
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -4761,7 +4885,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0020",
+    "cmp rax, 0x000c0021",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -5230,9 +5354,62 @@ global_asm!(
     "int 0x80",
     "cmp rax, -22",
     "jne 3f",
+    // M-504: llamada 22 intercambio TCP desde anillo 3,
+    // como la usara el init para pedir datos: bufer fijo
+    // de 536 bytes en su pila, peticion GET /init3 (el
+    // servidor local de la prueba la cuenta por nombre) y
+    // respuesta en el mismo bufer empezando por HTTP; sin
+    // red devuelve 0 honesto. Tamano 535 devuelve -22 y un
+    // puntero al nucleo -14 sin que el nucleo toque nada.
+    "sub rsp, 536",
+    // Puerto destino 8080+(pid&3): cada corrida de `usuario`
+    // usa un guestfwd distinto de la prueba (una regla
+    // guestfwd solo reenvia su primera conexion con
+    // datos, medido M-504; en red real el puerto seria
+    // el del servicio, fijo).
+    "mov rax, 6",
+    "int 0x80",
+    "and rax, 3",
+    "add rax, 8080",
+    "shl rax, 32",
+    "mov rcx, 0x0a000265",
+    "or rax, rcx",
+    "mov [rsp], rax",
+    "mov qword ptr [rsp + 8], 23",
+    "mov qword ptr [rsp + 16], 256",
+    "lea rsi, [rip + chase_user_tcp_req]",
+    "lea rdi, [rsp + 24]",
+    "mov rcx, 23",
+    "rep movsb",
+    "mov rax, 22",
+    "mov rdi, rsp",
+    "mov rsi, 536",
+    "int 0x80",
+    "test rax, rax",
+    "je 9f",
+    "cmp rax, 4",
+    "jb 8f",
+    "cmp dword ptr [rsp + 280], 0x50545448",
+    "jne 8f",
+    "9:",
+    "mov rax, 22",
+    "mov rdi, rsp",
+    "mov rsi, 535",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 8f",
+    "mov rax, 22",
+    "mov rdi, 0x1000",
+    "mov rsi, 536",
+    "int 0x80",
+    "cmp rax, -14",
+    "jne 8f",
+    "add rsp, 536",
     "mov rax, 4",
     "mov rdi, 42",
     "int 0x80",
+    "8:",
+    "add rsp, 536",
     "3:",
     "mov rax, 4",
     "mov rdi, 99",
@@ -5256,6 +5433,9 @@ global_asm!(
     "chase_user_dns_net:",
     ".ascii \"init3.example.com\"",
     "chase_user_dns_net_end:",
+    "chase_user_tcp_req:",
+    ".ascii \"GET /init3 HTTP/1.0\\r\\n\\r\\n\"",
+    "chase_user_tcp_req_end:",
     "chase_user_program_end:",
 );
 
@@ -7316,6 +7496,52 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_TCP_OK\n");
     } else {
         print("usuario tcp: la llamada 21 no verifico, sin OK\n");
+    }
+    // M-504: el programa normal solo salio 42 si la llamada
+    // 22 le entrego la respuesta HTTP en su bufer de pila
+    // (o 0 honesto sin red), -22 al tamano invalido y -14
+    // al puntero del nucleo; aqui el nucleo repite el
+    // intercambio con GET /init3k y exige la marca del
+    // servidor en la respuesta antes del marcador. Que las
+    // peticiones llegaron de verdad lo exige el conteo del
+    // servidor local de la prueba, por nombre de ruta.
+    let mut tcp_buf = [0u8; 536];
+    let tcp_req: &[u8] = b"GET /init3k HTTP/1.0\r\nHost: chaseos\r\n\r\n";
+    // Puerto 8082 la primera corrida y 8085 la segunda:
+    // guestfwd distinto por intercambio (ver anillo 3).
+    let repeticion = unsafe {
+        let r = TCP_DATA_REPEAT;
+        TCP_DATA_REPEAT += 1;
+        r
+    };
+    let puerto = 8082 + repeticion * 3;
+    let destino = pack_ip(&[10, 0, 2, 101]) | (puerto << 32);
+    for i in 0..8 {
+        tcp_buf[i] = (destino >> (8 * i)) as u8;
+        tcp_buf[8 + i] = ((tcp_req.len() as u64) >> (8 * i)) as u8;
+        tcp_buf[16 + i] = (256u64 >> (8 * i)) as u8;
+    }
+    tcp_buf[24..24 + tcp_req.len()].copy_from_slice(tcp_req);
+    let tcp_data = syscall(22, tcp_buf.as_ptr() as u64, 536);
+    let tcp_mark: &[u8] = b"CHASEOS-TCP-ETAPA10D";
+    let tcp_data_mark = tcp_data as usize >= tcp_mark.len()
+        && tcp_buf[24 + 256..24 + 256 + tcp_data as usize]
+            .windows(tcp_mark.len())
+            .any(|w| w == tcp_mark);
+    print("usuario tcp datos 10.0.2.101:");
+    print_u64(puerto);
+    print(" recibidos ");
+    print_u64(tcp_data);
+    print(" marca ");
+    print(if tcp_data_mark { "si" } else { "no" });
+    print(" (llamada 22 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && ((dhcp_live == 1 && tcp_data > 0 && tcp_data_mark)
+            || (dhcp_live == 0 && tcp_data == 0 && !tcp_data_mark))
+    {
+        serial_write("CHASEOS_RUST_INIT_TCP_DATA_OK\n");
+    } else {
+        print("usuario tcp datos: la llamada 22 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();
@@ -12671,6 +12897,273 @@ unsafe fn tcp_connect_persistent(dst_ip: &[u8; 4], dst_port: u16) -> bool {
     NET_RX_IDX = rx_idx;
     NET_TX_IDX = tx_idx;
     established && closed
+}
+
+
+// M-504: intercambio TCP desde el init (llamada 22) sobre la
+// misma tarjeta persistente y arriendo que la llamada 21.
+// Apreton verificado igual, peticion con PSH+ACK, respuesta
+// copiada solo de segmentos en orden (seq esperado exacto,
+// ack de nuestros datos verificado en algun segmento,
+// checksums por tcp_parse) hasta la capacidad del llamante,
+// y cierre verificado: FIN del par contestado con FIN+ACK y
+// ACK final del par, o cierre activo nuestro con su ACK si
+// el par no cierra. Sin datos, sin ack de la peticion o sin
+// cierre verificado devuelve 0: una respuesta a medias no se
+// entrega como buena. Sin retransmision todavia: un segmento
+// perdido o fuera de orden deja la llamada en 0 honesto.
+unsafe fn tcp_exchange_persistent(
+    dst_ip: &[u8; 4],
+    dst_port: u16,
+    peticion: &[u8],
+    respuesta: &mut [u8],
+) -> usize {
+    if !NET_LIVE || !dhcp_lease_live() || peticion.is_empty() || respuesta.is_empty() {
+        return 0;
+    }
+    let rx = NetQueue {
+        queue: NET_RX_QUEUE as *mut u8,
+        buffer: NET_RX_BUFFER as *mut u8,
+        used_off: NET_RX_USED_OFF,
+        qsize: NET_RX_QSIZE,
+    };
+    let tx = NetQueue {
+        queue: NET_TX_QUEUE as *mut u8,
+        buffer: NET_TX_BUFFER as *mut u8,
+        used_off: NET_TX_USED_OFF,
+        qsize: NET_TX_QSIZE,
+    };
+    let mut rx_idx = NET_RX_IDX;
+    let mut tx_idx = NET_TX_IDX;
+    let seq_no = NET_TCP_SEQ;
+    NET_TCP_SEQ = NET_TCP_SEQ.wrapping_add(1);
+    let src_port = 0x4500u16.wrapping_add(seq_no % 128);
+    let isn = TCP_ISN.wrapping_add((seq_no as u32).wrapping_mul(0x0101_0101));
+    let src_ip = DHCP_IP;
+    let mac = NET_MAC;
+    let gateway_mac = NET_GATEWAY_MAC;
+    let io = NET_IO;
+    asm!("sti", options(nomem, nostack));
+    net_repost(&rx, io, 0, rx_idx);
+    let syn_tx = tcp_send(
+        &tx, io, tx_idx, &mac, &gateway_mac, &src_ip, dst_ip,
+        src_port, dst_port, isn, 0, 0x02, &[],
+    );
+    tx_idx += 1;
+    let mut srv_seq: u32 = 0;
+    let mut established = false;
+    if syn_tx {
+        for _ in 0..4 {
+            match net_wait_used(&rx, rx_idx) {
+                Some(len) => {
+                    let parsed = tcp_parse(
+                        rx.buffer.add(10), len, &mac, &gateway_mac,
+                        &src_ip, dst_ip, src_port, dst_port,
+                    );
+                    rx_idx += 1;
+                    if let Some(seg) = parsed {
+                        if seg.flags == 0x12 && seg.ack == isn.wrapping_add(1) {
+                            srv_seq = seg.seq;
+                            established = true;
+                            break;
+                        }
+                        if seg.flags & 0x04 != 0 {
+                            break;
+                        }
+                    }
+                    net_repost(&rx, io, 0, rx_idx);
+                }
+                None => break,
+            }
+        }
+    }
+    let mut recibidos: usize = 0;
+    let mut peticion_confirmada = false;
+    let mut cierre_verificado = false;
+    if established {
+        let our_seq = isn.wrapping_add(1);
+        let expect_ack = our_seq.wrapping_add(peticion.len() as u32);
+        let mut expect_seq = srv_seq.wrapping_add(1);
+        net_repost(&rx, io, 0, rx_idx);
+        let data_tx = tcp_send(
+            &tx, io, tx_idx, &mac, &gateway_mac, &src_ip, dst_ip,
+            src_port, dst_port, our_seq, expect_seq, 0x18, peticion,
+        );
+        tx_idx += 1;
+        let mut fin_nuestro = false;
+        if data_tx {
+            for _ in 0..10 {
+                if cierre_verificado {
+                    break;
+                }
+                // Plazo largo (6 s): con un solo descriptor
+                // RX, el segmento de datos puede llegar
+                // mientras el ACK puro anterior aun no se
+                // republico y el dispositivo lo descarta; la
+                // retransmision del par tarda mas que los
+                // 3 s de net_wait_used (medido M-504: solo
+                // llegaba el ACK de la peticion).
+                match net_wait_used_ticks(&rx, rx_idx, 6000) {
+                    Some(len) => {
+                        let parsed = tcp_parse(
+                            rx.buffer.add(10), len, &mac, &gateway_mac,
+                            &src_ip, dst_ip, src_port, dst_port,
+                        );
+                        rx_idx += 1;
+                        if let Some(seg) = parsed {
+                            if seg.flags & 0x04 != 0 {
+                                break; // RST: honesto, sin datos
+                            }
+                            if seg.flags & 0x10 != 0 && seg.ack == expect_ack {
+                                peticion_confirmada = true;
+                            }
+                            if fin_nuestro
+                                && seg.flags & 0x10 != 0
+                                && seg.ack == expect_ack.wrapping_add(1)
+                            {
+                                cierre_verificado = true;
+                                if seg.flags & 0x01 != 0 && seg.seq == expect_seq {
+                                    // ACK final al FIN del par.
+                                    let _ = tcp_send(
+                                        &tx, io, tx_idx, &mac,
+                                        &gateway_mac, &src_ip, dst_ip,
+                                        src_port, dst_port,
+                                        expect_ack.wrapping_add(1),
+                                        seg.seq.wrapping_add(1),
+                                        0x10, &[],
+                                    );
+                                    tx_idx += 1;
+                                }
+                                break;
+                            }
+                            if seg.seq == expect_seq && seg.flags & 0x10 != 0 {
+                                if seg.payload_len > 0 {
+                                    let base = rx.buffer.add(10 + seg.payload_off);
+                                    let copiar = core::cmp::min(
+                                        seg.payload_len,
+                                        respuesta.len() - recibidos,
+                                    );
+                                    for i in 0..copiar {
+                                        respuesta[recibidos + i] =
+                                            ptr::read_volatile(base.add(i));
+                                    }
+                                    recibidos += copiar;
+                                    expect_seq = expect_seq
+                                        .wrapping_add(seg.payload_len as u32);
+                                }
+                                if seg.flags & 0x01 != 0 {
+                                    expect_seq = expect_seq.wrapping_add(1);
+                                    // FIN del par: contestamos
+                                    // FIN+ACK y esperamos su ACK
+                                    // final en la siguiente vuelta.
+                                    let _ = tcp_send(
+                                        &tx, io, tx_idx, &mac,
+                                        &gateway_mac, &src_ip, dst_ip,
+                                        src_port, dst_port, expect_ack,
+                                        expect_seq, 0x11, &[],
+                                    );
+                                    tx_idx += 1;
+                                    fin_nuestro = true;
+                                } else if seg.payload_len > 0 {
+                                    let _ = tcp_send(
+                                        &tx, io, tx_idx, &mac,
+                                        &gateway_mac, &src_ip, dst_ip,
+                                        src_port, dst_port, expect_ack,
+                                        expect_seq, 0x10, &[],
+                                    );
+                                    tx_idx += 1;
+                                } else if recibidos == 0 && peticion_confirmada {
+                                    // ACK duplicado: pide la
+                                    // retransmision del dato
+                                    // que pudo perderse sin
+                                    // descriptor RX libre.
+                                    let _ = tcp_send(
+                                        &tx, io, tx_idx, &mac,
+                                        &gateway_mac, &src_ip, dst_ip,
+                                        src_port, dst_port, expect_ack,
+                                        expect_seq, 0x10, &[],
+                                    );
+                                    tx_idx += 1;
+                                }
+                            }
+                        }
+                        if !cierre_verificado {
+                            net_repost(&rx, io, 0, rx_idx);
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        // Cierre activo si hubo respuesta confirmada pero el
+        // par no cerro: FIN+ACK nuestro y ACK del par exacto.
+        if !cierre_verificado && !fin_nuestro && recibidos > 0 && peticion_confirmada {
+            net_repost(&rx, io, 0, rx_idx);
+            let fin_tx = tcp_send(
+                &tx, io, tx_idx, &mac, &gateway_mac, &src_ip, dst_ip,
+                src_port, dst_port, expect_ack, expect_seq, 0x11, &[],
+            );
+            tx_idx += 1;
+            if fin_tx {
+                for _ in 0..4 {
+                    match net_wait_used(&rx, rx_idx) {
+                        Some(len) => {
+                            let parsed = tcp_parse(
+                                rx.buffer.add(10), len, &mac,
+                                &gateway_mac, &src_ip, dst_ip,
+                                src_port, dst_port,
+                            );
+                            rx_idx += 1;
+                            if let Some(seg) = parsed {
+                                if seg.flags & 0x10 != 0
+                                    && seg.ack == expect_ack.wrapping_add(1)
+                                {
+                                    cierre_verificado = true;
+                                    if seg.flags & 0x01 != 0 {
+                                        let _ = tcp_send(
+                                            &tx, io, tx_idx, &mac,
+                                            &gateway_mac, &src_ip, dst_ip,
+                                            src_port, dst_port,
+                                            expect_ack.wrapping_add(1),
+                                            seg.seq.wrapping_add(1),
+                                            0x10, &[],
+                                        );
+                                        tx_idx += 1;
+                                    }
+                                    break;
+                                }
+                                if seg.flags & 0x04 != 0 {
+                                    break;
+                                }
+                            }
+                            net_repost(&rx, io, 0, rx_idx);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if cierre_verificado {
+            // RST final tras el cierre verificado: sin el,
+            // el par (red de usuario de QEMU medido M-504)
+            // deja la conexion medio abierta y la siguiente
+            // conexion al mismo destino no reenvia datos.
+            let _ = tcp_send(
+                &tx, io, tx_idx, &mac, &gateway_mac, &src_ip,
+                dst_ip, src_port, dst_port,
+                expect_ack.wrapping_add(1), expect_seq, 0x14, &[],
+            );
+            tx_idx += 1;
+        }
+    }
+    asm!("cli", options(nomem, nostack));
+    NET_RX_IDX = rx_idx;
+    NET_TX_IDX = tx_idx;
+    if recibidos > 0 && peticion_confirmada && cierre_verificado {
+        recibidos
+    } else {
+        0
+    }
 }
 
 // Etapa 10e (M-417): cliente DNS propio minimo, cero crates.

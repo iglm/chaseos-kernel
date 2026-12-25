@@ -923,6 +923,43 @@ aplique, prueba en hardware real declarada como tal.
    persistencia del registro en disco acotado; WiFi chip
    por chip sigue esperando hardware real.
 
+6an. ✅ M-505 intercambio TCP para el init (2026-12-25,
+   cerrando M-504 bloqueada por timeout con el trabajo sin
+   publicar): la llamada 22 recibe bufer fijo de 536 bytes
+   (cabecera destino IPv4|puerto, longitud peticion
+   1..=256, capacidad respuesta 1..=256; 256+256 datos),
+   envia la peticion tras apreton verificado sobre tarjeta
+   persistente y arriendo vigente, copia la respuesta en
+   orden de seq hasta la capacidad y cierra verificado.
+   Devuelve bytes copiados, 0 honesto sin tarjeta/
+   arriendo/respuesta/cierre, -22 destino o longitudes
+   invalidos, -14 bufer fuera de rango. Version de la
+   ventanilla `0x000C0021` (corregido el byte de version
+   de la prueba, que comparaba 0x20). En QEMU: anillo 0
+   10.0.2.101:8080 recibidos 102 marca si, anillo 3 igual
+   con repeticion del nucleo en 8082; servidor local
+   conto 4 conexiones con datos por ruta /, /init0,
+   /init3, /init3k (guestfwd reenvia con datos; las vacias
+   de la llamada 21 no). Medido: la segunda corrida de
+   `usuario` sale 99 por verificaciones de una sola vez
+   (ya en M-503) y no repite el intercambio: conteo
+   honesto 4, no 6. Marcador
+   `CHASEOS_RUST_INIT_TCP_DATA_OK`. Suite: 101 derivados,
+   100 exigibles, 1 exento ath9k, 996 ticks/s, EFI 638464
+   bytes. Limites: 256 bytes por llamada sin
+   retransmision ni conexion persistente entre llamadas,
+   tarjeta iniciada en `red` y no desde el init, sin
+   renovacion DHCP automatica, el binario Go aun no corre
+   encima (sin ELF ni relocalizacion), sin hubs, sin WiFi
+   real todavia. Evidencia
+   `evidencia/prueba-qemu-m505-init-tcp-datos-2026-12-25.log`.
+   Siguiente paso: renovacion del arriendo DHCP, iniciar
+   la tarjeta desde el init, compilar el init Go reducido
+   para este espacio de usuario (ELF/relocalizacion o
+   formato CHX ampliado) o persistencia del registro en
+   disco acotado; WiFi chip por chip sigue esperando
+   hardware real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

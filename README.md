@@ -1977,3 +1977,42 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (chip por chip espera hardware; ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m503-init-tcp-2026-12-25.log`.
+- **Intercambio TCP para el init** (M-505 cerrando M-504,
+  marcador `CHASEOS_RUST_INIT_TCP_DATA_OK`, versión de la
+  ventanilla `0x000C0021`): la llamada 22 recibe un búfer
+  fijo de 536 bytes del proceso (cabecera de tres u64:
+  destino IPv4 empaquetada | puerto << 32, longitud de la
+  petición 1..=256 y capacidad de respuesta 1..=256; luego
+  256 bytes de petición y 256 de respuesta). Sobre la
+  tarjeta persistente y el arriendo vigente envía la
+  petición tras el apretón verificado, copia la respuesta
+  en orden de seq hasta la capacidad y cierra verificado;
+  devuelve los bytes copiados, o 0 honesto sin tarjeta,
+  sin arriendo, sin respuesta o sin cierre verificado.
+  Destino o longitudes inválidos devuelven -22 y un búfer
+  fuera del rango del proceso -14. Una petición acotada
+  por llamada, sin retransmisión todavía. En QEMU:
+  `syscall tcp datos 10.0.2.101:8080 recibidos 102 marca
+  si` en anillo 0 y el programa de anillo 3 intercambió
+  igual (repetición del núcleo en 8082, 102 bytes con la
+  marca); el servidor local del anfitrión contó 4
+  conexiones con datos por ruta (`/`, `/init0`, `/init3`,
+  `/init3k`), porque con datos guestfwd sí reenvía (las
+  vacías de la llamada 21 siguen sin reenviarse, M-503).
+  Medido: la segunda corrida de `usuario` sale 99 por
+  verificaciones de una sola vez (ya en la evidencia
+  M-503) y no repite el intercambio, así que el conteo
+  honesto es 4 y no 6. `chase-init-go` documenta el
+  contrato (`go vet` y `go test` verdes). Suite: 101
+  marcadores derivados, 100 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 996 ticks/s,
+  EFI 638464 bytes. Límites honestos: petición y respuesta
+  acotadas a 256 bytes por llamada sin retransmisión ni
+  conexión persistente entre llamadas, la tarjeta se
+  inicia en el comando `red` y no desde el init, sin
+  renovación automática del arriendo DHCP, el binario Go
+  todavía no corre encima (sin ELF ni relocalización),
+  sin hubs, sin WiFi real todavía (chip por chip espera
+  hardware; ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m505-init-tcp-datos-2026-12-25.log`.
