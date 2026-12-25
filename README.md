@@ -1144,6 +1144,24 @@ detalle etapa por etapa, con medidas y límites, sigue abajo y en
   teclado todavía (eso es el siguiente paso), sin hubs, sin
   WiFi real todavía. Evidencia
   `evidencia/prueba-qemu-m468-usb-hid-hotunplug-2026-12-24.log`.
+- **Reconexión en caliente del teclado USB** (M-473/M-480,
+  marcador `CHASEOS_RUST_USB_HID_HOTPLUG_OK`): si el teclado
+  retirado vuelve con CCS en un puerto raíz, el sondeo lo
+  re-enumera solo a él (libera su ranura vieja con Disable
+  Slot y reusa sus DMA) sin re-enumerar el ratón USB, que
+  sigue vivo con su cursor GOP; simétrico a la reconexión
+  del ratón de M-466. En QEMU `device_add usb-kbd` tras el
+  retiro: puerto 8 re-enumerado sin re-enumerar el ratón,
+  24 teclas tras la reconexión (eco `tras-teclado-vuelto`
+  tecleado con el teclado reconectado), 3 informes del
+  ratón tras la reconexión, ratón vivo sí, cursor 106/106
+  releyendo el framebuffer y 157 teclas USB entregadas en
+  total. Suite: 84 marcadores derivados, 83 exigibles en
+  QEMU y 1 exento ath9k, sin ensanche de calibración
+  (segunda medición 978 ticks/s). Límites honestos: sin
+  hubs, un solo teclado boot en puerto raíz, sin WiFi real
+  todavía. Evidencia
+  `evidencia/prueba-qemu-m480-usb-hid-hotplug-2026-12-24.log`.
 - **Red cableada Intel e1000/e1000e** (M-442 carril 11, marcador
   `CHASEOS_RUST_E1000_OK`, comando `e1000`): controlador mínimo
   propio, cero crates, para el 82540EM (PCI `8086:100e`, el

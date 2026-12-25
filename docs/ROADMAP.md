@@ -553,6 +553,20 @@ aplique, prueba en hardware real declarada como tal.
    Límites: sin re-enumeración en caliente del teclado
    todavía, sin hubs. Evidencia
    `evidencia/prueba-qemu-m468-usb-hid-hotunplug-2026-12-24.log`.
+6w. ✅ M-473/M-480 reconexión en caliente del teclado USB
+   (2026-12-24): al volver con CCS en un puerto raíz, el
+   sondeo re-enumera solo el teclado (Disable Slot de la
+   ranura vieja, DMA reusados) sin re-enumerar el ratón
+   USB ni perder el cursor GOP; simétrico a M-466. En
+   QEMU `device_add usb-kbd`: puerto 8, 24 teclas tras la
+   reconexión con eco tecleado por el teclado reconectado,
+   3 informes del ratón tras la reconexión, cursor 106/106,
+   157 teclas USB en total. Marcador
+   `CHASEOS_RUST_USB_HID_HOTPLUG_OK`. Suite: 84 derivados,
+   83 exigibles, 1 exento ath9k, sin ensanche (978 ticks/s).
+   Límites: sin hubs, un teclado boot en puerto raíz, sin
+   WiFi real todavía. Evidencia
+   `evidencia/prueba-qemu-m480-usb-hid-hotplug-2026-12-24.log`.
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
