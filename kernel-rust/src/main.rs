@@ -2912,8 +2912,8 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0031 (etapa 12, revision 43:
-//     M-518 con estadisticas del registro para el init).
+//   3 version: devuelve 0x000C0032 (etapa 12, revision 44:
+//     M-519 con estado de persistencia del registro).
 //   4 salir: rdi = codigo de salida (etapa 12b).
 //   5 dormir: rdi = ticks APIC a esperar (0..=10000, etapa
 //     12f, M-423); devuelve los ticks realmente transcurridos.
@@ -3305,6 +3305,27 @@ unsafe fn idt_init() {
 //     comando de consola `registro` ni de contar a mano
 //     lo que devuelve la llamada 17. No toca el disco:
 //     lo persistido se consulta con la llamada 29.
+//  32 estado de persistencia del registro (M-519):
+//     rdi = selector, rsi debe ser 0 (otro valor, o
+//     selector desconocido, devuelve -22 sin cambiar
+//     nada). Solo lectura: 0 = bytes en memoria que no
+//     estan en la ultima foto persistida (todo el
+//     registro si esta sucio, 0 si esta limpio, porque
+//     persistir reescribe el archivo entero), 1 =
+//     necesita persistir (1 sucio, 0 limpio), 2 = veces
+//     persistido con exito en este arranque, 3 = bytes
+//     de la ultima persistencia exitosa (0 si ninguna
+//     en este arranque) y 4 = bytes anexados con la
+//     llamada 16 desde la ultima persistencia exitosa.
+//     Anexar ensucia; importar con la llamada 30
+//     ensucia si ya habia registro actual que fusionar
+//     (conservador: la fusion ya no es el archivo) y no
+//     ensucia si el registro estaba vacio, porque la
+//     memoria queda igual al archivo; persistir con la
+//     llamada 28 y exito limpia y reinicia el contador
+//     de anexados, y un fallo de persistencia no cambia
+//     nada. Es como el init sabe si debe guardar antes
+//     de cerrar sin persistir por si acaso.
 //   otro numero: devuelve -38 (no existe), nunca finge exito.
 // Limite honesto: el comando `syscall` invoca la puerta desde
 // anillo 0 (confiado, sin rango que validar) y el programa de
@@ -3313,7 +3334,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0031;
+const SYSCALL_VERSION: u64 = 0x000C_0032;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3342,6 +3363,16 @@ static mut LOG_IMPORTED_BYTES: usize = 0;
 // que la repeticion tras anillo 3 exija la misma cifra
 // en la consulta sin fijar un numero a mano.
 static mut LOG_IMPORT_TEST_BYTES: u64 = 0;
+// Estado de persistencia del registro (M-519, llamada
+// 32): sucio si la memoria ya no es la ultima foto
+// persistida, contador de persistencias exitosas del
+// arranque, bytes de la ultima y bytes anexados desde
+// ella. Solo lo mueven anexar (16), importar (30) y
+// persistir con exito (28).
+static mut LOG_DIRTY: bool = false;
+static mut LOG_PERSIST_COUNT: u64 = 0;
+static mut LOG_LAST_PERSIST_BYTES: u64 = 0;
+static mut LOG_APPENDED_SINCE_PERSIST: u64 = 0;
 // Estado DHCP persistente (M-500): el Ack confirmado dentro
 // del comando `red` guarda aqui el arriendo completo y el
 // tick APIC de adquisicion; la llamada 18 selectores 4..11
@@ -3861,6 +3892,10 @@ unsafe fn log_append(pid: u64, text: &[u8]) -> Result<usize, i64> {
     LOG_BUF[LOG_LEN..LOG_LEN + n].copy_from_slice(&line[..n]);
     LOG_LEN += n;
     LOG_LINES += 1;
+    // M-519: anexar ensucia el registro frente a la
+    // ultima foto persistida.
+    LOG_DIRTY = true;
+    LOG_APPENDED_SINCE_PERSIST = LOG_APPENDED_SINCE_PERSIST.saturating_add(n as u64);
     Ok(n)
 }
 
@@ -3880,6 +3915,12 @@ unsafe fn log_persist() -> u64 {
     LOG_PERSIST_BUF[..LOG_LEN].copy_from_slice(&LOG_BUF[..LOG_LEN]);
     let n = LOG_LEN;
     if fat_write_bounded("registro disco", b"REGISTROTXT", "REGISTRO.TXT", &LOG_PERSIST_BUF[..n]) {
+        // M-519: solo el exito verificado limpia el
+        // estado; un fallo no cambia nada.
+        LOG_DIRTY = false;
+        LOG_PERSIST_COUNT += 1;
+        LOG_LAST_PERSIST_BYTES = n as u64;
+        LOG_APPENDED_SINCE_PERSIST = 0;
         n as u64
     } else {
         0
@@ -3960,6 +4001,12 @@ unsafe fn log_import() -> u64 {
         .count() as u64;
     LOG_ROTATED += rotadas;
     let quedaron = total.saturating_sub(desde);
+    // M-519: fusionar sobre un registro actual ensucia
+    // (la memoria ya no es el archivo); importar sobre
+    // vacio deja la memoria igual al archivo, limpio.
+    if actual > 0 {
+        LOG_DIRTY = true;
+    }
     LOG_IMPORTED = true;
     LOG_IMPORTED_BYTES = quedaron;
     quedaron as u64
@@ -4920,6 +4967,35 @@ extern "C" fn chase_syscall_handler(num: u64, arg1: u64, arg2: u64, caller_cs: u
                 _ => (-22i64) as u64,
             }
         }
+        // 32 estado de persistencia del registro (M-519):
+        // ver la ABI arriba. Selector desconocido o rsi
+        // distinto de cero devuelve -22 sin cambiar nada;
+        // el resto es solo lectura del estado real.
+        32 => {
+            if arg2 != 0 {
+                return (-22i64) as u64;
+            }
+            match arg1 {
+                0 => unsafe {
+                    if LOG_DIRTY {
+                        LOG_LEN as u64
+                    } else {
+                        0
+                    }
+                },
+                1 => unsafe {
+                    if LOG_DIRTY {
+                        1
+                    } else {
+                        0
+                    }
+                },
+                2 => unsafe { LOG_PERSIST_COUNT },
+                3 => unsafe { LOG_LAST_PERSIST_BYTES },
+                4 => unsafe { LOG_APPENDED_SINCE_PERSIST },
+                _ => (-22i64) as u64,
+            }
+        }
         _ => (-38i64) as u64,
     }
 }
@@ -5590,6 +5666,41 @@ unsafe fn report_syscall() {
     print(" argumento invalido devolvio ");
     print_i64(stats_bad_sel as i64);
     print(" (llamada 31, estadisticas del registro para el init)\n");
+    // M-519: estado de persistencia desde anillo 0, como
+    // lo pedira el init antes de cerrar: tras importar
+    // sobre el registro actual el estado esta sucio
+    // (sin persistir = todo el registro fusionado,
+    // necesita 1, dos persistencias previas de 62 bytes
+    // y cero anexados desde la ultima, porque importar
+    // no es anexar), y persistir de nuevo lo deja limpio
+    // con la tercera persistencia de 124 bytes contada.
+    let dirty_bad_sel = syscall(32, 99, 0);
+    let dirty_bad_arg = syscall(32, 0, 1);
+    let dirty_bytes = syscall(32, 0, 0);
+    let dirty_needs = syscall(32, 1, 0);
+    let dirty_count = syscall(32, 2, 0);
+    let dirty_last = syscall(32, 3, 0);
+    let dirty_appended = syscall(32, 4, 0);
+    let dirty_persist = syscall(28, 0, 0);
+    let dirty_clean_bytes = syscall(32, 0, 0);
+    let dirty_clean_needs = syscall(32, 1, 0);
+    let dirty_clean_count = syscall(32, 2, 0);
+    let dirty_clean_last = syscall(32, 3, 0);
+    print("syscall registro sin persistir bytes ");
+    print_u64(dirty_bytes);
+    print(" necesita ");
+    print_u64(dirty_needs);
+    print(" persistencias ");
+    print_u64(dirty_count);
+    print(" ultima ");
+    print_u64(dirty_last);
+    print(" anexados ");
+    print_u64(dirty_appended);
+    print(" limpio tras persistir ");
+    print_u64(if dirty_clean_needs == 0 { 1 } else { 0 });
+    print(" argumento invalido devolvio ");
+    print_i64(dirty_bad_sel as i64);
+    print(" (llamada 32, estado de persistencia del registro para el init)\n");
     let kernel_yield = syscall(9, 0, 0);
     print("syscall ceder desde anillo 0 devolvio ");
     print_u64(kernel_yield);
@@ -5776,7 +5887,19 @@ unsafe fn report_syscall() {
         && stats_imported == persist_len
         && stats_capacity == LOG_MAX as u64
         && stats_free == LOG_MAX as u64 - stats_bytes
-        && after == before + 122
+        && dirty_bad_sel as i64 == -22
+        && dirty_bad_arg as i64 == -22
+        && dirty_bytes == stats_bytes
+        && dirty_needs == 1
+        && dirty_count == 2
+        && dirty_last == persist_len
+        && dirty_appended == 0
+        && dirty_persist == stats_bytes
+        && dirty_clean_bytes == 0
+        && dirty_clean_needs == 0
+        && dirty_clean_count == 3
+        && dirty_clean_last == stats_bytes
+        && after == before + 134
     {
         serial_write("CHASEOS_RUST_SYSCALL_OK\n");
     } else {
@@ -5837,7 +5960,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0031",
+    "cmp rax, 0x000c0032",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -6708,6 +6831,59 @@ global_asm!(
     "int 0x80",
     "add rax, r8",
     "cmp rax, 4096",
+    "jne 3f",
+    // M-519: estado de persistencia desde anillo 3, como
+    // lo pedira el init antes de cerrar: selector
+    // inventado y rsi distinto de cero devuelven -22, y
+    // tras persistir con la llamada 28 sin anexar nada
+    // despues el registro esta limpio (sin persistir 0,
+    // necesita 0, anexados 0) con persistencias y
+    // ultima foto contadas entre 1 y los topes sanos.
+    "mov rax, 32",
+    "mov rdi, 99",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 32",
+    "xor rdi, rdi",
+    "mov rsi, 1",
+    "int 0x80",
+    "cmp rax, -22",
+    "jne 3f",
+    "mov rax, 32",
+    "xor rdi, rdi",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 32",
+    "mov rdi, 1",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
+    "jne 3f",
+    "mov rax, 32",
+    "mov rdi, 2",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 1000000",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
+    "mov rax, 32",
+    "mov rdi, 3",
+    "xor rsi, rsi",
+    "int 0x80",
+    "cmp rax, 4096",
+    "ja 3f",
+    "test rax, rax",
+    "je 3f",
+    "mov rax, 32",
+    "mov rdi, 4",
+    "xor rsi, rsi",
+    "int 0x80",
+    "test rax, rax",
     "jne 3f",
     "mov rax, 4",
     "mov rdi, 42",
@@ -9248,6 +9424,46 @@ unsafe fn report_user() {
         serial_write("CHASEOS_RUST_INIT_LOG_STATS_OK\n");
     } else {
         print("usuario registro estadisticas: la llamada 31 no verifico, sin OK\n");
+    }
+    // M-519: el programa normal solo salio 42 si la
+    // llamada 32 le rechazo el selector inventado y el
+    // rsi distinto de cero y le entrego el registro
+    // limpio tras su persistencia; aqui el nucleo exige
+    // el estado exacto tras persistir el registro rotado
+    // casi lleno dos veces: limpio, seis persistencias
+    // del arranque (tres de anillo 0, una de anillo 3 y
+    // dos de esta repeticion), ultima foto de 4030 bytes
+    // y cero anexados desde ella, antes del marcador.
+    let dirty_bad_sel = syscall(32, 99, 0);
+    let dirty_bytes = syscall(32, 0, 0);
+    let dirty_needs = syscall(32, 1, 0);
+    let dirty_count = syscall(32, 2, 0);
+    let dirty_last = syscall(32, 3, 0);
+    let dirty_appended = syscall(32, 4, 0);
+    print("usuario registro sin persistir bytes ");
+    print_u64(dirty_bytes);
+    print(" necesita ");
+    print_u64(dirty_needs);
+    print(" persistencias ");
+    print_u64(dirty_count);
+    print(" ultima ");
+    print_u64(dirty_last);
+    print(" anexados ");
+    print_u64(dirty_appended);
+    print(" argumento invalido devolvio ");
+    print_i64(dirty_bad_sel as i64);
+    print(" (llamada 32 verificada en anillo 3, init Chase Go)\n");
+    if normal_ok
+        && dirty_bad_sel as i64 == -22
+        && dirty_bytes == 0
+        && dirty_needs == 0
+        && dirty_count == 6
+        && dirty_last == persist_len
+        && dirty_appended == 0
+    {
+        serial_write("CHASEOS_RUST_INIT_LOG_DIRTY_OK\n");
+    } else {
+        print("usuario registro persistencia: la llamada 32 no verifico, sin OK\n");
     }
     // Etapa 12l (M-430): cola de listos con dos procesos.
     report_sched();

@@ -2389,3 +2389,43 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   relocalización), sin hubs, sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m518-init-registro-estadisticas-2026-12-25.log`.
+- **Estado de persistencia del registro para el init**
+  (M-519, marcador `CHASEOS_RUST_INIT_LOG_DIRTY_OK`,
+  versión de la ventanilla `0x000C0032`): la llamada 32
+  con `rsi` en 0 (otro valor o selector desconocido
+  devuelve -22 sin cambiar nada) entrega de solo
+  lectura si la memoria ya no es la última foto
+  persistida: selector 0 bytes sin persistir (todo el
+  registro si está sucio, 0 si limpio, porque persistir
+  reescribe el archivo entero), 1 necesita persistir
+  (0/1), 2 veces persistido con éxito en este arranque,
+  3 bytes de la última persistencia exitosa y 4 bytes
+  anexados desde ella. Anexar con la llamada 16
+  ensucia; importar con la 30 ensucia si ya había
+  registro actual que fusionar y no ensucia si estaba
+  vacío, porque la memoria queda igual al archivo; solo
+  persistir con éxito con la 28 limpia y reinicia el
+  contador de anexados, y un fallo no cambia nada. Así
+  el init guarda antes de cerrar solo si hace falta. En
+  QEMU: anillo 0 leyó sucio tras importar
+  (`syscall registro sin persistir bytes 124 necesita 1
+  persistencias 2 ultima 62 anexados 0 limpio tras
+  persistir 1 argumento invalido devolvio -22`), el
+  programa de anillo 3 rechazó selector inventado y
+  `rsi` distinto de cero y exigió limpio tras su
+  persistencia antes de salir 42, y la repetición del
+  núcleo exigió el estado exacto tras persistir el
+  registro rotado (`usuario registro sin persistir
+  bytes 0 necesita 0 persistencias 6 ultima 4030
+  anexados 0 argumento invalido devolvio -22`).
+  `chase-init-go` documenta el contrato (`go vet` y
+  `go test` verdes). Suite: 112 marcadores derivados,
+  111 exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 1002 ticks/s, EFI 663040
+  bytes. Límites honestos: el estado vive en memoria
+  del arranque (tras reiniciar, importar sobre vacío
+  nace limpio contra el archivo), el binario Go
+  todavía no corre encima (sin ELF ni relocalización),
+  sin hubs, sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m519-init-registro-persistencia-2026-12-25.log`.

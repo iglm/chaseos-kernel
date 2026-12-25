@@ -1276,6 +1276,39 @@ aplique, prueba en hardware real declarada como tal.
    persista el registro el mismo al arrancar y cerrar;
    WiFi chip por chip sigue esperando hardware real.
 
+
+6ay. ✅ M-519 estado de persistencia del registro
+   (2026-12-25): la llamada 32 con rsi en 0 (otro valor
+   o selector desconocido -22 sin cambiar nada) entrega
+   de solo lectura si la memoria ya no es la ultima foto
+   persistida: 0 bytes sin persistir (todo el registro
+   si sucio, 0 si limpio), 1 necesita persistir (0/1), 2
+   persistencias exitosas del arranque, 3 bytes de la
+   ultima y 4 bytes anexados desde ella. Anexar (16)
+   ensucia; importar (30) ensucia si habia registro
+   actual y no si estaba vacio; solo persistir con
+   exito (28) limpia. El init guarda antes de cerrar
+   solo si hace falta. Version de la ventanilla
+   `0x000C0032`. En QEMU anillo 0 leyo sucio tras
+   importar (124 sin persistir, necesita 1, 2
+   persistencias, ultima 62, anexados 0) y limpio tras
+   persistir, anillo 3 exigio limpio tras su
+   persistencia antes de salir 42, y la repeticion del
+   nucleo exigio 0/0/6/4030/0 con el registro rotado.
+   Marcador `CHASEOS_RUST_INIT_LOG_DIRTY_OK`. Suite: 112
+   derivados, 111 exigibles, 1 exento ath9k, 1002
+   ticks/s, EFI 663040 bytes. Limites: estado en memoria
+   del arranque, el binario Go aun no corre encima (sin
+   ELF ni relocalizacion), sin hubs, sin WiFi real
+   todavia. Evidencia
+   `evidencia/prueba-qemu-m519-init-registro-persistencia-2026-12-25.log`.
+   Siguiente paso: compilar el init Go reducido para
+   este espacio de usuario (ELF/relocalizacion o formato
+   CHX ampliado) para que importe, estadistique, revise
+   si necesita persistir y persista el mismo al arrancar
+   y cerrar; WiFi chip por chip sigue esperando hardware
+   real.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

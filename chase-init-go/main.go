@@ -258,6 +258,21 @@
 // del comando de consola ni de contar la cola de la
 // llamada 17. Verificado desde anillo 3 con
 // CHASEOS_RUST_INIT_LOG_STATS_OK.
+// Contrato de estado de persistencia del registro
+// (M-519): la llamada 32 con rsi en 0 (otro valor o
+// selector desconocido devuelve -22 sin cambiar nada)
+// entrega de solo lectura si la memoria ya no es la
+// ultima foto persistida: selector 0 bytes sin
+// persistir (todo el registro si esta sucio, 0 si
+// limpio), 1 necesita persistir (0/1), 2 veces
+// persistido con exito en este arranque, 3 bytes de la
+// ultima persistencia exitosa y 4 bytes anexados desde
+// ella. Anexar ensucia, importar sobre un registro
+// actual ensucia e importar sobre vacio no, y solo
+// persistir con exito limpia. Asi el init guarda antes
+// de cerrar solo si hace falta, sin persistir por si
+// acaso ni perder constancia por no saber. Verificado
+// desde anillo 3 con CHASEOS_RUST_INIT_LOG_DIRTY_OK.
 // El binario Go todavia no corre encima: falta compilarlo para
 // este espacio de usuario (sin ELF ni relocalizacion todavia).
 package main
