@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0084 (etapa 12, revision 120:
-//     M-676 getdents clasico estilo Linux,
+//   3 version: devuelve 0x000C0085 (etapa 12, revision 121:
+//     M-679 personality estilo Linux,
+//     verificado contra el Linux real
+//     tras M-676 getdents clasico estilo Linux,
 //     verificado contra el Linux real
 //     tras M-675 utime clasico estilo Linux,
 //     verificado contra el Linux real tras
@@ -3452,7 +3454,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0084;
+const SYSCALL_VERSION: u64 = 0x000C_0085;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3613,6 +3615,18 @@ static PROC_SCHED_PRIO: [AtomicU64; PROC_SLOTS] =
 // namespace de archivos ni openat, declarado.
 static PROC_UMASK: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0o22) }; PROC_SLOTS];
+// Personality estilo Linux por proceso
+// (M-679): personality (135) guarda el valor
+// tal cual truncado a 32 bits y devuelve el
+// anterior; 0xffffffff solo consulta. Nace en
+// 0 (PER_LINUX), declarado: todavia no cambia
+// el comportamiento de ninguna otra llamada
+// (sin compatibilidad de otro sistema que
+// fingir) y nada se hereda del hueco
+// reciclado; sin fork todavia tampoco se
+// hereda de un padre de usuario.
+static PROC_PERSONALITY: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
 // Padre estilo Linux por proceso (M-629):
 // getppid (110) devuelve el pid del padre y
 // nunca da error. Todo proceso nace con padre
@@ -4259,6 +4273,10 @@ fn proc_register_state(state: u64) -> u64 {
     // M-622: proceso nuevo nace con umask 022; nada
     // se hereda del hueco reciclado.
     PROC_UMASK[slot].store(0o22, Ordering::Relaxed);
+    // M-679: proceso nuevo nace con personality
+    // 0 (PER_LINUX); nada se hereda del hueco
+    // reciclado.
+    PROC_PERSONALITY[slot].store(0, Ordering::Relaxed);
     // M-629: proceso nuevo nace con padre 1, el
     // init del nucleo; nada se hereda del hueco
     // reciclado.
@@ -7585,6 +7603,40 @@ fn linux_umask(mascara_arg: u64) -> u64 {
         (mascara_arg as u32 as u64) & 0o777,
         Ordering::Relaxed,
     );
+    anterior
+}
+
+// ---------------- personality Linux (M-679) ----------------
+// Sexagesima novena pieza de la capa minima de
+// llamadas Linux, tras getdents clasico de
+// M-676: personality (135) por proceso. Medido
+// con syscall cruda en el Linux real: nace en
+// 0, consultar con 0xffffffff devuelve el
+// valor vigente sin cambiarlo, fijar cualquier
+// otro valor devuelve el anterior y guarda el
+// nuevo tal cual (1, 8, 0x40000, 0x8000000 y
+// hasta 0x7fffffff se guardan enteros), el
+// argumento se trunca a 32 bits (2^32 vale
+// como 0 y -1 en 64 bits vale como la
+// consulta 0xffffffff) y los argumentos extra
+// se ignoran; nunca da error en lo medido.
+// Limite honesto declarado: el valor se guarda
+// y se devuelve fiel, pero todavia no cambia
+// el comportamiento de ninguna otra llamada
+// (no hay compatibilidad de otro sistema que
+// aplicar ni fingir); sin proceso corriente
+// devuelve 0 y no guarda nada.
+fn linux_personality(valor_arg: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return 0;
+    }
+    let slot = proc_slot(pid);
+    let anterior = PROC_PERSONALITY[slot].load(Ordering::Relaxed);
+    let valor = valor_arg as u32 as u64;
+    if valor != 0xffff_ffff {
+        PROC_PERSONALITY[slot].store(valor, Ordering::Relaxed);
+    }
     anterior
 }
 
@@ -15058,7 +15110,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 120, 0x000C0084), machine
+//     (etapa 12, revision 121, 0x000C0085), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -15121,8 +15173,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.120"),
-        (3, b"#120 ChaseOS ABI 0x000C0084"),
+        (2, b"12.121"),
+        (3, b"#121 ChaseOS ABI 0x000C0085"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16350,6 +16402,12 @@ extern "C" fn chase_linux_syscall_handler(
             // declarada, misma posicion (M-676).
             linux_getdents(arg1, arg2, arg3)
         },
+        135 => {
+            // personality(valor): guarda por
+            // proceso y devuelve el anterior;
+            // 0xffffffff solo consulta (M-679).
+            linux_personality(arg1)
+        }
         21 => unsafe {
             // access(ruta, modo): existencia y
             // permisos de la raiz declarada
@@ -17750,7 +17808,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0084",
+    "cmp rax, 0x000c0085",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27648,6 +27706,13 @@ unsafe fn report_loader() {
     // errores medidos y salida 158. Corre
     // el ultimo, tras UTIME.ELF.
     let dents_elf = loader_run(b"DENTS.ELF");
+    // M-679: PERSONA.ELF (init-personalidad/
+    // persona.c, -pie) verifica personality
+    // desde anillo 3: consulta sin cambiar,
+    // anterior al fijar, truncado a 32 bits
+    // y salida 159. Corre el ultimo, tras
+    // DENTS.ELF.
+    let persona_elf = loader_run(b"PERSONA.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -28435,6 +28500,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK\n");
     } else {
         print("cargador: la verificacion getdents clasico raiz Linux no paso, sin OK\n");
+    }
+    // M-679: el marcador personality solo
+    // sale si PERSONA.ELF salio 159 y el
+    // nucleo sigue vivo en la version nueva.
+    if persona_elf == Ok(159) && alive_version == SYSCALL_VERSION {
+        print("cargador: personality Linux verificado, personality por proceso\n");
+        serial_write("CHASEOS_RUST_LINUX_PERSONALITY_OK\n");
+    } else {
+        print("cargador: la verificacion personality Linux no paso, sin OK\n");
     }
 }
 

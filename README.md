@@ -6829,3 +6829,27 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arranques; el runtime Go todavía no corre encima,
   le faltan clone/hilos de verdad y una arena mayor;
   sin WiFi real todavía.
+
+- **personality estilo Linux**
+  (M-679, marcador `CHASEOS_RUST_LINUX_PERSONALITY_OK`,
+  versión de la ventanilla `0x000C0085`): sexagésima
+  novena pieza de la capa mínima de llamadas Linux,
+  tras getdents clásico de M-676. `personality`
+  (135) por proceso: nace en 0 (PER_LINUX),
+  consultar con 0xffffffff devuelve el valor
+  vigente sin cambiarlo, fijar otro valor devuelve
+  el anterior y guarda el nuevo tal cual, el
+  argumento se trunca a 32 bits y los extra se
+  ignoran. Medido con syscall cruda en el Linux
+  real: 1, 8, 0x40000, 0x8000000 y 0x7fffffff se
+  guardan enteros, 2^32 vale como 0, 2^32+5 vale
+  como 5 y -1 en 64 bits vale como la consulta.
+  PERSONA.ELF verifica todo eso desde anillo 3,
+  sale 159 y restaura 0. Límites honestos: el
+  valor se guarda y se devuelve fiel, pero todavía
+  no cambia el comportamiento de ninguna otra
+  llamada (sin compatibilidad de otro sistema que
+  aplicar ni fingir), sin persistencia entre
+  arranques; el runtime Go todavía no corre
+  encima, le faltan clone/hilos de verdad y una
+  arena mayor; sin WiFi real todavía.

@@ -5326,3 +5326,21 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    pero runtime Go aún pide clone/hilos
    de verdad y arena mayor, sin WiFi real
    todavía.
+6dy. ✅ M-679 personality estilo Linux
+   (personality 135 por proceso nace 0
+   PER_LINUX consulta 0xffffffff sin
+   cambiar fijar devuelve el anterior y
+   guarda el nuevo tal cual truncado a
+   32 bits medido con syscall cruda en
+   el Linux real 1 8 0x40000 0x8000000
+   y 0x7fffffff enteros 2^32 vale 0
+   extra ignorados PERSONA.ELF en
+   anillo 3 saliendo 159 y restaurando
+   0 marcador
+   CHASEOS_RUST_LINUX_PERSONALITY_OK
+   versión 0x000C0085) regresión QEMU
+   completa, capa Linux suma
+   personality pero el valor todavía
+   no cambia otra llamada y runtime Go
+   aún pide clone/hilos de verdad y
+   arena mayor, sin WiFi real todavía.
