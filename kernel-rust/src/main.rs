@@ -2924,9 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004C (etapa 12, revision 70:
-//     M-583 poll/ppoll estilo Linux sobre descriptores,
-//     tuberias, epoll y eventfd, sobre M-581 eventfd
+//   3 version: devuelve 0x000C004D (etapa 12, revision 71:
+//     M-586 select/pselect6 estilo Linux sobre
+//     descriptores, tuberias, epoll, eventfd y poll,
+//     sobre M-583 poll/ppoll estilo Linux sobre
+//     descriptores, tuberias, epoll y eventfd, sobre
+//     M-581 eventfd
 //     estilo Linux eventfd2 con contador de 64 bits y
 //     modo semaforo sobre descriptores, tuberias y
 //     epoll, sobre M-578 epoll estilo Linux
@@ -3378,7 +3381,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004C;
+const SYSCALL_VERSION: u64 = 0x000C_004D;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7324,6 +7327,191 @@ unsafe fn linux_ppoll(
     linux_poll(fds, nfds)
 }
 
+// ---------------- select/pselect6 estilo Linux (M-586) ----------------
+// Decimonovena pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall
+// de M-549, el TLS de M-552, el mmap de M-555, el
+// futex de M-557, las llamadas chicas de M-562,
+// getrandom de M-567, la preparacion de hilos de
+// M-568, la identidad de M-570, la afinidad de M-571,
+// los limites de M-572, las senales de M-573,
+// madvise de M-574, los descriptores de M-575, las
+// tuberias de M-576, el epoll de M-578, el eventfd
+// de M-581 y el poll/ppoll de M-583: select (23) y
+// pselect6 (270), la espera clasica por conjuntos de
+// descriptores. Reutiliza la readiness real de
+// poll_listos (consola, tuberias, eventfd y el propio
+// fd epoll). Mapeo exacto declarado, sin fingir:
+//   Lectura lista: tuberia con datos o sin escritores
+//     (EOF, el HUP de poll), eventfd con contador
+//     mayor que 0 y fd epoll con alguna vigilancia
+//     lista; consola de entrada nunca lista (read
+//     sigue -38 declarado).
+//   Escritura lista: consola de salida, tuberia con
+//     espacio y eventfd fuera del tope.
+//   Excepcion lista: tuberia de escritura sin lectores
+//     (el ERR de poll) y nada mas todavia; el EOF de
+//     lectura no es excepcion, es lectura lista.
+//   Cada fd_set es de 128 bytes (1024 bits); conjuntos
+//     nulos permitidos y al volver cada conjunto no
+//     nulo queda sobrescrito entero solo con los fds
+//     listos de ese tipo, con los bits por encima de
+//     nfds ignorados y limpiados; el retorno es el
+//     total de bits listos en los tres conjuntos.
+//   nfds menor que 0 o mayor que 1024 (FD_SETSIZE) da
+//     -22 EINVAL; nfds 0 con conjuntos nulos devuelve
+//     0 y con conjuntos no nulos los ignora sin
+//     tocarlos, como Linux copia 0 bytes.
+//   Puntero malo de conjunto con nfds mayor que 0 da
+//     -14 EFAULT sin escribir parcial: todo (conjuntos,
+//     plazo y mascara) se valida antes de tocar un
+//     byte, y el orden es nfds, punteros, rangos de
+//     plazo/mascara y recien despues EBADF.
+//   Un fd invalido o cerrado dentro de nfds y puesto
+//     en algun conjunto da -9 EBADF como Linux (a
+//     diferencia del POLLNVAL de poll), tambien sin
+//     escribir parcial.
+//   select valida el timeval si viene (16 bytes en
+//     rango o -14; sec >= 0 y 0 <= usec < 1e6 o -22) y
+//     no lo reescribe declarado; pselect6 valida el
+//     timespec (sec >= 0 y 0 <= nsec < 1e9 o -22,
+//     puntero malo -14) y la mascara como puntero a
+//     struct { sigset_t *ss; size_t ss_len; } de
+//     x86_64: struct mala -14, ss_len 8 exacto o -22,
+//     ss no nulo malo -14, y la mascara se ignora
+//     declarado porque las senales se guardan sin
+//     entregarse todavia (M-573).
+// Limites honestos: sin bloqueo real en
+// select/pselect6 (sin listos devuelve 0 con cualquier
+// timeout, porque corre un solo programa y nadie
+// produciria el evento mientras espera), sin archivos
+// ni sockets todavia y el runtime Go aun no corre: le
+// faltan clone/hilos de verdad y una arena mayor; sin
+// WiFi real todavia.
+unsafe fn linux_select(
+    nfds: u64,
+    conjuntos: [u64; 3],
+    plazo: u64,
+    es_pselect: bool,
+    mascara: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let nfds = nfds as i64;
+    if !(0..=1024).contains(&nfds) {
+        return (-22i64) as u64; // -EINVAL: FD_SETSIZE
+    }
+    // Todo se valida antes de escribir un byte:
+    // puntero malo -14 sin parcial.
+    if nfds > 0 {
+        for conjunto in conjuntos {
+            if conjunto != 0 && !user_buffer_ok(conjunto, 128) {
+                return (-14i64) as u64; // -EFAULT
+            }
+        }
+    }
+    if plazo != 0 && !user_buffer_ok(plazo, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    // La mascara de pselect6 es puntero a struct
+    // { sigset_t *ss; size_t ss_len; } (16 bytes).
+    let mut mascara_ss: u64 = 0;
+    let mut mascara_len: u64 = 0;
+    if es_pselect && mascara != 0 {
+        if !user_buffer_ok(mascara, 16) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        mascara_ss = ptr::read_volatile(mascara as *const u64);
+        mascara_len =
+            ptr::read_volatile((mascara + 8) as *const u64);
+        if mascara_ss != 0 && !user_buffer_ok(mascara_ss, 8) {
+            return (-14i64) as u64; // -EFAULT
+        }
+    }
+    if plazo != 0 {
+        let sec = ptr::read_volatile(plazo as *const i64);
+        let sub = ptr::read_volatile((plazo + 8) as *const i64);
+        let tope = if es_pselect { 1_000_000_000 } else { 1_000_000 };
+        if sec < 0 || !(0..tope).contains(&sub) {
+            return (-22i64) as u64; // -EINVAL: plazo fuera
+        }
+    }
+    if es_pselect && mascara != 0 && mascara_len != 8 {
+        return (-22i64) as u64; // -EINVAL: ss_len exacto
+    }
+    if nfds == 0 {
+        // Conjuntos ignorados sin tocar, como Linux
+        // copia 0 bytes; sin bloqueo real declarado.
+        return 0;
+    }
+    // Pedidos por conjunto, solo fds dentro de nfds:
+    // los bits por encima se ignoran y se limpian al
+    // sobrescribir el conjunto entero.
+    let mut pedidos = [[0u64; 16]; 3];
+    for (i, conjunto) in conjuntos.iter().enumerate() {
+        if *conjunto == 0 {
+            continue;
+        }
+        for palabra in 0..16 {
+            pedidos[i][palabra] = ptr::read_volatile(
+                (conjunto + palabra as u64 * 8) as *const u64,
+            );
+        }
+    }
+    let pedido = |i: usize, fd: i64| -> bool {
+        pedidos[i][(fd / 64) as usize] >> (fd % 64) & 1 == 1
+    };
+    // EBADF antes de escribir: fd invalido o cerrado
+    // dentro de nfds y puesto en algun conjunto.
+    for fd in 0..nfds {
+        if (pedido(0, fd) || pedido(1, fd) || pedido(2, fd))
+            && fd_entry(slot, fd as u64).is_none()
+        {
+            return (-9i64) as u64; // -EBADF, sin parcial
+        }
+    }
+    let mut listos = [[0u64; 16]; 3];
+    let mut total: u64 = 0;
+    for fd in 0..nfds {
+        if !(pedido(0, fd) || pedido(1, fd) || pedido(2, fd)) {
+            continue;
+        }
+        let entrada = match fd_entry(slot, fd as u64) {
+            Some(v) => v,
+            None => continue, // ya validado arriba
+        };
+        let reales = poll_listos(slot, entrada & 0xff);
+        // Mapeo declarado: lectura = IN|HUP (datos o
+        // EOF), escritura = OUT, excepcion = ERR.
+        let listo = [
+            reales & (0x1 | 0x10) != 0,
+            reales & 0x4 != 0,
+            reales & 0x8 != 0,
+        ];
+        for i in 0..3 {
+            if pedido(i, fd) && listo[i] {
+                listos[i][(fd / 64) as usize] |= 1u64 << (fd % 64);
+                total += 1;
+            }
+        }
+    }
+    for (i, conjunto) in conjuntos.iter().enumerate() {
+        if *conjunto == 0 {
+            continue;
+        }
+        for palabra in 0..16 {
+            ptr::write_volatile(
+                (conjunto + palabra as u64 * 8) as *mut u64,
+                listos[i][palabra],
+            );
+        }
+    }
+    total
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -7686,8 +7874,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 70,
-//     0x000C004C), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 71,
+//     0x000C004D), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -7719,8 +7907,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.70",
-        b"#70 ChaseOS ABI 0x000C004C",
+        b"12.71",
+        b"#71 ChaseOS ABI 0x000C004D",
         b"x86_64",
         b"(none)",
     ];
@@ -8383,6 +8571,21 @@ extern "C" fn chase_linux_syscall_handler(
             // sigsetsize): plazo y mascara validados e
             // ignorados declarados (M-583).
             linux_ppoll(arg1, arg2, arg3, arg4, arg5)
+        },
+        23 => unsafe {
+            // select(nfds, lectura, escritura,
+            // excepcion, timeval): conjuntos de 1024
+            // bits sobre consola, tuberias, epoll y
+            // eventfd, sin bloqueo real todavia
+            // declarado (M-586).
+            linux_select(arg1, [arg2, arg3, arg4], arg5, false, 0)
+        },
+        270 => unsafe {
+            // pselect6(nfds, lectura, escritura,
+            // excepcion, timespec, mascara struct):
+            // plazo y mascara validados e ignorados
+            // declarados (M-586).
+            linux_select(arg1, [arg2, arg3, arg4], arg5, true, arg6)
         },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
@@ -9687,7 +9890,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004c",
+    "cmp rax, 0x000c004d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -19164,6 +19367,16 @@ unsafe fn report_loader() {
     // sin bloqueo real declarado, conteo exacto con
     // duplicados, y sale 108 por exit_group.
     let poll_elf = loader_run(b"POLL.ELF");
+    // M-586: SELECT.ELF (init-select/select.c, -pie)
+    // verifica select/pselect6 desde anillo 3: consola,
+    // tuberias, eventfd y fd epoll con listos reales,
+    // EOF como lectura y sin lectores como excepcion,
+    // EBADF sin parcial, nfds y conjuntos exactos,
+    // timeval/timespec y mascara struct validados e
+    // ignorados, timeout sin bloqueo real declarado,
+    // conteo total entre conjuntos, y sale 109 por
+    // exit_group.
+    let select_elf = loader_run(b"SELECT.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -19451,6 +19664,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_POLL_OK\n");
     } else {
         print("cargador: la verificacion poll Linux no paso, sin OK\n");
+    }
+    // M-586: el marcador select solo sale si
+    // SELECT.ELF salio 109 (select/pselect6 verificados
+    // en anillo 3 sobre consola, tuberias, epoll y
+    // eventfd) y el nucleo sigue vivo en la version
+    // nueva.
+    if select_elf == Ok(109) && alive_version == SYSCALL_VERSION {
+        print("cargador: select Linux select/pselect6 verificadas, listos reales sin bloqueo real todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_SELECT_OK\n");
+    } else {
+        print("cargador: la verificacion select Linux no paso, sin OK\n");
     }
 }
 

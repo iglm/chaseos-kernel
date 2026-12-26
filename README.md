@@ -3759,3 +3759,79 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m583-poll-2026-12-25.log`.
+
+- **select/pselect6 estilo Linux** (M-586, marcador
+  `CHASEOS_RUST_LINUX_SELECT_OK`, versión de la
+  ventanilla `0x000C004D`): decimonovena pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574, los descriptores de M-575, las
+  tuberías de M-576, el epoll de M-578, el eventfd
+  de M-581 y el poll/ppoll de M-583. Son `select` (23)
+  y `pselect6` (270) sobre la tabla de 16 fds,
+  reutilizando la readiness real de poll. Mapeo
+  exacto declarado: lectura lista es tubería con
+  datos o sin escritores (EOF, el HUP de poll),
+  eventfd con contador mayor que 0 y fd epoll con
+  alguna vigilancia lista, con la consola de entrada
+  nunca lista (`read` sigue -38 declarado); escritura
+  lista es consola de salida, tubería con espacio y
+  eventfd fuera del tope; excepción lista es tubería
+  de escritura sin lectores (el ERR de poll) y nada
+  más todavía, y el EOF de lectura no es excepción.
+  Cada `fd_set` es de 128 bytes (1024 bits), los
+  conjuntos nulos se permiten y al volver cada
+  conjunto no nulo queda sobrescrito entero solo con
+  los fds listos de ese tipo, con los bits por encima
+  de `nfds` ignorados y limpiados; el retorno es el
+  total de bits listos en los tres conjuntos. `nfds`
+  menor que 0 o mayor que 1024 (FD_SETSIZE) da -22
+  EINVAL; `nfds` 0 con conjuntos nulos devuelve 0 y
+  con conjuntos no nulos los ignora sin tocarlos, como
+  Linux copia 0 bytes. Puntero malo de conjunto con
+  `nfds` mayor que 0 da -14 EFAULT sin escribir
+  parcial, porque todo se valida antes de tocar un
+  byte (orden: nfds, punteros, rangos de plazo y
+  máscara, y recién después EBADF). Un fd inválido o
+  cerrado dentro de `nfds` y puesto en algún conjunto
+  da -9 EBADF como Linux (a diferencia del POLLNVAL
+  de poll), también sin escribir parcial. `select`
+  valida el `timeval` si viene (sec >= 0 y 0 <= usec
+  < 1e6 o -22; puntero malo -14) y no lo reescribe
+  declarado; `pselect6` valida el `timespec` (nsec
+  < 1e9) y la máscara como puntero a struct
+  `{ sigset_t *ss; size_t ss_len; }` de x86_64:
+  struct mala -14, `ss_len` 8 exacto o -22, `ss` no
+  nulo malo -14 y máscara ignorada declarada, porque
+  las señales se guardan sin entregarse todavía. Sin
+  listos devuelve 0 con cualquier timeout: no hay
+  bloqueo real todavía, declarado igual que tuberías,
+  epoll, eventfd y poll. La prueba es
+  `init-select/select.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `SELECT.ELF`
+  de 14256 bytes, clusters 4500 a 4513, código 4909,
+  datos 704, entrada 7639; desde anillo 3 verifica
+  todo lo anterior y sale 109 por `exit_group` con
+  63 llamadas y cs puerta `0x0043`, con códigos de
+  fallo distintos 344 a 355, y con
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 108/107/
+  106/105/104/103/102/101/100/99/98/97/96/95/94/93/
+  92/91/85/86/90 en la misma corrida. Suite: 139
+  marcadores derivados, 138 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  980 ticks/s. Límites honestos: sin bloqueo real en
+  `select`/`pselect6` (0 declarado sin listos), sin
+  archivos ni sockets todavía; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m586-select-2026-12-25.log`.

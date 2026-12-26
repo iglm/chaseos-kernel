@@ -2359,6 +2359,69 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+
+6ca. ✅ M-586 select/pselect6 estilo Linux (2026-12-25):
+   decimonovena pieza de la capa mínima Linux para el
+   runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de
+   M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574, los descriptores de M-575, las
+   tuberías de M-576, el epoll de M-578, el eventfd
+   de M-581 y el poll/ppoll de M-583. select (23) y
+   pselect6 (270) sobre la tabla de 16 fds
+   reutilizando la readiness real de poll. Mapeo
+   exacto: lectura lista tubería con datos o sin
+   escritores (EOF), eventfd con contador mayor que
+   0 y fd epoll con vigilancia lista, consola de
+   entrada nunca lista; escritura lista consola de
+   salida, tubería con espacio y eventfd fuera del
+   tope; excepción lista tubería de escritura sin
+   lectores y nada más todavía. Conjuntos de 128
+   bytes (1024 bits) sobrescritos enteros solo con
+   los listos de cada tipo, bits sobre nfds ignorados
+   y limpiados, retorno total de bits entre los tres
+   conjuntos. nfds fuera de 0..1024 -22, nfds 0 con
+   nulos 0 e ignora conjuntos no nulos sin tocarlos
+   como Linux, conjunto malo -14 sin parcial, fd
+   inválido dentro de nfds -9 EBADF sin parcial como
+   Linux. select valida timeval (usec < 1e6 o -22,
+   puntero -14) sin reescribirlo declarado; pselect6
+   valida timespec (nsec < 1e9) y máscara struct
+   {ss, ss_len} de x86_64 (ss_len 8 exacto o -22,
+   punteros malos -14) y la ignora declarado sin
+   entrega de señales todavía. Sin listos devuelve 0
+   con cualquier timeout, sin bloqueo real todavía
+   declarado. SELECT.ELF (init-select/select.c, -pie,
+   14256 bytes, clusters 4500 a 4513, código 4909,
+   datos 704, entrada 7639) verifica todo eso en
+   anillo 3, códigos de fallo 344 a 355 y sale 109
+   por exit_group, 63 llamadas, cs puerta 0x0043;
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 108/107/106/105/
+   104/103/102/101/100/99/98/97/96/95/94/93/92/91/
+   85/86/90. Marcador CHASEOS_RUST_LINUX_SELECT_OK,
+   versión 0x000C004D. Suite: 139 derivados, 138
+   exigibles, 1 exento ath9k, 980 ticks/s.
+   Límites: sin bloqueo real en select/pselect6 (0
+   declarado sin listos), sin archivos/sockets
+   todavía; sin clone ni hilos de verdad todavía;
+   arena mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena mayor;
+   sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m586-select-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
