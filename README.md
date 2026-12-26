@@ -4861,3 +4861,64 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m608-mremap-2026-12-26.log`.
+
+- **getrusage y times estilo Linux** (M-609, marcador
+  `CHASEOS_RUST_LINUX_GETRUSAGE_OK`, versión de la
+  ventanilla `0x000C0063`): trigésima quinta pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras mremap de M-608. Son `getrusage` (98)
+  y `times` (100) sobre la contabilidad de CPU por
+  proceso que ya existía (ticks APIC a 1000 Hz que
+  interrumpieron anillo 3, la misma cuenta de la
+  llamada 11), verificadas contra el Linux real
+  medido con syscall cruda: `who` se trunca a int de
+  32 bits (2^32 vale como RUSAGE_SELF), válidos
+  RUSAGE_SELF (0), RUSAGE_CHILDREN (-1) y
+  RUSAGE_THREAD (1), otro `who` -22 EINVAL mandando
+  sobre el puntero (who inválido con destino nulo da
+  -22); destino nulo o fuera del rango de usuario
+  -14 EFAULT sin escribir un byte, desalineado vale;
+  struct rusage x86-64 de 144 bytes con `ru_utime` y
+  `ru_stime` timeval y 14 long después, utime
+  monótono avanzando de verdad al quemar CPU;
+  `times` con destino nulo es válido y solo devuelve
+  el reloj, destino inválido -14, struct tms de 32
+  bytes y retorno en ticks de 100 Hz desde el
+  arranque (CLK_TCK medido 100), coherente con
+  CLOCK_MONOTONIC del mismo origen. La prueba es
+  `init-rusage/rusage.c` compilado en cada corrida
+  con `cc -nostdlib -pie --hash-style=sysv`:
+  `RUSAGE.ELF` de 14088 bytes, clusters 6100 a 6113,
+  código 2794, datos 736, entrada 5592; desde anillo
+  3 verifica todo lo anterior y sale 125 por
+  `exit_group` con 31 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 505 a 513, y con
+  MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 124/123/
+  122/121/120/119/118/117/116/115/114/113/112/111/
+  110/109/108/107/106/105/104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 155 marcadores derivados, 154 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 986 ticks/s. Límites honestos: sin
+  distinción usuario/sistema todavía, todo el tiempo
+  de anillo 3 va a utime con resolución de 1 ms y
+  stime queda en 0 declarado (el tiempo dentro de
+  syscalls no se cuenta todavía); sin hijos reales,
+  RUSAGE_CHILDREN y cutime/cstime salen en cero como
+  un proceso fresco de Linux; RUSAGE_THREAD es la
+  misma cuenta que RUSAGE_SELF con un hilo por
+  proceso; los 14 long restantes de rusage en cero
+  declarado porque no se miden todavía maxrss,
+  fallos de página, E/S ni cambios de contexto por
+  proceso; sin proceso corriente la cuenta propia
+  sale en cero, coherente con la llamada 11 desde
+  anillo 0; la arena sigue acotada tras la imagen y
+  el runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m609-rusage-2026-12-26.log`.

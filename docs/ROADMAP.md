@@ -3414,6 +3414,56 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6cq. ✅ M-609 getrusage y times estilo Linux
+   (getrusage 98 y times 100 sobre la contabilidad
+   CPU por proceso de M-436, who truncado a int de
+   32 bits con SELF/CHILDREN/THREAD válidos y otro
+   -22 EINVAL mandando sobre el puntero, destino
+   nulo o fuera de rango -14 EFAULT sin escribir y
+   desalineado válido, rusage de 144 bytes con
+   utime de anillo 3 a resolución de 1 ms avanzando
+   al quemar CPU y stime en cero declarado sin
+   distinción usuario/sistema todavía, CHILDREN y
+   los 14 long restantes en cero declarado sin
+   hijos reales ni mediciones por proceso, THREAD
+   misma cuenta que SELF con un hilo por proceso,
+   times nulo válido devolviendo el reloj, tms de
+   32 bytes con cutime/cstime en cero y retorno en
+   ticks de 100 Hz desde el arranque coherente con
+   CLOCK_MONOTONIC, verificado contra el Linux real
+   medido con syscall cruda; RUSAGE.ELF de 14088
+   bytes, clusters 6100 a 6113, código 2794, datos
+   736, entrada 5592) verifica todo eso en anillo 3,
+   códigos de fallo 505 a 513 y sale 125 por
+   exit_group, 31 llamadas, cs puerta 0x0043;
+   MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+   PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 124/123/122/121/
+   120/119/118/117/116/115/114/113/112/111/110/109/
+   108/107/106/105/104/103/102/101/100/99/98/97/96/
+   95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_GETRUSAGE_OK, versión
+   0x000C0063. Suite: 155 derivados, 154 exigibles,
+   1 exento ath9k, 986 ticks/s. Límites: sin
+   distinción usuario/sistema (stime 0 declarado),
+   sin hijos reales (CHILDREN/cutime/cstime en
+   cero), 14 long de rusage en cero declarado sin
+   medir, arena mmap acotada tras la imagen, el
+   runtime Go todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m609-rusage-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

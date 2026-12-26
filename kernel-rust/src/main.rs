@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0062 (etapa 12, revision 86:
+//   3 version: devuelve 0x000C0063 (etapa 12, revision 87:
 //     M-608 mremap estilo Linux, verificado contra el
 //     Linux real tras M-607 mlock/munlock/mlockall/munlockall/mlock2
 //     estilo Linux, verificado contra el Linux real
@@ -3411,7 +3411,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0062;
+const SYSCALL_VERSION: u64 = 0x000C_0063;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7058,6 +7058,123 @@ fn fd_asignar(
         }
     }
     (-24i64) as u64 // -EMFILE: tabla llena
+}
+
+// ---------------- getrusage y times estilo Linux (M-609) ----------------
+// Trigesima quinta pieza de la capa minima de llamadas
+// Linux que el runtime Go espera, tras mremap de M-608:
+// getrusage (98) y times (100) sobre la contabilidad de
+// CPU por proceso que ya existia (PROC_CPU_TICKS de
+// M-436: ticks APIC a 1000 Hz que interrumpieron a este
+// proceso en anillo 3, la misma cuenta de la llamada 11
+// de int 0x80). Semantica calcada del Linux real medido
+// con syscall cruda en la maquina de desarrollo:
+//   getrusage(who, destino): who se trunca a int de 32
+//     bits como en Linux (2^32 vale como RUSAGE_SELF);
+//     validos RUSAGE_SELF (0), RUSAGE_CHILDREN (-1) y
+//     RUSAGE_THREAD (1); otro who -22 EINVAL y manda
+//     sobre el puntero (who invalido con destino nulo
+//     da -22, medido). Destino fuera del rango de
+//     usuario o nulo -14 EFAULT sin escribir un byte;
+//     desalineado vale, como en Linux. Escribe la
+//     struct rusage x86-64 de 144 bytes: ru_utime y
+//     ru_stime como timeval de 16 bytes y despues 14
+//     long (maxrss, ixrss, idrss, isrss, minflt,
+//     majflt, nswap, inblock, oublock, msgsnd, msgrcv,
+//     nsignals, nvcsw, nivcsw).
+//   times(destino): destino nulo es valido en Linux y
+//     solo devuelve el reloj; destino no nulo fuera de
+//     rango -14 EFAULT sin escribir; desalineado vale.
+//     Escribe la struct tms de 32 bytes (tms_utime,
+//     tms_stime, tms_cutime, tms_cstime, clock_t de 8
+//     bytes) y devuelve los ticks desde el arranque a
+//     100 Hz, el CLK_TCK que Linux x86-64 declara
+//     (medido con sysconf), desde el mismo origen que
+//     CLOCK_MONOTONIC de M-562 (ticks APIC / 10), asi
+//     que retorno/100 y el monotonico coinciden.
+// Limites honestos declarados, sin fingir:
+//   - No hay distincion usuario/sistema todavia: la
+//     cuenta solo suma ticks que interrumpieron anillo
+//     3, asi que todo va a ru_utime/tms_utime con
+//     resolucion de 1 ms (usec multiplo de 1000) y
+//     ru_stime/tms_stime quedan en 0 declarado; el
+//     tiempo dentro de syscalls no se cuenta todavia.
+//   - Sin hijos reales todavia (no hay clone/fork):
+//     RUSAGE_CHILDREN y tms_cutime/tms_cstime salen en
+//     cero, que es tambien lo que Linux da a un proceso
+//     fresco sin hijos esperados (medido).
+//   - RUSAGE_THREAD es la misma cuenta que RUSAGE_SELF
+//     porque todavia hay un solo hilo por proceso
+//     (tid = pid, como gettid de M-562).
+//   - Los 14 long restantes de rusage salen en cero
+//     declarado: no se miden todavia maxrss, fallos de
+//     pagina, E/S ni cambios de contexto por proceso,
+//     y no se inventan valores.
+//   - Sin proceso corriente (pid 0, por ejemplo con el
+//     planificador sin programa en la puerta Linux) la
+//     cuenta propia sale en cero, coherente con la
+//     llamada 11 desde anillo 0: el nucleo no se
+//     inventa una cuenta para si mismo. Sin temporizador
+//     APIC los ticks quedan congelados en lo que haya,
+//     declarado, igual que la cuenta de M-436.
+fn linux_cpu_ticks_propios() -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        0
+    } else {
+        PROC_CPU_TICKS[proc_slot(pid)].load(Ordering::Relaxed)
+    }
+}
+
+unsafe fn linux_getrusage(who: u64, destino: u64) -> u64 {
+    // who es int en Linux: se trunca a 32 bits (medido
+    // 2^32 -> RUSAGE_SELF) y manda sobre el puntero.
+    let who = who as u32 as i32;
+    if !matches!(who, -1 | 0 | 1) {
+        return (-22i64) as u64; // -EINVAL: who desconocido
+    }
+    if !user_buffer_ok(destino, 144) {
+        return (-14i64) as u64; // -EFAULT: sin tocar centinela
+    }
+    for i in 0..144u64 {
+        ptr::write_volatile((destino + i) as *mut u8, 0);
+    }
+    if who != -1 {
+        // SELF y THREAD: misma cuenta, un hilo por
+        // proceso; ticks a 1000 Hz = milisegundos exactos
+        // de anillo 3, todo a utime y stime en 0 declarado.
+        let ms = linux_cpu_ticks_propios();
+        ptr::write_volatile(destino as *mut i64, (ms / 1000) as i64);
+        ptr::write_volatile(
+            (destino + 8) as *mut i64,
+            ((ms % 1000) * 1000) as i64,
+        );
+    }
+    // CHILDREN y los 14 long restantes quedan en cero
+    // declarado: sin hijos reales ni mediciones por
+    // proceso todavia.
+    0
+}
+
+unsafe fn linux_times(destino: u64) -> u64 {
+    if destino != 0 {
+        if !user_buffer_ok(destino, 32) {
+            return (-14i64) as u64; // -EFAULT: sin escribir
+        }
+        for i in 0..32u64 {
+            ptr::write_volatile((destino + i) as *mut u8, 0);
+        }
+        // tms_utime en clock_t de 100 Hz: ticks APIC de
+        // anillo 3 entre 10; stime/cutime/cstime en cero
+        // declarado (sin distincion ni hijos todavia).
+        ptr::write_volatile(
+            destino as *mut i64,
+            (linux_cpu_ticks_propios() / 10) as i64,
+        );
+    }
+    // Retorno: ticks desde el arranque a 100 Hz, mismo
+    // origen que CLOCK_MONOTONIC (ticks APIC a 1000 Hz).
+    APIC_TICKS.load(Ordering::Relaxed) / 10
 }
 
 fn linux_close(fd: u64) -> u64 {
@@ -11548,7 +11665,7 @@ unsafe fn linux_get_robust_list(
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
 //     version ABI de la ventanilla (etapa 12, revision 86,
-//     0x000C0062), machine x86_64 y domainname (none)
+//     0x000C0063), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -11580,8 +11697,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.86",
-        b"#86 ChaseOS ABI 0x000C0062",
+        b"12.87",
+        b"#87 ChaseOS ABI 0x000C0063",
         b"x86_64",
         b"(none)",
     ];
@@ -12537,6 +12654,18 @@ extern "C" fn chase_linux_syscall_handler(
             // la arena, MAYMOVE/FIXED/DONTUNMAP
             // como el Linux real medido (M-608).
             linux_mremap(arg1, arg2, arg3, arg4, arg5)
+        },
+        98 => unsafe {
+            // getrusage(who, destino): SELF/CHILDREN/
+            // THREAD sobre PROC_CPU_TICKS, utime de
+            // anillo 3 y resto cero declarado (M-609).
+            linux_getrusage(arg1, arg2)
+        },
+        100 => unsafe {
+            // times(destino): nulo valido, tms de 32
+            // bytes y retorno en ticks de 100 Hz desde
+            // el arranque (M-609).
+            linux_times(arg1)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -13784,7 +13913,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0062",
+    "cmp rax, 0x000c0063",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -23410,6 +23539,15 @@ unsafe fn report_loader() {
     // y errores como el Linux real, y sale 124 por
     // exit_group.
     let mremap_elf = loader_run(b"MREMAP.ELF");
+    // M-609: RUSAGE.ELF (init-rusage/rusage.c, -pie)
+    // verifica getrusage/times desde anillo 3 sobre
+    // PROC_CPU_TICKS: SELF/THREAD misma cuenta,
+    // CHILDREN en cero sin hijos, who invalido -EINVAL
+    // mandando sobre el puntero, utime avanzando al
+    // quemar CPU, times nulo valido y retorno de
+    // 100 Hz coherente con el monotonico, y sale 125
+    // por exit_group.
+    let rusage_elf = loader_run(b"RUSAGE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -23865,6 +24003,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MREMAP_OK\n");
     } else {
         print("cargador: la verificacion mremap Linux no paso, sin OK\n");
+    }
+    // M-609: el marcador rusage solo sale si
+    // RUSAGE.ELF salio 125 (getrusage/times
+    // verificados en anillo 3) y el nucleo sigue vivo
+    // en la version nueva.
+    if rusage_elf == Ok(125) && alive_version == SYSCALL_VERSION {
+        print("cargador: getrusage/times Linux verificados, utime de anillo 3 avanzando al quemar CPU, CHILDREN en cero y retorno de 100 Hz coherente con el monotonico como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_GETRUSAGE_OK\n");
+    } else {
+        print("cargador: la verificacion getrusage/times Linux no paso, sin OK\n");
     }
 }
 
