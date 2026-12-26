@@ -5506,3 +5506,54 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m633-grupos-suplementarios-2026-12-26.log`.
+
+- **identidad guardada estilo Linux**
+  (M-634, marcador `CHASEOS_RUST_LINUX_GETRESUID_OK`,
+  versión de la ventanilla `0x000C006E`):
+  cuadragésima sexta pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras
+  grupos suplementarios de M-633. Son `getresuid`
+  (118) y `getresgid` (120): identidad real,
+  efectiva y guardada del proceso. Sin sistema de
+  usuarios todavía las tres son 0, coherentes con
+  getuid/geteuid/getgid/getegid 0 de M-570,
+  declarado sin fingir usuarios ni setuid. Medido
+  con syscall cruda en el Linux real de desarrollo
+  (uid/gid 0): devuelve 0 y escribe 0,0,0; puntero
+  nulo o malo da -14 EFAULT; escribe en orden, así
+  que si el segundo o el tercero es malo los
+  anteriores ya quedaron escritos y los siguientes
+  no se tocan; el mismo puntero tres veces vale;
+  argumentos extra se ignoran. La prueba es
+  `init-identidad-guardada/resid.c` compilado en
+  cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `RESID.ELF` de 14000 bytes,
+  clusters 7200 a 7213, código 1911, datos 240,
+  entrada 4829; desde anillo 3 verifica 0,0,0 en
+  uid y gid, nulos y malos -14 con escrituras
+  previas en orden como el Linux real, alias y
+  extra ignorados, y sale 136 por `exit_group` con
+  11 llamadas y cs puerta `0x0043`, con códigos de
+  fallo distintos 593 a 599, y con GRUPOS/HORA/
+  DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/
+  MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+  MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 135/134/133/132/131/130/129/
+  128/127/126/125/124/123/122/121/120/119/118/
+  117/116/115/114/113/112/111/110/109/108/107/
+  106/105/104/103/102/101/100/99/98/97/96/95/94/
+  93/92/91/85/86/90 en la misma corrida. Suite:
+  166 marcadores derivados, 165 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda
+  medición 993 ticks/s. Límites honestos: no hay
+  usuarios ni setuid/setgid todavía y ningún
+  permiso consulta esta identidad; la arena sigue
+  acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m634-identidad-guardada-2026-12-26.log`.

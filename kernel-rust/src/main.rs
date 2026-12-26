@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006D (etapa 12, revision 97:
+//   3 version: devuelve 0x000C006E (etapa 12, revision 98:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006D;
+const SYSCALL_VERSION: u64 = 0x000C_006E;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7606,6 +7606,31 @@ unsafe fn linux_setgroups(tamano_arg: u64, origen: u64) -> u64 {
         );
     }
     PROC_GROUPS_COUNT[slot].store(tamano as u64, Ordering::Relaxed);
+    0
+}
+
+// ---------------- identidad guardada Linux (M-634) ----------------
+// getresuid (118) y getresgid (120): identidad
+// real, efectiva y guardada. Sin sistema de
+// usuarios todavia las tres son 0, coherentes
+// con getuid/geteuid/getgid/getegid 0 de M-570,
+// declarado sin fingir usuarios ni setuid.
+// Medido con syscall cruda en el Linux real de
+// desarrollo (uid/gid 0): devuelve 0 y escribe
+// 0,0,0; puntero nulo o malo da -14 EFAULT;
+// escribe en orden, asi que si el segundo o el
+// tercero es malo los anteriores ya quedaron
+// escritos y los siguientes no se tocan; el
+// mismo puntero tres veces vale; argumentos
+// extra se ignoran. Aqui igual, validando cada
+// destino de 4 bytes justo antes de escribirlo.
+unsafe fn linux_getresid(real: u64, efectivo: u64, guardado: u64) -> u64 {
+    for destino in [real, efectivo, guardado] {
+        if !user_buffer_ok(destino, 4) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        ptr::write_volatile(destino as *mut u32, 0);
+    }
     0
 }
 
@@ -12640,7 +12665,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 97, 0x000C006D), machine
+//     (etapa 12, revision 98, 0x000C006E), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12703,8 +12728,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.97"),
-        (3, b"#97 ChaseOS ABI 0x000C006D"),
+        (2, b"12.98"),
+        (3, b"#98 ChaseOS ABI 0x000C006E"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13871,6 +13896,18 @@ extern "C" fn chase_linux_syscall_handler(
             // cual hasta 32 de la casa, 0 limpia
             // sin mirar, gid -1 -EINVAL (M-633).
             linux_setgroups(arg1, arg2)
+        },
+        118 => unsafe {
+            // getresuid(real, efectivo, guardado):
+            // 0,0,0 declarado sin usuarios, escribe
+            // en orden y malo -EFAULT (M-634).
+            linux_getresid(arg1, arg2, arg3)
+        },
+        120 => unsafe {
+            // getresgid(real, efectivo, guardado):
+            // 0,0,0 declarado sin usuarios, escribe
+            // en orden y malo -EFAULT (M-634).
+            linux_getresid(arg1, arg2, arg3)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -15078,7 +15115,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006d",
+    "cmp rax, 0x000c006e",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24797,6 +24834,14 @@ unsafe fn report_loader() {
     // la casa y limpieza sin mirar, y sale 135
     // por exit_group.
     let grupos_elf = loader_run(b"GRUPOS.ELF");
+    // M-634: RESID.ELF
+    // (init-identidad-guardada/resid.c, -pie)
+    // verifica getresuid/getresgid desde anillo
+    // 3: 0,0,0 declarado sin usuarios, nulos y
+    // malos -14 EFAULT con escrituras previas en
+    // orden como el Linux real, alias y extra
+    // ignorados, y sale 136 por exit_group.
+    let resid_elf = loader_run(b"RESID.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25363,6 +25408,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETGROUPS_OK\n");
     } else {
         print("cargador: la verificacion grupos suplementarios Linux no paso, sin OK\n");
+    }
+    // M-634: el marcador identidad guardada
+    // solo sale si RESID.ELF salio 136
+    // (getresuid/getresgid verificados en anillo
+    // 3) y el nucleo sigue vivo en la version
+    // nueva.
+    if resid_elf == Ok(136) && alive_version == SYSCALL_VERSION {
+        print("cargador: identidad guardada Linux verificada, real efectiva guardada 0 0 0 sin usuarios todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_GETRESUID_OK\n");
+    } else {
+        print("cargador: la verificacion identidad guardada Linux no paso, sin OK\n");
     }
 }
 
