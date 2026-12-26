@@ -4316,3 +4316,54 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dj. ✅ M-645 enlace simbólico de la raíz
+   estilo Linux (readlink 89 y readlinkat 267
+   sobre la única raíz "/" declarada sin
+   namespace todavía, la raíz es directorio y
+   no enlace así que -22 EINVAL sin fingir
+   destino; medido con syscall cruda en el
+   Linux real: raíz/punto/punto-punto -22 con
+   búfer nulo/malo y tamaño 0 o negativo,
+   vacía/ausente -2, nula/mala -14, ausente
+   con búfer malo -2, dirfd malo relativo -9
+   incluso vacía, absoluto ignora dirfd,
+   consola relativa -20 pero vacía -2, dirfd
+   directorio y O_PATH valen, dirfd truncado
+   a int, extra ignorados, error no toca
+   búfer; ENLACE.ELF de 13856 bytes, clusters
+   8000 a 8013) verifica todo eso en anillo 3,
+   códigos de fallo 653 a 660 y sale 144 por
+   exit_group; STATFS/ACCESO/LISTA/ABRIR/
+   CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+   RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+   RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+   FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+   MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/
+   TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+   RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 143/142/141/140/139/
+   138/137/136/135/134/133/132/131/130/129/
+   128/127/126/125/124/123/122/121/120/119/
+   118/117/116/115/114/113/112/111/110/109/
+   108/107/106/105/104/103/102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_READLINK_OK, versión
+   0x000C0076. Suite: 174 derivados, 173
+   exigibles, 1 exento ath9k, 1007 ticks/s.
+   Límites: solo la raíz resuelve y no hay
+   enlaces todavía, sin permisos ni usuarios,
+   arena mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m645-enlace-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

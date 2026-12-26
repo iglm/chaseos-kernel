@@ -2924,9 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0075 (etapa 12, revision 105:
-//     M-643 statfs/fstatfs estilo Linux, verificado contra el
-//     Linux real tras M-642 access/faccessat estilo Linux,
+//   3 version: devuelve 0x000C0076 (etapa 12, revision 106:
+//     M-645 readlink/readlinkat estilo Linux, verificado
+//     contra el Linux real tras M-643 statfs/fstatfs estilo
+//     Linux, verificado contra el Linux real tras M-642 access/faccessat estilo Linux,
 //     verificado contra el Linux real tras M-640 getdents64
 //     estilo Linux, verificado contra el Linux real tras
 //     M-639 open/openat/fchdir estilo Linux, verificado contra
@@ -3425,7 +3426,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0075;
+const SYSCALL_VERSION: u64 = 0x000C_0076;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8157,6 +8158,67 @@ unsafe fn linux_fstatfs(fd: u64, destino: u64) -> u64 {
         return (-9i64) as u64; // -EBADF
     }
     linux_escribir_statfs(destino)
+}
+
+// ---------------- enlace simbolico de la raiz (M-645) ----------------
+// Quincuagesima cuarta pieza de la capa minima de
+// llamadas Linux, tras statfs de M-643: readlink (89)
+// y readlinkat (267) sobre la unica raiz "/" declarada,
+// sin namespace montado todavia: la raiz es un
+// directorio, no un enlace simbolico, asi que
+// preguntar su destino da -22 EINVAL sin fingir
+// destino. Medido con syscall cruda en el Linux real:
+// "/", ".", ".." y "//" dan -22 con bufer valido, nulo
+// o malo y tamano 0 o negativo (el no-enlace manda
+// sobre el bufer), vacia o ausente -2 ENOENT, nula o
+// mala -14 EFAULT, ausente con bufer malo -2, dirfd
+// malo relativo -9 EBADF incluso con ruta vacia,
+// absoluto ignora el dirfd, consola relativa -20
+// ENOTDIR pero con vacia -2, dirfd de directorio y
+// O_PATH valen, el dirfd se trunca a int de 32 bits,
+// extra ignorados y un error no toca el bufer.
+// Limites honestos: solo la raiz resuelve y no hay
+// enlaces todavia, sin permisos ni usuarios; sin WiFi
+// real todavia.
+unsafe fn linux_readlinkat(dirfd: u64, ruta: u64) -> u64 {
+    // El dirfd se trunca a int, como el medido.
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        // Primer byte: malo -EFAULT manda y
+        // absoluto ignora el dirfd, como el
+        // Linux medido.
+        if !user_buffer_ok(ruta, 1) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let primero = ptr::read_volatile(ruta as *const u8);
+        if primero != b'/' {
+            match fd_entry(slot, dirfd) {
+                // Dirfd malo manda incluso sobre
+                // la ruta vacia; la vacia manda
+                // sobre el no-directorio.
+                None => return (-9i64) as u64, // -EBADF
+                Some(_) if primero == 0 => {
+                    return (-2i64) as u64; // -ENOENT: vacia
+                }
+                Some(entrada)
+                    if fd_desc_directorio(entrada & 0xff).is_some() => {}
+                Some(_) => return (-20i64) as u64, // -ENOTDIR
+            }
+        }
+    }
+    // Si resuelve a la raiz, no es enlace:
+    // -EINVAL sin tocar el bufer, como el
+    // medido con cualquier bufer o tamano.
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-22i64) as u64 // -EINVAL: no es enlace
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -13262,7 +13324,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 105, 0x000C0075), machine
+//     (etapa 12, revision 106, 0x000C0076), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13325,8 +13387,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.105"),
-        (3, b"#105 ChaseOS ABI 0x000C0075"),
+        (2, b"12.106"),
+        (3, b"#106 ChaseOS ABI 0x000C0076"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14571,6 +14633,18 @@ extern "C" fn chase_linux_syscall_handler(
             // sistema declarado (M-643).
             linux_fstatfs(arg1, arg2)
         },
+        89 => unsafe {
+            // readlink(ruta, bufer, tamano):
+            // la raiz no es enlace, -EINVAL
+            // (M-645).
+            linux_readlinkat((-100i64) as u64, arg1)
+        },
+        267 => unsafe {
+            // readlinkat(dirfd, ruta, bufer,
+            // tamano): raiz declarada, no es
+            // enlace (M-645).
+            linux_readlinkat(arg1, arg2)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15777,7 +15851,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0075",
+    "cmp rax, 0x000c0076",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25552,6 +25626,11 @@ unsafe fn report_loader() {
     // 3: sistema pseudo declarado de la raiz y
     // errores medidos, salida 143.
     let statfs_elf = loader_run(b"STATFS.ELF");
+    // M-645: ENLACE.ELF (init-directorio/enlace.c,
+    // -pie) verifica readlink/readlinkat desde
+    // anillo 3: la raiz declarada no es enlace,
+    // errores medidos, salida 144.
+    let enlace_elf = loader_run(b"ENLACE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26195,6 +26274,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_STATFS_OK\n");
     } else {
         print("cargador: la verificacion statfs raiz Linux no paso, sin OK\n");
+    }
+    // M-645: el marcador enlace raiz solo sale
+    // si ENLACE.ELF salio 144 y el nucleo sigue
+    // vivo en la version nueva.
+    if enlace_elf == Ok(144) && alive_version == SYSCALL_VERSION {
+        print("cargador: enlace raiz Linux verificado, readlink/readlinkat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_READLINK_OK\n");
+    } else {
+        print("cargador: la verificacion enlace raiz Linux no paso, sin OK\n");
     }
 }
 

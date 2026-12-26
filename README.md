@@ -5951,3 +5951,55 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m643-statfs-2026-12-26.log`.
+
+- **enlace simbólico de la raíz estilo Linux**
+  (M-645, marcador `CHASEOS_RUST_LINUX_READLINK_OK`,
+  versión de la ventanilla `0x000C0076`):
+  quincuagésima cuarta pieza de la capa mínima
+  de llamadas Linux, tras statfs de M-643.
+  `readlink` (89) y `readlinkat` (267) sobre la
+  única raíz `/` declarada, sin namespace de
+  archivos montado todavía: la raíz es un
+  directorio, no un enlace simbólico, así que
+  preguntar su destino da -22 EINVAL sin fingir
+  ningún destino. Medido con syscall cruda en
+  el Linux real: `/`, `.`, `..` y `//` dan -22
+  con búfer válido, nulo o malo y tamaño 0 o
+  negativo (el no-enlace manda sobre el búfer),
+  vacía o ausente -2 ENOENT, nula o mala -14
+  EFAULT, ausente con búfer malo da -2, dirfd
+  malo relativo -9 EBADF incluso con ruta
+  vacía, absoluto ignora el dirfd, consola
+  relativa -20 ENOTDIR pero con vacía -2,
+  dirfd de directorio y O_PATH valen, el dirfd
+  se trunca a int de 32 bits, los argumentos
+  extra se ignoran y un error no toca el búfer.
+  La prueba es `init-directorio/enlace.c`:
+  `ENLACE.ELF` de 13856 bytes, clusters 8000 a
+  8013; desde anillo 3 verifica todo eso y sale
+  144 por `exit_group`, códigos de fallo 653 a
+  660, con STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/
+  TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/
+  UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+  MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+  SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+  AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 143/142/141/140/139/138/137/136/135/
+  134/133/132/131/130/129/128/127/126/125/124/
+  123/122/121/120/119/118/117/116/115/114/113/
+  112/111/110/109/108/107/106/105/104/103/102/
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 174 marcadores
+  derivados, 173 exigibles en QEMU y 1 exento
+  ath9k de hardware real, medición 1007
+  ticks/s. Límites honestos: solo la raíz
+  resuelve y no hay enlaces todavía, sin
+  permisos ni usuarios todavía, la arena sigue
+  acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m645-enlace-2026-12-26.log`.
