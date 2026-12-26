@@ -2679,6 +2679,59 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+
+6cf. ✅ M-593 pread/pwrite estilo Linux (2026-12-25):
+   vigésima cuarta pieza de la capa mínima Linux
+   para el runtime Go, tras los metadatos de
+   M-592: pread64 (17) y pwrite64 (18) sobre el
+   memfd sin mover su posición compartida,
+   verificada con lseek SEEK_CUR y dup. EOF 0 al o
+   pasado el fin, parcial legal al fin y a la
+   capacidad declarada 4096 con -28 ENOSPC
+   declarado si no cabe nada, hueco en cero al
+   escribir más allá del fin. Offset negativo
+   -22 sin efectos también con cuenta 0, cuenta 0
+   devuelve 0 sin mirar el puntero, puntero malo
+   -14 sin parcial ni efectos, sello F_SEAL_WRITE
+   frena pwrite64 con -1 sin copiar tras la
+   cuenta 0 y antes del puntero, tiempos de
+   acceso/modificación como read/write de M-592.
+   Consola/tubería en su dirección, eventfd y
+   timerfd -29 ESPIPE como lseek; extremo cruzado
+   y fd epoll -9 como read/write; fd malo -9
+   manda primero. PREAD.ELF (init-pread/pread.c,
+   -pie, 14232 bytes, clusters 5000 a 5013,
+   código 4984, datos 480, entrada 7642) verifica
+   todo eso en anillo 3, códigos de fallo 398 a
+   407 y sale 114 por exit_group, 113 llamadas,
+   cs puerta 0x0043; STAT/MEMFD/VEC/TIMER/SELECT/
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+   AUXV/INITELF/INITPIE/GOPIE intactos 113/112/
+   111/110/109/108/107/106/105/104/103/102/101/
+   100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_PREAD_OK, versión
+   0x000C0052. Suite: 144 derivados, 143
+   exigibles, 1 exento ath9k, 993 ticks/s.
+   Límites: sin preadv/pwritev todavía, solo el
+   memfd es buscable sin namespace de archivos ni
+   archivos de disco todavía, capacidad fija
+   declarada de 4096 bytes, sin mmap del memfd
+   todavía; sin clone ni hilos de verdad todavía;
+   arena mmap acotada tras la imagen, el runtime
+   Go todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m593-pread-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

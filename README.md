@@ -4098,3 +4098,57 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m592-stat-2026-12-25.log`.
+
+- **pread/pwrite estilo Linux** (M-593, marcador
+  `CHASEOS_RUST_LINUX_PREAD_OK`, versión de la
+  ventanilla `0x000C0052`): vigésima cuarta pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras los metadatos de M-592. Son
+  `pread64` (17) y `pwrite64` (18) sobre el memfd de
+  M-591: lectura y escritura en offset explícito sin
+  mover la posición compartida de la descripción,
+  verificado con `lseek` SEEK_CUR antes y después y
+  con un dup que comparte la posición. Leer al o
+  pasado el fin da 0 EOF, parcial legal al llegar al
+  fin y, escribiendo, a la capacidad declarada de
+  4096 con -28 ENOSPC declarado si no cabe nada;
+  hueco en cero al escribir más allá del fin y
+  longitud extendida. Orden de validación declarado:
+  fd malo -9 EBADF manda primero; extremo cruzado y
+  fd epoll -9 como `read`/`write` ya existentes;
+  consola y tubería en su dirección, eventfd y
+  timerfd -29 ESPIPE como Linux y como `lseek`;
+  offset negativo -22 EINVAL sin efectos también con
+  cuenta 0; cuenta 0 devuelve 0 sin mirar el
+  puntero; sello `F_SEAL_WRITE` frena `pwrite64` con
+  -1 EPERM sin copiar, tras la cuenta 0 y antes del
+  puntero; puntero malo -14 EFAULT sin parcial ni
+  efectos. Tiempos de acceso y modificación
+  actualizados como `read`/`write` de M-592 cuando
+  de verdad se transfiere. La prueba es
+  `init-pread/pread.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `PREAD.ELF` de 14232 bytes, clusters 5000 a 5013,
+  código 4984, datos 480, entrada 7642; desde
+  anillo 3 verifica todo lo anterior y sale 114 por
+  `exit_group` con 113 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 398 a
+  407, y con STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 113/112/111/110/109/108/
+  107/106/105/104/103/102/101/100/99/98/97/96/95/
+  94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 144 marcadores derivados, 143 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 993 ticks/s. Límites honestos: sin
+  `preadv`/`pwritev` todavía, solo el memfd es
+  buscable porque todavía no hay namespace de
+  archivos ni archivos de disco, capacidad fija
+  declarada de 4096 bytes, sin `mmap` del memfd
+  todavía; la arena `mmap` sigue acotada tras la
+  imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m593-pread-2026-12-25.log`.

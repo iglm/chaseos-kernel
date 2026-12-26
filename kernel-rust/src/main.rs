@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0051 (etapa 12, revision 75:
-//     M-592 fstat/newfstatat/statx estilo Linux sobre
+//   3 version: devuelve 0x000C0052 (etapa 12, revision 76:
+//     M-593 pread64/pwrite64 estilo Linux sobre el
+//     memfd sin mover su posicion, sobre M-592
+//     fstat/newfstatat/statx estilo Linux sobre
 //     consola, tuberias, epoll, eventfd, timerfd y
 //     memfd, sobre M-591 memfd_create/lseek/ftruncate
 //     estilo Linux,
@@ -3391,7 +3393,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0051;
+const SYSCALL_VERSION: u64 = 0x000C_0052;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9394,6 +9396,203 @@ unsafe fn linux_statx(
     }
 }
 
+
+// ---------------- pread/pwrite estilo Linux (M-593) ----------------
+// Vigesima cuarta pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574, los
+// descriptores de M-575, las tuberias de M-576, el
+// epoll de M-578, el eventfd de M-581, el poll/ppoll
+// de M-583, el select/pselect6 de M-586, el timerfd
+// de M-588, el iovec de M-590, el memfd de M-591 y los
+// metadatos de M-592: pread64 (17) y pwrite64 (18), la
+// lectura y escritura en offset explicito que Go usa
+// sobre archivos regulares sin tocar la posicion
+// compartida de la descripcion.
+// Semantica de Linux declarada, sin fingir, consistente
+// con read/write/lseek/ftruncate/sellos/tiempos ya
+// existentes:
+//   solo el memfd es buscable todavia: pread64 lee y
+//     pwrite64 escribe en el offset explicito sin mover
+//     la posicion del archivo (verificado con lseek
+//     SEEK_CUR antes y despues y con un dup que comparte
+//     la posicion); leer al o pasado el fin da 0 EOF,
+//     parcial legal al llegar al fin y, escribiendo, al
+//     llegar a la capacidad declarada de 4096, con -28
+//     ENOSPC declarado si no cabe nada (offset al o
+//     pasado la capacidad) como write de M-591; el
+//     hueco entre el fin y el offset nace en cero y la
+//     longitud se extiende, como write mas alla del fin.
+//   orden de validacion declarado: fd malo -9 EBADF
+//     manda primero; extremo cruzado (pread sobre
+//     descripcion de solo escritura, pwrite sobre una
+//     de solo lectura) y fd epoll -9 como read/write ya
+//     existentes; consola en su direccion, tuberia en
+//     su direccion, eventfd y timerfd -29 ESPIPE como
+//     Linux y como lseek de M-591 en esas descripciones;
+//     offset negativo -22 EINVAL sin efectos, tambien
+//     con cuenta 0 (como el ksys_pread64 de Linux, que
+//     rechaza el offset antes de mirar la cuenta);
+//     cuenta 0 devuelve 0 sin mirar el puntero, como
+//     read/write de memfd de M-591; sello
+//     F_SEAL_WRITE/FUTURE_WRITE frena pwrite64 con -1
+//     EPERM sin copiar, tras la cuenta 0 y antes del
+//     puntero, como write; EOF y ENOSPC salen antes de
+//     validar el puntero, como read/write; puntero malo
+//     para la parte que de verdad se transfiere -14
+//     EFAULT sin parcial ni efectos (ni contenido, ni
+//     longitud, ni posicion, ni tiempos).
+//   tiempos de M-592: pread64 que transfiere de verdad
+//     actualiza el acceso y pwrite64 que transfiere de
+//     verdad actualiza modificacion y cambio, como
+//     read/write; cuenta 0, EOF y errores no los mueven.
+// Limites honestos: sin preadv/pwritev todavia, sin
+// archivos de disco ni namespace de archivos todavia
+// (solo el memfd es buscable), capacidad fija declarada
+// de 4096 bytes, sin mmap del memfd todavia; el runtime
+// Go aun no corre: le faltan clone/hilos de verdad y
+// una arena mayor; sin WiFi real todavia.
+unsafe fn linux_pread64(
+    fd: u64,
+    bufer: u64,
+    cuenta: u64,
+    desplazamiento: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let instancia = match fd_desc_memfd(descripcion) {
+        Some(v) => v,
+        None => {
+            // Epoll y extremo de solo escritura: -EBADF
+            // como read ya existente; consola de entrada,
+            // extremo de lectura, eventfd y timerfd no
+            // son buscables: -ESPIPE como lseek (M-591).
+            if fd_desc_epoll(descripcion).is_some()
+                || fd_desc_escritura(descripcion)
+            {
+                return (-9i64) as u64; // -EBADF: cruzado
+            }
+            return (-29i64) as u64; // -ESPIPE
+        }
+    };
+    if (desplazamiento as i64) < 0 {
+        return (-22i64) as u64; // -EINVAL: offset negativo
+    }
+    if cuenta == 0 {
+        return 0; // sin mirar el puntero, como read
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    if desplazamiento >= len {
+        return 0; // EOF al o pasado el fin, como Linux
+    }
+    let n = cuenta.min(len - desplazamiento);
+    if !user_buffer_ok(bufer, n) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    for i in 0..n {
+        let byte = PROC_MEMFD_DATA[slot][instancia]
+            [(desplazamiento + i) as usize]
+            .load(Ordering::Relaxed);
+        ptr::write_volatile((bufer + i) as *mut u8, byte);
+    }
+    // La posicion compartida no se mueve; el acceso si,
+    // como read de M-592.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_ACCESO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    n
+}
+
+unsafe fn linux_pwrite64(
+    fd: u64,
+    bufer: u64,
+    cuenta: u64,
+    desplazamiento: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let instancia = match fd_desc_memfd(descripcion) {
+        Some(v) => v,
+        None => {
+            // Epoll y extremo de solo lectura: -EBADF
+            // como write ya existente; consola de salida,
+            // extremo de escritura, eventfd y timerfd no
+            // son buscables: -ESPIPE como lseek (M-591).
+            if fd_desc_epoll(descripcion).is_some()
+                || fd_desc_lectura(descripcion)
+            {
+                return (-9i64) as u64; // -EBADF: cruzado
+            }
+            return (-29i64) as u64; // -ESPIPE
+        }
+    };
+    if (desplazamiento as i64) < 0 {
+        return (-22i64) as u64; // -EINVAL: offset negativo
+    }
+    if cuenta == 0 {
+        return 0; // sin mirar puntero ni sello, como write
+    }
+    let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if sellos & 0x18 != 0 {
+        // F_SEAL_WRITE/FUTURE_WRITE: -EPERM sin copiar.
+        return (-1i64) as u64;
+    }
+    if desplazamiento >= MEMFD_CAP as u64 {
+        return (-28i64) as u64; // -ENOSPC declarado
+    }
+    let n = cuenta.min(MEMFD_CAP as u64 - desplazamiento);
+    if !user_buffer_ok(bufer, n) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    if desplazamiento > len {
+        // Hueco entre el fin y el offset: en cero.
+        for i in len..desplazamiento {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+    }
+    for i in 0..n {
+        let byte = ptr::read_volatile((bufer + i) as *const u8);
+        PROC_MEMFD_DATA[slot][instancia]
+            [(desplazamiento + i) as usize]
+            .store(byte, Ordering::Relaxed);
+    }
+    if desplazamiento + n > len {
+        PROC_MEMFD_LEN[slot][instancia]
+            .store(desplazamiento + n, Ordering::Relaxed);
+    }
+    // La posicion compartida no se mueve; modificacion
+    // y cambio si, como write de M-592.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    n
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -9756,8 +9955,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 75,
-//     0x000C0051), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 76,
+//     0x000C0052), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -9789,8 +9988,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.75",
-        b"#75 ChaseOS ABI 0x000C0051",
+        b"12.76",
+        b"#76 ChaseOS ABI 0x000C0052",
         b"x86_64",
         b"(none)",
     ];
@@ -10536,6 +10735,18 @@ extern "C" fn chase_linux_syscall_handler(
             // statx): struct de 256 bytes con btime y
             // mnt_id declarados (M-592).
             linux_statx(arg1, arg2, arg3, arg4, arg5)
+        },
+        17 => unsafe {
+            // pread64(fd, bufer, cuenta, offset): lee
+            // el memfd en el offset sin mover su
+            // posicion; el resto -ESPIPE/-EBADF (M-593).
+            linux_pread64(arg1, arg2, arg3, arg4)
+        },
+        18 => unsafe {
+            // pwrite64(fd, bufer, cuenta, offset):
+            // escribe el memfd en el offset sin mover
+            // su posicion, sellos mediante (M-593).
+            linux_pwrite64(arg1, arg2, arg3, arg4)
         },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
@@ -11849,7 +12060,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0051",
+    "cmp rax, 0x000c0052",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -21371,6 +21582,15 @@ unsafe fn report_loader() {
     // declarados, errores exactos sin parciales, y
     // sale 113 por exit_group.
     let stat_elf = loader_run(b"STAT.ELF");
+    // M-593: PREAD.ELF (init-pread/pread.c, -pie)
+    // verifica pread64/pwrite64 desde anillo 3 sobre
+    // el memfd sin mover su posicion compartida, EOF,
+    // parciales, hueco en cero, capacidad declarada,
+    // offset negativo, puntero malo sin parcial,
+    // cuenta 0, sello de escritura, tiempos y
+    // -ESPIPE/-EBADF en el resto, y sale 114 por
+    // exit_group.
+    let pread_elf = loader_run(b"PREAD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -21712,6 +21932,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_STAT_OK\n");
     } else {
         print("cargador: la verificacion metadatos Linux no paso, sin OK\n");
+    }
+    // M-593: el marcador pread solo sale si
+    // PREAD.ELF salio 114 (pread64/pwrite64
+    // verificados en anillo 3 sobre el memfd sin
+    // mover su posicion) y el nucleo sigue vivo en
+    // la version nueva.
+    if pread_elf == Ok(114) && alive_version == SYSCALL_VERSION {
+        print("cargador: pread Linux pread64/pwrite64 verificados, offset explicito sobre memfd sin mover la posicion y sin preadv/pwritev todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_PREAD_OK\n");
+    } else {
+        print("cargador: la verificacion pread Linux no paso, sin OK\n");
     }
 }
 
