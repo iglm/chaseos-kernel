@@ -6684,3 +6684,52 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m671-nodo-2026-12-26.log`.
+
+- **creat de la raíz estilo Linux**
+  (M-672, marcador `CHASEOS_RUST_LINUX_CREAT_OK`,
+  versión de la ventanilla `0x000C0081`): sexagésima
+  quinta pieza de la capa mínima de llamadas Linux,
+  tras el nodo especial de M-671. `creat` (85) sobre
+  la única raíz `/` declarada, sin namespace de
+  archivos montado todavía: la raíz es directorio y
+  todo lo que resuelve a ella da -21 EISDIR, y no hay
+  archivo nuevo que crear ni truncar sin fingir.
+  Medido con syscall cruda en el Linux real sobre
+  directorio temporal propio (uid 0): directorio -21
+  por `/`, `.`, `..`, doble barra y barra final, con
+  cualquier modo (0, 0644, -1 y enorme: el modo no se
+  valida, solo manda al crear, tampoco manda sobre
+  ruta vacía, nula o larga); archivo existente real
+  se trunca a 0 y se abre de escritura, nombre nuevo
+  real sí se crea con modo y umask (0640 queda 0640,
+  0777 con umask 077 queda 0700, modo 0 queda 0, -1
+  y enorme guardan los bits bajos con
+  setuid/setgid/sticky), enlace se sigue y trunca el
+  destino, colgante crea el destino y 255 exactos sí
+  se crea (aquí sin namespace sin éxito declarado,
+  ausente sigue -2), barra final sobre nombre nuevo
+  -21 en el real (aquí lo ausente sigue -2 declarado),
+  archivo como componente -20 ENOTDIR (aquí lo
+  ausente sigue -2 declarado), vacía o ausente -2
+  ENOENT, nula o mala -14 EFAULT, componente de más
+  de 255 -36 ENAMETOOLONG y argumentos extra
+  ignorados. La prueba es `init-directorio/creat.c`:
+  `CREAT.ELF` de 13984 bytes, clusters 8534 a 8547;
+  corre el último, desde anillo 3 verifica todo eso
+  sin mover estado y sale 155 por `exit_group`,
+  códigos de fallo 739 a 743, con
+  NODO/DURO/SIMBOL/RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo
+  154/153/152/151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 185 marcadores
+  derivados, 184 exigibles en QEMU y 1 exento ath9k
+  de hardware real, medición 984 ticks/s. Límites
+  honestos: solo la raíz resuelve y es directorio,
+  así que crear o truncar por ruta nunca tiene éxito
+  todavía, sin persistencia entre arranques, la
+  arena sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m672-creat-2026-12-26.log`.

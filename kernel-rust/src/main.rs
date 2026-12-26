@@ -2924,8 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0080 (etapa 12, revision 116:
-//     M-669 link/linkat estilo Linux,
+//   3 version: devuelve 0x000C0081 (etapa 12, revision 117:
+//     M-672 creat estilo Linux, verificado
+//     contra el Linux real tras M-671
+//     mknod/mknodat estilo Linux, verificado
+//     contra el Linux real tras M-669
+//     link/linkat estilo Linux,
 //     verificado contra el Linux real tras M-668
 //     symlink/symlinkat estilo Linux,
 //     verificado contra el Linux real tras M-666
@@ -3442,7 +3446,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0080;
+const SYSCALL_VERSION: u64 = 0x000C_0081;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9623,6 +9627,56 @@ unsafe fn linux_mknodat(
     (-17i64) as u64 // -EEXIST: la raiz ya existe
 }
 
+// ---------------- creat raiz (M-672) ----------------
+// Sexagesima quinta pieza de la capa
+// minima de llamadas Linux, tras el
+// nodo especial de M-671: creat (85)
+// sobre la unica raiz "/" declarada,
+// sin namespace montado todavia: la
+// raiz es directorio y todo lo que
+// resuelve a ella da -21 EISDIR, y no
+// hay archivo nuevo que crear ni
+// truncar sin fingir. Medido con
+// syscall cruda en el Linux real sobre
+// directorio temporal propio (uid 0):
+// directorio -21 EISDIR por "/",
+// ".", "..", doble barra y barra
+// final, con cualquier modo (0, 0644,
+// -1 y enorme: el modo no se valida,
+// solo manda al crear, tampoco manda
+// sobre ruta vacia, nula o larga);
+// archivo existente real se trunca a
+// 0 y se abre de escritura, nombre
+// nuevo real si se crea con modo y
+// umask (0640 queda 0640, 0777 con
+// umask 077 queda 0700, modo 0 queda
+// 0, -1 y enorme guardan los bits
+// bajos con setuid/setgid/sticky),
+// enlace se sigue y trunca el
+// destino, colgante crea el destino
+// y 255 exactos si se crea (aqui sin
+// namespace sin exito declarado,
+// ausente sigue -2), barra final
+// sobre nombre nuevo -21 EISDIR en
+// el real (aqui lo ausente sigue -2
+// declarado), archivo como
+// componente -20 ENOTDIR (aqui lo
+// ausente sigue -2 declarado), vacia
+// o ausente -2 ENOENT, nula o mala
+// -14 EFAULT, componente de mas de
+// 255 -36 ENAMETOOLONG y argumentos
+// extra ignorados. Limites honestos:
+// solo la raiz resuelve y es
+// directorio, sin persistencia; sin
+// WiFi real todavia.
+unsafe fn linux_creat(ruta: u64, _modo: u64) -> u64 {
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-21i64) as u64 // -EISDIR: la raiz es directorio
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14807,7 +14861,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 116, 0x000C0080), machine
+//     (etapa 12, revision 117, 0x000C0081), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14870,8 +14924,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.116"),
-        (3, b"#116 ChaseOS ABI 0x000C0080"),
+        (2, b"12.117"),
+        (3, b"#117 ChaseOS ABI 0x000C0081"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16269,6 +16323,12 @@ extern "C" fn chase_linux_syscall_handler(
             // raiz declarada (M-671).
             linux_mknodat(arg1, arg2, arg3, arg4)
         },
+        85 => unsafe {
+            // creat(ruta, modo): la raiz
+            // declarada es directorio,
+            // -EISDIR (M-672).
+            linux_creat(arg1, arg2)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -17475,7 +17535,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0080",
+    "cmp rax, 0x000c0081",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27340,6 +27400,14 @@ unsafe fn report_loader() {
     // el ultimo, tras DURO.ELF, y no
     // mueve estado.
     let nodo_elf = loader_run(b"NODO.ELF");
+    // M-672: CREAT.ELF (init-directorio/
+    // creat.c, -pie) verifica creat
+    // desde anillo 3: la raiz declarada
+    // es directorio y da -EISDIR,
+    // errores medidos y salida 155.
+    // Corre el ultimo, tras NODO.ELF, y
+    // no mueve estado.
+    let creat_elf = loader_run(b"CREAT.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -28087,6 +28155,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MKNOD_OK\n");
     } else {
         print("cargador: la verificacion nodo especial raiz Linux no paso, sin OK\n");
+    }
+    // M-672: el marcador creat raiz
+    // solo sale si CREAT.ELF salio 155
+    // y el nucleo sigue vivo en la
+    // version nueva.
+    if creat_elf == Ok(155) && alive_version == SYSCALL_VERSION {
+        print("cargador: creat raiz Linux verificado, creat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_CREAT_OK\n");
+    } else {
+        print("cargador: la verificacion creat raiz Linux no paso, sin OK\n");
     }
 }
 

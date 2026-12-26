@@ -5172,3 +5172,61 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    registro de la corrida, y podar la cola
    viva, que sigue por encima del umbral
    de 50 completadas.
+
+6du. ✅ M-672 creat de la raíz estilo
+   Linux (creat 85 sobre la única raíz
+   declarada sin namespace todavía, la
+   raíz es directorio y todo lo que
+   resuelve a ella da -21 EISDIR sin
+   archivo nuevo que crear ni truncar
+   sin fingir, medido con syscall cruda
+   en el Linux real sobre directorio
+   temporal propio uid 0: directorio
+   -21 por barra punto punto-punto
+   doble barra y barra final con
+   cualquier modo 0 0644 -1 y enorme el
+   modo no se valida solo manda al
+   crear tampoco manda sobre ruta
+   vacía nula o larga, archivo
+   existente real se trunca a 0 y se
+   abre de escritura nombre nuevo real
+   sí se crea con modo y umask 0640
+   queda 0640 0777 con umask 077 queda
+   0700 modo 0 queda 0 -1 y enorme
+   guardan bits bajos con
+   setuid/setgid/sticky enlace se sigue
+   y trunca el destino colgante crea el
+   destino y 255 exactos sí se crea
+   aquí sin namespace ausente sigue -2
+   declarado, barra final sobre nombre
+   nuevo -21 en el real aquí ausente
+   sigue -2 declarado archivo como
+   componente -20 aquí ausente sigue -2
+   declarado vacía/ausente -2 nula/mala
+   -14 componente mayor de 255 -36
+   extra ignorados, CREAT.ELF de 13984
+   bytes clusters 8534 a 8547 en anillo
+   3 saliendo 155 sin mover estado
+   códigos de fallo 739 a 743 marcador
+   CHASEOS_RUST_LINUX_CREAT_OK,
+   NODO/DURO y los demás programas
+   intactos 154/153 y siguientes en la
+   misma corrida, versión 0x000C0081
+   revisión 117) regresión 184/185
+   marcadores exento ath9k, medición
+   984 ticks/s, evidencia
+   evidencia/prueba-qemu-m672-creat-2026-12-26.log.
+   Siguiente: clone/hilos de verdad o
+   agrandar la ventana/arena para la
+   imagen Go completa, una pieza
+   verificable por corrida; WiFi chip
+   por chip sigue esperando hardware
+   real. Queda anotado revisar por qué
+   la CI de GitHub cierra en fallo en
+   el paso de regresión QEMU desde
+   M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer
+   el artefacto de registro de la
+   corrida, y podar la cola viva, que
+   sigue por encima del umbral de 50
+   completadas.
