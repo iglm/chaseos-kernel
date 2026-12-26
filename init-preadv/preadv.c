@@ -15,10 +15,12 @@
  * memfd, combinando los vectores iovec de M-590 con el
  * offset explicito de M-593: con offset mayor o igual
  * que 0 leen y escriben en ese offset sin mover la
- * posicion compartida; con offset -1 usan la posicion
- * actual y la avanzan como readv/writev; offset menor
- * que -1 da -22 EINVAL sin efectos tambien con
- * iovcnt 0. El arreglo iovec entero se valida antes
+ * posicion compartida; cualquier offset negativo,
+ * incluido -1, da -22 EINVAL sin efectos tambien con
+ * iovcnt 0, como el Linux real verificado con syscall
+ * cruda 295/296: usar la posicion actual es semantica
+ * de preadv2/pwritev2 (327/328), todavia sin
+ * implementar. El arreglo iovec entero se valida antes
  * de transferir como en M-590 (iovcnt malo, arreglo
  * malo, suma con desbordamiento o mayor que
  * SSIZE_MAX) y solo se mira de cada segmento la parte
@@ -43,7 +45,8 @@
  * con un codigo de fallo distinto por comprobacion
  * (408-417, la serie siguiente a la de pread
  * 398-407). Limite honesto: sin preadv2/pwritev2
- * todavia, solo el memfd es buscable porque todavia
+ * todavia (con ellos llegara usar la posicion
+ * actual), solo el memfd es buscable porque todavia
  * no hay namespace de archivos ni archivos de disco,
  * capacidad fija declarada de 4096 bytes; el runtime
  * Go todavia no corre: le falta clone/hilos de verdad
@@ -167,20 +170,31 @@ __attribute__((used)) long verificar(void)
         || cerrar(otro) != 0)
         return 408; /* dup sin posicion compartida */
 
-    /* Offset -1: usa la posicion actual y la avanza
-     * como readv/writev, en lectura y en escritura. */
+    /* Offset -1: -22 EINVAL sin efectos en lectura y
+     * escritura, como el Linux real (295/296); usar la
+     * posicion actual es de preadv2/pwritev2 (327/328),
+     * todavia sin implementar. Ni posicion ni contenido
+     * se mueven; despues se deja el estado que esperan
+     * las comprobaciones siguientes con offset
+     * explicito y lseek. */
+    a[0] = 'Q';
     poner(0, a, 2);
     poner(1, b, 2);
-    if (preadv_(fd, vec, 2, -1) != 4 || !texto_es(a, "YZ", 2)
-        || !texto_es(b, "78", 2) || posicion(fd) != 9)
-        return 409; /* preadv -1 malo */
+    if (preadv_(fd, vec, 2, -1) != -22 || a[0] != 'Q'
+        || posicion(fd) != 5 || tamano(fd) != 10)
+        return 409; /* preadv -1 sin EINVAL o con efectos */
     poner(0, "q", 1);
-    if (pwritev_(fd, vec, 1, -1) != 1 || posicion(fd) != 10)
-        return 409; /* pwritev -1 malo */
+    if (pwritev_(fd, vec, 1, -1) != -22 || posicion(fd) != 5
+        || tamano(fd) != 10)
+        return 409; /* pwritev -1 sin EINVAL o con efectos */
     poner(0, a, 10);
     if (preadv_(fd, vec, 1, 0) != 10
-        || !texto_es(a, "0123XYZ78q", 10) || posicion(fd) != 10)
-        return 409; /* pwritev -1 malo */
+        || !texto_es(a, "0123XYZ78z", 10) || posicion(fd) != 5)
+        return 409; /* offset -1 movio el contenido */
+    poner(0, "q", 1);
+    if (pwritev_(fd, vec, 1, 9) != 1 || posicion(fd) != 5
+        || linux_syscall6(8, fd, 10, 0, 0, 0, 0) != 10)
+        return 409; /* preparacion tras offset -1 mala */
 
     /* EOF al y pasado el fin, parcial al fin y hueco
      * en cero al escribir mas alla, sin mover posicion. */
@@ -198,7 +212,7 @@ __attribute__((used)) long verificar(void)
         || !texto_es(a + 2, "ab", 2) || posicion(fd) != 10)
         return 410; /* hueco en cero malo */
 
-    /* Offset menor que -1 -22 sin efectos tambien con
+    /* Offset negativo -22 sin efectos tambien con
      * iovcnt 0 o suma 0; iovcnt 0 o suma 0 devuelve 0
      * sin mirar punteros; iovec validado entero antes
      * de transferir como M-590. */
@@ -209,7 +223,8 @@ __attribute__((used)) long verificar(void)
         || preadv_(fd, vec, 0, -2) != -22
         || pwritev_(fd, vec, 0, -2) != -22
         || preadv_(fd, (struct iovec_ *)1, 0, 0) != 0
-        || pwritev_(fd, (struct iovec_ *)1, 0, -1) != 0)
+        || pwritev_(fd, (struct iovec_ *)1, 0, -1) != -22
+        || preadv_(fd, (struct iovec_ *)1, 0, -1) != -22)
         return 411; /* offset/iovcnt 0 malo */
     poner(0, (void *)1, 0);
     poner(1, (void *)0, 0);
@@ -279,7 +294,7 @@ __attribute__((used)) long verificar(void)
     if (linux_syscall6(72, fd, 1033, 0x8, 0, 0, 0) != 0
         || pwritev_(fd, vec, 1, 0) != -1
         || pwritev_(fd, vec, 0, 0) != 0
-        || pwritev_(fd, vec, 1, -1) != -1 || posicion(fd) != 10)
+        || pwritev_(fd, vec, 1, -1) != -22 || posicion(fd) != 10)
         return 414; /* sello de escritura malo */
     poner(0, (void *)1, 2);
     if (pwritev_(fd, vec, 1, 0) != -1)
@@ -350,7 +365,7 @@ __attribute__((used)) long verificar(void)
         || campo(fd, 88) != modificacion0)
         return 416; /* mtime de pwritev malo */
     poner(0, "!", 1);
-    if (pwritev_(fd, vec, 1, -1) != 1 || posicion(fd) != 5
+    if (pwritev_(fd, vec, 1, 4) != 1 || posicion(fd) != 4
         || campo(fd, 88) <= modificacion0 || campo(fd, 72) != acceso0)
         return 416; /* mtime de pwritev malo */
 

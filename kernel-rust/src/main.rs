@@ -9616,10 +9616,12 @@ unsafe fn linux_pwrite64(
 // readv/writev y pread64/pwrite64 ya existentes:
 //   offset mayor o igual que 0 lee/escribe en ese
 //     offset sin mover la posicion compartida,
-//     verificado con lseek SEEK_CUR y con dup; offset
-//     -1 usa la posicion actual y la avanza como
-//     readv/writev; offset menor que -1 da -22 EINVAL
-//     sin efectos, tambien con iovcnt 0 o suma 0.
+//     verificado con lseek SEEK_CUR y con dup; cualquier
+//     offset negativo, incluido -1, da -22 EINVAL sin
+//     efectos, tambien con iovcnt 0 o suma 0, como el
+//     Linux real verificado con syscall cruda 295/296:
+//     usar la posicion actual es semantica de
+//     preadv2/pwritev2 (327/328), todavia sin implementar.
 //   fd malo -9 EBADF manda primero; extremo cruzado y
 //     fd epoll -9 como read/write; consola y tuberia
 //     en su direccion, eventfd y timerfd -29 ESPIPE
@@ -9646,10 +9648,11 @@ unsafe fn linux_pwrite64(
 //   tiempos de M-592/M-593: transferencia real mueve
 //     el acceso (lectura) o modificacion y cambio
 //     (escritura); cuenta 0, EOF y errores no.
-// Limites honestos: sin preadv2/pwritev2 todavia, sin
-// archivos de disco ni namespace de archivos todavia
-// (solo el memfd es buscable), capacidad fija declarada
-// de 4096 bytes, IOV_MAX declarado de 64, sin mmap del
+// Limites honestos: sin preadv2/pwritev2 todavia (con
+// ellos llegara usar la posicion actual), sin archivos
+// de disco ni namespace de archivos todavia (solo el
+// memfd es buscable), capacidad fija declarada de 4096
+// bytes, IOV_MAX declarado de 64, sin mmap del
 // memfd todavia; el runtime Go aun no corre: le faltan
 // clone/hilos de verdad y una arena mayor; sin WiFi
 // real todavia.
@@ -9683,8 +9686,10 @@ unsafe fn linux_preadv(
             return (-29i64) as u64; // -ESPIPE
         }
     };
-    if (desplazamiento as i64) < -1 {
-        return (-22i64) as u64; // -EINVAL: offset menor que -1
+    if (desplazamiento as i64) < 0 {
+        // -EINVAL: todo offset negativo, incluido -1,
+        // como pread64 y el Linux real (295/296).
+        return (-22i64) as u64;
     }
     let mut bases = [0u64; IOV_MAX_DECLARADO];
     let mut longitudes = [0u64; IOV_MAX_DECLARADO];
@@ -9697,14 +9702,9 @@ unsafe fn linux_preadv(
     if total == 0 {
         return 0; // sin mirar segmentos, como readv
     }
-    // Offset -1: posicion actual y se avanza, como
-    // readv; offset explicito no la mueve, como pread64.
-    let usar_posicion = desplazamiento == u64::MAX;
-    let pos = if usar_posicion {
-        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
-    } else {
-        desplazamiento
-    };
+    // Offset explicito mayor o igual que 0: no mueve la
+    // posicion compartida, como pread64.
+    let pos = desplazamiento;
     let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
     if pos >= len {
         return 0; // EOF al o pasado el fin, como Linux
@@ -9726,10 +9726,6 @@ unsafe fn linux_preadv(
             ptr::write_volatile((bases[i] + j) as *mut u8, byte);
         }
         hecho += trozo;
-    }
-    if usar_posicion {
-        PROC_MEMFD_POS[slot][instancia]
-            .store(pos + n, Ordering::Relaxed);
     }
     // Transferencia real: el acceso se mueve, como
     // read y pread64 de M-592/M-593.
@@ -9769,8 +9765,10 @@ unsafe fn linux_pwritev(
             return (-29i64) as u64; // -ESPIPE
         }
     };
-    if (desplazamiento as i64) < -1 {
-        return (-22i64) as u64; // -EINVAL: offset menor que -1
+    if (desplazamiento as i64) < 0 {
+        // -EINVAL: todo offset negativo, incluido -1,
+        // como pread64 y el Linux real (295/296).
+        return (-22i64) as u64;
     }
     let mut bases = [0u64; IOV_MAX_DECLARADO];
     let mut longitudes = [0u64; IOV_MAX_DECLARADO];
@@ -9790,14 +9788,9 @@ unsafe fn linux_pwritev(
         // tras la cuenta 0 y antes del puntero.
         return (-1i64) as u64;
     }
-    // Offset -1: posicion actual y se avanza, como
-    // writev; offset explicito no la mueve, como pwrite64.
-    let usar_posicion = desplazamiento == u64::MAX;
-    let pos = if usar_posicion {
-        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
-    } else {
-        desplazamiento
-    };
+    // Offset explicito mayor o igual que 0: no mueve la
+    // posicion compartida, como pwrite64.
+    let pos = desplazamiento;
     if pos >= MEMFD_CAP as u64 {
         return (-28i64) as u64; // -ENOSPC declarado
     }
@@ -9830,10 +9823,6 @@ unsafe fn linux_pwritev(
     }
     if pos + n > len {
         PROC_MEMFD_LEN[slot][instancia]
-            .store(pos + n, Ordering::Relaxed);
-    }
-    if usar_posicion {
-        PROC_MEMFD_POS[slot][instancia]
             .store(pos + n, Ordering::Relaxed);
     }
     // Transferencia real: modificacion y cambio se
@@ -11003,15 +10992,15 @@ extern "C" fn chase_linux_syscall_handler(
         },
         295 => unsafe {
             // preadv(fd, iov, iovcnt, offset): vectores
-            // iovec en el offset sin mover la posicion,
-            // offset -1 usa la posicion y la avanza
-            // (M-594).
+            // iovec en el offset sin mover la posicion;
+            // offset negativo -EINVAL, incluido -1
+            // (M-594, como el Linux real).
             linux_preadv(arg1, arg2, arg3, arg4)
         },
         296 => unsafe {
             // pwritev(fd, iov, iovcnt, offset): vectores
-            // iovec en el offset sin mover la posicion,
-            // offset -1 usa la posicion y la avanza,
+            // iovec en el offset sin mover la posicion;
+            // offset negativo -EINVAL, incluido -1,
             // sellos mediante (M-594).
             linux_pwritev(arg1, arg2, arg3, arg4)
         },
@@ -21861,8 +21850,8 @@ unsafe fn report_loader() {
     // M-594: PREADV.ELF (init-preadv/preadv.c, -pie)
     // verifica preadv/pwritev desde anillo 3 sobre el
     // memfd combinando vectores iovec y offset
-    // explicito, offset -1 avanzando la posicion,
-    // offset menor que -1, vectores validados enteros
+    // explicito, offset negativo incluido -1 dando
+    // -EINVAL sin efectos, vectores validados enteros
     // sin parcial, EOF, parciales, hueco en cero,
     // capacidad declarada, cuenta 0, sello de
     // escritura, tiempos y -ESPIPE/-EBADF en el resto,

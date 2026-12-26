@@ -4164,10 +4164,12 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   igual que 0 leen y escriben en ese offset sin
   mover la posición compartida, verificado con
   `lseek` SEEK_CUR antes y después y con un dup que
-  comparte la posición; con offset -1 usan la
-  posición actual y la avanzan como `readv`/`writev`;
-  offset menor que -1 da -22 EINVAL sin efectos
-  también con iovcnt 0 o suma 0. El arreglo iovec
+  comparte la posición; cualquier offset negativo,
+  incluido -1, da -22 EINVAL sin efectos también con
+  iovcnt 0 o suma 0, como el Linux real verificado
+  con syscall cruda 295/296: usar la posición actual
+  es semántica de `preadv2`/`pwritev2` (327/328),
+  todavía sin implementar. El arreglo iovec
   entero se valida antes de transferir como en
   M-590 (iovcnt negativo o mayor que el IOV_MAX
   declarado de 64 -22, arreglo malo -14, suma con
@@ -4195,10 +4197,10 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   los mueven. La prueba es `init-preadv/preadv.c`
   compilado en cada corrida con
   `cc -nostdlib -pie --hash-style=sysv`:
-  `PREADV.ELF` de 18360 bytes, clusters 5100 a 5117,
-  código 6435, datos 1600, entrada 9129; desde
+  `PREADV.ELF` de 18400 bytes, clusters 5100 a 5117,
+  código 6558, datos 1600, entrada 9216; desde
   anillo 3 verifica todo lo anterior y sale 115 por
-  `exit_group` con 135 llamadas y cs puerta
+  `exit_group` con 141 llamadas y cs puerta
   `0x0043`, con códigos de fallo distintos 408 a
   417, y con PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
   EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
@@ -4208,8 +4210,9 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   98/97/96/95/94/93/92/91/85/86/90 en la misma
   corrida. Suite: 145 marcadores derivados, 144
   exigibles en QEMU y 1 exento ath9k de hardware
-  real, segunda medición 992 ticks/s. Límites
-  honestos: sin `preadv2`/`pwritev2` todavía, solo
+  real, segunda medición 995 ticks/s. Límites
+  honestos: sin `preadv2`/`pwritev2` todavía (con
+  ellos llegará usar la posición actual), solo
   el memfd es buscable porque todavía no hay
   namespace de archivos ni archivos de disco,
   capacidad fija declarada de 4096 bytes, IOV_MAX

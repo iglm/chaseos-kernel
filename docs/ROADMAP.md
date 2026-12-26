@@ -2739,10 +2739,13 @@ aplique, prueba en hardware real declarada como tal.
    combinando los vectores iovec de M-590 con el
    offset explícito de M-593. Offset mayor o igual
    que 0 sin mover la posición compartida,
-   verificada con lseek SEEK_CUR y dup; offset -1
-   usa la posición actual y la avanza como
-   readv/writev; offset menor que -1 -22 sin
-   efectos también con iovcnt 0 o suma 0. Iovec
+   verificada con lseek SEEK_CUR y dup; cualquier
+   offset negativo, incluido -1, da -22 EINVAL sin
+   efectos también con iovcnt 0 o suma 0, como el
+   Linux real verificado con syscall cruda 295/296:
+   usar la posición actual es semántica de
+   preadv2/pwritev2 (327/328), todavía sin
+   implementar. Iovec
    validado entero antes de transferir como M-590
    sin parcial ni efectos ante EFAULT, iovcnt 0 o
    suma 0 devuelve 0 sin mirar punteros de
@@ -2758,10 +2761,10 @@ aplique, prueba en hardware real declarada como tal.
    que el offset inválido; extremo cruzado y fd
    epoll -9 como read/write; fd malo -9 manda
    primero. PREADV.ELF (init-preadv/preadv.c,
-   -pie, 18360 bytes, clusters 5100 a 5117,
-   código 6435, datos 1600, entrada 9129) verifica
+   -pie, 18400 bytes, clusters 5100 a 5117,
+   código 6558, datos 1600, entrada 9216) verifica
    todo eso en anillo 3, códigos de fallo 408 a
-   417 y sale 115 por exit_group, 135 llamadas,
+   417 y sale 115 por exit_group, 141 llamadas,
    cs puerta 0x0043; PREAD/STAT/MEMFD/VEC/TIMER/
    SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
    AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
@@ -2770,8 +2773,9 @@ aplique, prueba en hardware real declarada como tal.
    103/102/101/100/99/98/97/96/95/94/93/92/91/
    85/86/90. Marcador CHASEOS_RUST_LINUX_PREADV_OK,
    versión 0x000C0053. Suite: 145 derivados, 144
-   exigibles, 1 exento ath9k, 992 ticks/s.
-   Límites: sin preadv2/pwritev2 todavía, solo el
+   exigibles, 1 exento ath9k, 995 ticks/s.
+   Límites: sin preadv2/pwritev2 todavía (con ellos
+   llegará usar la posición actual), solo el
    memfd es buscable sin namespace de archivos ni
    archivos de disco todavía, capacidad fija
    declarada de 4096 bytes, IOV_MAX declarado de
