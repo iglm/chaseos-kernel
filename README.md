@@ -5732,3 +5732,66 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m637-chdir-2026-12-26.log`.
+
+- **abrir directorio raíz estilo Linux**
+  (M-639, marcador `CHASEOS_RUST_LINUX_OPENAT_OK`,
+  versión de la ventanilla `0x000C0072`):
+  quincuagésima pieza de la capa mínima de
+  llamadas Linux, tras cambiar de directorio de
+  M-637. `open` (2), `openat` (257) y `fchdir`
+  (81) sobre la única raíz `/` declarada, sin
+  namespace de archivos montado todavía,
+  coherente con `getcwd`/`chdir` (M-636/M-637) y
+  `newfstatat`/`statx` (M-592): el descriptor
+  nuevo es una de 12 instancias por proceso
+  (descripciones 4 a 15 de la tabla de M-575)
+  con sus banderas de apertura y su posición.
+  Medido con syscall cruda en el Linux real:
+  `open("/")` y `openat(AT_FDCWD,".")` dan fd
+  de directorio con `fstat` 040755, `read` -21
+  EISDIR, `write` -9 EBADF, `lseek`
+  SEEK_SET/CUR vale y SEEK_END -22, `fchdir` 0;
+  O_WRONLY, O_RDWR, O_CREAT y O_TRUNC sobre
+  directorio -21, O_CREAT|O_EXCL -17 EEXIST,
+  O_DIRECT -22 EINVAL; ausente o vacía -2
+  ENOENT, nula -14 EFAULT; `openat` relativo
+  con dirfd malo -9 EBADF, con dirfd que no es
+  directorio -20 ENOTDIR, absoluto ignora el
+  dirfd; `fchdir` sobre consola -20 y sobre fd
+  malo -9; O_PATH abre sin acceso (`read`,
+  `write` y `lseek` -9) pero `fchdir` vale;
+  F_GETFL trae O_LARGEFILE más las banderas
+  guardadas sin O_CLOEXEC, que vive en
+  FD_CLOEXEC. La prueba es
+  `init-directorio/abrir.c`: `ABRIR.ELF` de
+  14208 bytes, clusters 7600 a 7613, código
+  2309, datos 480, entrada 5195; desde anillo 3
+  verifica todo eso y sale 140 por
+  `exit_group` con 40 llamadas y cs puerta
+  `0x0043`, códigos de fallo 621 a 628, con
+  CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+  RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+  RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+  FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+  FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 139/138/137/136/135/
+  134/133/132/131/130/129/128/127/126/125/124/
+  123/122/121/120/119/118/117/116/115/114/113/
+  112/111/110/109/108/107/106/105/104/103/102/
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida; la prueba SYSCALL de
+  M-549 se actualizó porque `open` ya existe
+  (nulo da -14, no -38). Suite: 170 marcadores
+  derivados, 169 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición
+  1001 ticks/s. Límites honestos: solo la raíz
+  existe y ningún nombre más resuelve, sin
+  `getdents` todavía, sin permisos ni usuarios,
+  la arena sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m639-abrir-2026-12-26.log`.

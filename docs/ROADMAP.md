@@ -4125,3 +4125,59 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6df. ✅ M-639 abrir directorio raíz estilo Linux
+   (open 2, openat 257 y fchdir 81 sobre la
+   única raíz "/" declarada sin namespace
+   todavía, coherente con getcwd/chdir
+   M-636/M-637 y newfstatat/statx M-592; 12
+   instancias por proceso, descripciones 4 a
+   15; medido con syscall cruda en el Linux
+   real: fd de directorio fstat 040755, read
+   -21 EISDIR, write -9 EBADF, lseek
+   SEEK_SET/CUR vale y SEEK_END -22, fchdir
+   0, O_WRONLY/O_RDWR/O_CREAT/O_TRUNC -21,
+   O_CREAT|O_EXCL -17, O_DIRECT -22, ausente
+   o vacía -2, nula -14, openat dirfd malo
+   -9, no directorio -20, absoluto ignora
+   dirfd, fchdir consola -20 y fd malo -9,
+   O_PATH sin acceso pero fchdir 0, F_GETFL
+   O_LARGEFILE más banderas sin O_CLOEXEC;
+   ABRIR.ELF de 14208 bytes, clusters 7600 a
+   7613, código 2309, datos 480, entrada
+   5195) verifica todo eso en anillo 3,
+   códigos de fallo 621 a 628 y sale 140 por
+   exit_group, 40 llamadas, cs puerta
+   0x0043; CHDIR/CWD/TIEMPO/RESID/GRUPOS/
+   HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+   SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+   MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+   PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+   AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+   TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 139/138/137/136/135/134/133/132/
+   131/130/129/128/127/126/125/124/123/122/
+   121/120/119/118/117/116/115/114/113/112/
+   111/110/109/108/107/106/105/104/103/102/
+   101/100/99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador
+   CHASEOS_RUST_LINUX_OPENAT_OK, versión
+   0x000C0072. Suite: 170 derivados, 169
+   exigibles, 1 exento ath9k, 1001 ticks/s.
+   Límites: solo la raíz existe, sin
+   getdents todavía, sin permisos ni
+   usuarios, arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m639-abrir-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

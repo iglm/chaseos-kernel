@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0071 (etapa 12, revision 101:
+//   3 version: devuelve 0x000C0072 (etapa 12, revision 102:
 //     M-637 chdir estilo Linux, verificado contra el
 //     Linux real tras M-636 getcwd estilo Linux, verificado
 //     contra el Linux real tras M-635 time estilo Linux, verificado
@@ -3420,7 +3420,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0071;
+const SYSCALL_VERSION: u64 = 0x000C_0072;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3829,6 +3829,18 @@ static PROC_MEMFD_DATA: [[[AtomicU8; MEMFD_CAP]; MEMFD_SLOTS];
     PROC_SLOTS] =
     [const { [const { [const { AtomicU8::new(0) }; MEMFD_CAP] };
         MEMFD_SLOTS] }; PROC_SLOTS];
+// Descriptores de directorio raiz (M-639): 12
+// instancias por proceso como descripciones 4+i en la
+// tabla de M-575 (hueco libre entre consola 1..3 y
+// tuberias 16..23), cada una con las banderas de su
+// open/openat y su posicion de lseek; duplicables y
+// cerrables como cualquier fd, cerrar el ultimo libera
+// la instancia. Solo existe la raiz "/" declarada.
+const DIR_SLOTS: usize = 12;
+static PROC_DIR_FLAGS: [[AtomicU64; DIR_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; DIR_SLOTS] }; PROC_SLOTS];
+static PROC_DIR_POS: [[AtomicU64; DIR_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; DIR_SLOTS] }; PROC_SLOTS];
 // Tiempos de metadatos estilo Linux (M-592): nacimiento
 // por descripcion (indice descripcion - 1, segundos RTC
 // con resolucion declarada de 1 s; 0 si el RTC no
@@ -4312,6 +4324,14 @@ fn proc_register_state(state: u64) -> u64 {
         PROC_MEMFD_MODIF_SEC[slot][instancia]
             .store(0, Ordering::Relaxed);
         PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
+    // M-639: proceso nuevo nace sin descriptores de
+    // directorio; nada se hereda del hueco reciclado.
+    for instancia in 0..DIR_SLOTS {
+        PROC_DIR_FLAGS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_DIR_POS[slot][instancia]
             .store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
@@ -7732,7 +7752,7 @@ unsafe fn linux_getcwd(destino: u64, tamano: u64) -> u64 {
 // fchdir todavia, el cwd siempre es la raiz, sin
 // permisos ni usuarios, declarado; sin WiFi real
 // todavia.
-unsafe fn linux_chdir(ruta: u64) -> u64 {
+unsafe fn linux_resolver_raiz(ruta: u64) -> u64 {
     // Primera pasada estilo getname: validar y
     // medir hasta el NUL, con tope 4096 total.
     // De paso se anota el primer componente que
@@ -7798,6 +7818,127 @@ unsafe fn linux_chdir(ruta: u64) -> u64 {
     // Todo resolvio a la raiz: el cwd ya era "/"
     // y sigue siendolo, sin estado que mover.
     0
+}
+
+unsafe fn linux_chdir(ruta: u64) -> u64 {
+    linux_resolver_raiz(ruta)
+}
+
+// ---------------- abrir directorio raiz y fchdir (M-639) ----------------
+// Quincuagesima pieza de la capa minima de llamadas
+// Linux, tras chdir de M-637: open (2), openat (257) y
+// fchdir (81) sobre la unica raiz "/" declarada, sin
+// namespace de archivos montado todavia, coherente con
+// getcwd/chdir (M-636/M-637) y newfstatat/statx (M-592).
+// Medido con syscall cruda en el Linux real: open("/")
+// y openat(AT_FDCWD,".") dan fd de directorio, fstat
+// modo 040755, read -21 EISDIR, write -9 EBADF, lseek
+// SEEK_SET/CUR vale y SEEK_END -22, fchdir 0; acceso
+// O_WRONLY/O_RDWR, O_CREAT y O_TRUNC sobre directorio
+// -21 EISDIR, O_CREAT|O_EXCL -17 EEXIST, bandera no
+// valida para directorio (O_DIRECT) -22 EINVAL; ruta
+// ausente o vacia -2 ENOENT, nula/mala -14 EFAULT;
+// openat relativo con dirfd malo -9 EBADF, con dirfd
+// que no es directorio -20 ENOTDIR, absoluto ignora el
+// dirfd y la ruta vacia da -2 antes que el dirfd;
+// fchdir sobre consola -20, sobre fd malo -9. O_PATH
+// abre sin acceso: read/write/lseek -9 y fchdir 0.
+// F_GETFL devuelve O_LARGEFILE siempre mas las
+// banderas guardadas (O_DIRECTORY, O_CLOEXEC no sale
+// en GETFL como en Linux: vive en FD_CLOEXEC).
+// Limites honestos: solo la raiz existe, ningun nombre
+// mas resuelve (-2 declarado, sin fingir archivos),
+// 12 instancias por proceso, sin getdents todavia, sin
+// permisos ni usuarios; sin WiFi real todavia.
+fn fd_desc_directorio(descripcion: u64) -> Option<usize> {
+    if (4..4 + DIR_SLOTS as u64).contains(&descripcion) {
+        Some((descripcion - 4) as usize)
+    } else {
+        None
+    }
+}
+
+unsafe fn linux_openat(dirfd: u64, ruta: u64, banderas: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // Primer byte: malo -EFAULT manda; absoluto ignora
+    // dirfd y vacia -ENOENT antes que el dirfd, como
+    // el Linux medido.
+    if !user_buffer_ok(ruta, 1) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        return (-2i64) as u64; // -ENOENT: cadena vacia
+    }
+    if primero != b'/' && dirfd != (-100i64) as u64 {
+        match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() => {}
+            Some(_) => return (-20i64) as u64, // -ENOTDIR
+            None => return (-9i64) as u64,     // -EBADF
+        }
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta; // -ENOENT/-EFAULT/-ENAMETOOLONG
+    }
+    // Banderas sobre la raiz (directorio existente).
+    if banderas & 0x40 != 0 && banderas & 0x80 != 0 {
+        return (-17i64) as u64; // -EEXIST: O_CREAT|O_EXCL
+    }
+    if banderas & 0x3 != 0 || banderas & 0x40 != 0
+        || banderas & 0x200 != 0
+    {
+        return (-21i64) as u64; // -EISDIR: escribir/crear/truncar
+    }
+    // Aceptadas: O_APPEND, O_NONBLOCK, O_LARGEFILE,
+    // O_DIRECTORY, O_NOFOLLOW, O_NOATIME, O_CLOEXEC,
+    // O_PATH. Otra (O_DIRECT medido) -EINVAL declarado.
+    const ACEPTADAS: u64 = 0x400 | 0x800 | 0x8000 | 0x1_0000
+        | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000;
+    if banderas & !ACEPTADAS != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // Instancia libre: ningun descriptor la usa.
+    let mut elegida = None;
+    for instancia in 0..DIR_SLOTS {
+        if fd_descripcion_refs(slot, 4 + instancia as u64) == 0 {
+            elegida = Some(instancia);
+            break;
+        }
+    }
+    let instancia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    let descripcion = 4 + instancia as u64;
+    PROC_DIR_FLAGS[slot][instancia].store(banderas, Ordering::Relaxed);
+    PROC_DIR_POS[slot][instancia].store(0, Ordering::Relaxed);
+    PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize].store(
+        if banderas & 0x800 != 0 { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
+    fd_asignar(slot, 0, descripcion, banderas & 0x8_0000 != 0)
+}
+
+fn linux_fchdir(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    match fd_entry(proc_slot(pid), fd) {
+        Some(entrada)
+            if fd_desc_directorio(entrada & 0xff).is_some() =>
+        {
+            0 // el cwd ya era la raiz y sigue siendolo
+        }
+        Some(_) => (-20i64) as u64, // -ENOTDIR
+        None => (-9i64) as u64,     // -EBADF
+    }
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -8234,6 +8375,22 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
         }
         3 => {
             // F_GETFL: modo honesto + O_NONBLOCK compartido.
+            if let Some(instancia) =
+                fd_desc_directorio(descripcion)
+            {
+                // M-639: O_LARGEFILE siempre, mas las
+                // banderas de apertura guardadas sin
+                // O_CLOEXEC (vive en FD_CLOEXEC) y con
+                // O_NONBLOCK compartido de la descripcion.
+                let guardadas = PROC_DIR_FLAGS[slot][instancia]
+                    .load(Ordering::Relaxed);
+                let nonblock = PROC_FD_NONBLOCK[slot]
+                    [(descripcion - 1) as usize]
+                    .load(Ordering::Relaxed);
+                return (guardadas & !0x8_0000 & !0x800)
+                    | 0x8000
+                    | if nonblock != 0 { 0x800 } else { 0 };
+            }
             let acceso = if fd_desc_epoll(descripcion).is_some()
                 || fd_desc_eventfd(descripcion).is_some()
                 || fd_desc_timerfd(descripcion).is_some()
@@ -8563,6 +8720,17 @@ unsafe fn linux_read(fd: u64, bufer: u64, cuenta: u64) -> u64 {
     // compartida, como un archivo regular en memoria.
     if let Some(instancia) = fd_desc_memfd(descripcion) {
         return linux_read_memfd(slot, instancia, bufer, cuenta);
+    }
+    // M-639: leer un directorio da -EISDIR como
+    // Linux; con O_PATH da -EBADF, sin acceso.
+    if let Some(instancia) = fd_desc_directorio(descripcion) {
+        if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+            & 0x20_0000
+            != 0
+        {
+            return (-9i64) as u64; // -EBADF: O_PATH
+        }
+        return (-21i64) as u64; // -EISDIR
     }
     if !fd_desc_lectura(descripcion) {
         return (-9i64) as u64; // -EBADF: extremo de escritura
@@ -10854,6 +11022,31 @@ fn linux_lseek(fd: u64, desplazamiento: u64, desde: u64) -> u64 {
         Some(v) => v,
         None => return (-9i64) as u64, // -EBADF: manda primero
     };
+    // M-639: el directorio raiz si es buscable como
+    // en Linux (posicion para getdents futuro):
+    // SEEK_SET/CUR valen, SEEK_END -EINVAL medido y
+    // O_PATH -EBADF.
+    if let Some(instancia) = fd_desc_directorio(entrada & 0xff) {
+        if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+            & 0x20_0000
+            != 0
+        {
+            return (-9i64) as u64; // -EBADF: O_PATH
+        }
+        let base = match desde {
+            0 => 0i64,
+            1 => PROC_DIR_POS[slot][instancia]
+                .load(Ordering::Relaxed) as i64,
+            _ => return (-22i64) as u64, // -EINVAL
+        };
+        let nueva = match base.checked_add(desplazamiento as i64) {
+            Some(v) if v >= 0 => v,
+            _ => return (-22i64) as u64,
+        };
+        PROC_DIR_POS[slot][instancia]
+            .store(nueva as u64, Ordering::Relaxed);
+        return nueva as u64;
+    }
     let instancia = match fd_desc_memfd(entrada & 0xff) {
         Some(v) => v,
         // Consola, tuberia, epoll, eventfd y timerfd no
@@ -11422,7 +11615,17 @@ fn linux_metadatos_descripcion(
         cambio: nacimiento,
         nacimiento,
     };
-    if descripcion <= 3 {
+    if fd_desc_directorio(descripcion).is_some() {
+        // M-639: fstat del descriptor de directorio
+        // describe la misma raiz que newfstatat("/").
+        let raiz = linux_metadatos_raiz(slot);
+        meta.dev = raiz.dev;
+        meta.ino = raiz.ino;
+        meta.nlink = raiz.nlink;
+        meta.modo = raiz.modo;
+        meta.tamano = raiz.tamano;
+        meta.bloques = raiz.bloques;
+    } else if descripcion <= 3 {
         meta.dev = (5 << 8) | 1;
         meta.modo = 0o020600;
         meta.rdev = (5 << 8) | 1;
@@ -11620,9 +11823,19 @@ unsafe fn linux_metadatos_ruta(
         return Err((-2i64) as u64); // -ENOENT declarado
     }
     if dirfd != (-100i64) as u64 {
-        // Relativa a un descriptor: ninguno de los
-        // nuestros es directorio todavia.
+        // Relativa a un descriptor: solo el de
+        // directorio raiz (M-639) resuelve, y solo
+        // "." y ".." a la misma raiz.
         return match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() =>
+            {
+                if camino == b"." || camino == b".." {
+                    Ok(linux_metadatos_raiz(slot))
+                } else {
+                    Err((-2i64) as u64) // -ENOENT declarado
+                }
+            }
             Some(_) => Err((-20i64) as u64), // -ENOTDIR
             None => Err((-9i64) as u64),     // -EBADF
         };
@@ -12831,7 +13044,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 101, 0x000C0071), machine
+//     (etapa 12, revision 102, 0x000C0072), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12894,8 +13107,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.101"),
-        (3, b"#101 ChaseOS ABI 0x000C0071"),
+        (2, b"12.102"),
+        (3, b"#102 ChaseOS ABI 0x000C0072"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14093,6 +14306,23 @@ extern "C" fn chase_linux_syscall_handler(
             // ausente -ENOENT, malo -EFAULT,
             // largo -ENAMETOOLONG (M-637).
             linux_chdir(arg1)
+        },
+        2 => unsafe {
+            // open(ruta, banderas): solo la raiz
+            // declarada como directorio (M-639).
+            linux_openat((-100i64) as u64, arg1, arg2)
+        },
+        257 => unsafe {
+            // openat(dirfd, ruta, banderas): raiz
+            // declarada, relativo a AT_FDCWD o a un
+            // descriptor de directorio (M-639).
+            linux_openat(arg1, arg2, arg3)
+        },
+        81 => {
+            // fchdir(fd): 0 solo sobre descriptor de
+            // directorio raiz, resto -ENOTDIR/-EBADF
+            // como el Linux medido (M-639).
+            linux_fchdir(arg1)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -15300,7 +15530,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0071",
+    "cmp rax, 0x000c0072",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25054,6 +25284,12 @@ unsafe fn report_loader() {
     // ENAMETOOLONG y extra ignorados como el
     // Linux real, y sale 139 por exit_group.
     let chdir_elf = loader_run(b"CHDIR.ELF");
+    // M-639: ABRIR.ELF (init-directorio/abrir.c,
+    // -pie) verifica open/openat/fchdir desde
+    // anillo 3: descriptor de la raiz declarada,
+    // fstat/read/write/lseek/fcntl coherentes,
+    // errores medidos y salida 140.
+    let abrir_elf = loader_run(b"ABRIR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25661,6 +25897,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CHDIR_OK\n");
     } else {
         print("cargador: la verificacion cambiar de directorio Linux no paso, sin OK\n");
+    }
+    // M-639: el marcador abrir directorio solo sale
+    // si ABRIR.ELF salio 140 y el nucleo sigue vivo
+    // en la version nueva.
+    if abrir_elf == Ok(140) && alive_version == SYSCALL_VERSION {
+        print("cargador: abrir directorio Linux verificado, descriptor de la raiz declarada con fchdir\n");
+        serial_write("CHASEOS_RUST_LINUX_OPENAT_OK\n");
+    } else {
+        print("cargador: la verificacion abrir directorio Linux no paso, sin OK\n");
     }
 }
 

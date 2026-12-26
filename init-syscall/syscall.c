@@ -137,8 +137,8 @@ __attribute__((used)) long verificar(void)
         return 117; /* bufer malo no dio -EFAULT exacto */
     if (linux_syscall(9999, 0, 0, 0) != -38)
         return 118; /* desconocida no dio -ENOSYS exacto */
-    if (linux_syscall(2, 0, 0, 0) != -38)
-        return 119; /* open aun no existe: -ENOSYS exacto */
+    if (linux_syscall(2, 0, 0, 0) != -14)
+        return 119; /* open existe desde M-639: nulo -EFAULT */
     return 92;
 }
 
