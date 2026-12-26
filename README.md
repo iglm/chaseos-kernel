@@ -4047,3 +4047,54 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m591-memfd-2026-12-25.log`.
+
+- **metadatos estilo Linux** (M-592, marcador
+  `CHASEOS_RUST_LINUX_STAT_OK`, versión de la
+  ventanilla `0x000C0051`): vigésima tercera pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras el memfd de M-591. Son `fstat` (5),
+  `newfstatat` (262) y `statx` (332): struct stat
+  x86-64 de 144 bytes y struct statx de 256 bytes
+  sobre consola, tubería, epoll, eventfd, timerfd y
+  memfd, escritos enteros con el búfer validado o
+  -14 EFAULT sin parcial. Consola carácter 020600 con
+  rdev y dev 5:1 declarados e ino compartido entre
+  0/1/2; tubería FIFO 010600 con ino compartido entre
+  extremos y tamaño 0 aunque haya bytes, como Linux;
+  epoll/eventfd/timerfd anónimos 000600 con dev 0:17
+  declarado; memfd regular 0100777 con nlink 0,
+  tamaño real y bloques de su página fija. Tiempos
+  RTC con resolución declarada de 1 s: nacimiento por
+  descripción y acceso/modificación/cambio del memfd
+  actualizados al leer, escribir, truncar y sellar.
+  `AT_EMPTY_PATH` describe el descriptor; `/` y
+  `.`/`..` describen la raíz declarada como
+  directorio 040755 con ino 1; cualquier otra ruta
+  -2 ENOENT declarado porque todavía no hay namespace
+  de archivos Linux montado, relativa a no directorio
+  -20 ENOTDIR, dirfd malo -9, banderas y máscara
+  malas -22 y ruta larga -36 ENAMETOOLONG declarado.
+  La prueba es `init-stat/stat.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `STAT.ELF` de 18296 bytes, clusters 4900 a 4917,
+  código 5591, datos 1520, entrada 8305; desde
+  anillo 3 verifica todo lo anterior por offsets
+  exactos y sale 113 por `exit_group` con 69 llamadas
+  y cs puerta `0x0043`, con códigos de fallo
+  distintos 388 a 397, y con MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 112/111/
+  110/109/108/107/106/105/104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 143 marcadores derivados, 142 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 1000 ticks/s. Límites honestos: sin
+  namespace de archivos ni `openat` todavía, uid/gid
+  0 fijos sin usuarios, tiempos de 1 s y solo el
+  memfd los mueve tras nacer; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m592-stat-2026-12-25.log`.

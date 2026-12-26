@@ -2624,6 +2624,61 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6ce. ✅ M-592 metadatos estilo Linux (2026-12-25):
+   vigésima tercera pieza de la capa mínima Linux
+   para el runtime Go, tras el memfd de M-591:
+   fstat (5), newfstatat (262) y statx (332),
+   struct stat de 144 bytes y statx de 256 sobre
+   consola, tubería, epoll, eventfd, timerfd y
+   memfd, escritos enteros sin parcial ante
+   puntero malo. Consola carácter 020600 rdev 5:1
+   con ino compartido; tubería FIFO 010600 con
+   ino compartido y tamaño 0 aunque haya bytes;
+   anónimos 000600 dev 0:17 declarado; memfd
+   regular 0100777 nlink 0 con tamaño real y
+   bloques de su página. Tiempos RTC de 1 s con
+   nacimiento por descripción y acceso/
+   modificación/cambio del memfd actualizados al
+   leer, escribir, truncar y sellar.
+   AT_EMPTY_PATH describe el descriptor; raíz
+   declarada en / y ./.. como directorio 040755
+   ino 1; otra ruta -2 ENOENT declarado sin
+   namespace de archivos todavía, relativa a no
+   directorio -20 ENOTDIR, dirfd malo -9,
+   banderas y máscara malas -22, ruta larga -36
+   ENAMETOOLONG declarado. STAT.ELF
+   (init-stat/stat.c, -pie, 18296 bytes, clusters
+   4900 a 4917, código 5591, datos 1520, entrada
+   8305) verifica todo eso en anillo 3 por
+   offsets exactos, códigos de fallo 388 a 397 y
+   sale 113 por exit_group, 69 llamadas, cs
+   puerta 0x0043; MEMFD/VEC/TIMER/SELECT/POLL/
+   EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 112/111/110/
+   109/108/107/106/105/104/103/102/101/100/99/
+   98/97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_STAT_OK, versión
+   0x000C0051. Suite: 143 derivados, 142
+   exigibles, 1 exento ath9k, 1000 ticks/s.
+   Límites: sin namespace de archivos ni openat
+   todavía, uid/gid 0 fijos, tiempos de 1 s y
+   solo el memfd los mueve tras nacer; sin clone
+   ni hilos de verdad todavía; arena mmap
+   acotada tras la imagen, el runtime Go todavía
+   no corre por clone/hilos y arena mayor; sin
+   WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m592-stat-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

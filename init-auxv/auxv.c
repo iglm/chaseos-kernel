@@ -137,7 +137,7 @@ __attribute__((used)) long verificar(long *sp)
     }
     if (cargas < 2 || !entrada_en_rx || !phdr_en_carga)
         return 110;
-    if (llamada(3, 0, 0) != 0x000C0050)
+    if (llamada(3, 0, 0) != 0x000C0051)
         return 111;
     if (llamada(1, (long)mensaje, (long)sizeof(mensaje) - 1)
         != (long)sizeof(mensaje) - 1)

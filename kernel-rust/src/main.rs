@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0050 (etapa 12, revision 74:
-//     M-591 memfd_create/lseek/ftruncate estilo Linux,
+//   3 version: devuelve 0x000C0051 (etapa 12, revision 75:
+//     M-592 fstat/newfstatat/statx estilo Linux sobre
+//     consola, tuberias, epoll, eventfd, timerfd y
+//     memfd, sobre M-591 memfd_create/lseek/ftruncate
+//     estilo Linux,
 //     primer archivo buscable en memoria con sellos,
 //     sobre M-590 readv/writev estilo Linux con vectores
 //     iovec sobre consola, tuberias, eventfd, timerfd
@@ -3388,7 +3391,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0050;
+const SYSCALL_VERSION: u64 = 0x000C_0051;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3730,6 +3733,28 @@ static PROC_MEMFD_DATA: [[[AtomicU8; MEMFD_CAP]; MEMFD_SLOTS];
     PROC_SLOTS] =
     [const { [const { [const { AtomicU8::new(0) }; MEMFD_CAP] };
         MEMFD_SLOTS] }; PROC_SLOTS];
+// Tiempos de metadatos estilo Linux (M-592): nacimiento
+// por descripcion (indice descripcion - 1, segundos RTC
+// con resolucion declarada de 1 s; 0 si el RTC no
+// verifica, nunca una fecha inventada) para
+// fstat/newfstatat/statx, y acceso/modificacion/cambio
+// del memfd, que read/write/ftruncate/sellos actualizan
+// de verdad. El resto de descripciones declara sus
+// tiempos como los de nacimiento todavia.
+static PROC_DESC_NACIMIENTO_SEC: [[AtomicU64; 40]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 40] }; PROC_SLOTS];
+static PROC_MEMFD_ACCESO_SEC: [[AtomicU64; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_MODIF_SEC: [[AtomicU64; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_CAMBIO_SEC: [[AtomicU64; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -4097,6 +4122,15 @@ fn proc_register_state(state: u64) -> u64 {
     for descripcion in 0..40 {
         PROC_FD_NONBLOCK[slot][descripcion]
             .store(0, Ordering::Relaxed);
+        // M-592: ninguna descripcion hereda nacimiento
+        // del hueco reciclado; la consola nace ahora.
+        PROC_DESC_NACIMIENTO_SEC[slot][descripcion]
+            .store(0, Ordering::Relaxed);
+    }
+    let ahora = unsafe { linux_reloj_real_segundos() };
+    for descripcion in 0..3 {
+        PROC_DESC_NACIMIENTO_SEC[slot][descripcion]
+            .store(ahora, Ordering::Relaxed);
     }
     // M-576: proceso nuevo nace sin tuberias; nada se
     // hereda del hueco reciclado.
@@ -4148,6 +4182,13 @@ fn proc_register_state(state: u64) -> u64 {
         PROC_MEMFD_SELLOS[slot][instancia]
             .store(0, Ordering::Relaxed);
         PROC_MEMFD_PERMITE_SELLOS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        // M-592: tiempos memfd limpios de nacimiento.
+        PROC_MEMFD_ACCESO_SEC[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_MEMFD_MODIF_SEC[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_MEMFD_CAMBIO_SEC[slot][instancia]
             .store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
@@ -6149,6 +6190,16 @@ fn fd_asignar(
                 descripcion | if cloexec { 0x100 } else { 0 },
                 Ordering::Relaxed,
             );
+            // M-592: la primera referencia de una
+            // descripcion marca su nacimiento para
+            // fstat/statx; un dup no lo rejuvenece.
+            if fd_descripcion_refs(slot, descripcion) == 1 {
+                let ahora =
+                    unsafe { linux_reloj_real_segundos() };
+                PROC_DESC_NACIMIENTO_SEC[slot]
+                    [(descripcion - 1) as usize]
+                    .store(ahora, Ordering::Relaxed);
+            }
             return fd;
         }
     }
@@ -6339,6 +6390,10 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
             }
             PROC_MEMFD_SELLOS[slot][instancia]
                 .store(sellos | arg, Ordering::Relaxed);
+            // M-592: sellar es cambio de metadatos.
+            let ahora = unsafe { linux_reloj_real_segundos() };
+            PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+                .store(ahora, Ordering::Relaxed);
             0
         }
         1034 => {
@@ -8767,6 +8822,14 @@ unsafe fn linux_memfd_create(nombre: u64, banderas: u64) -> u64 {
         if banderas & 0x2 != 0 { 1 } else { 0 },
         Ordering::Relaxed,
     );
+    // M-592: nace con acceso/modificacion/cambio de ahora.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_ACCESO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
     let descripcion = 36 + instancia as u64;
     PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize]
         .store(0, Ordering::Relaxed);
@@ -8799,6 +8862,10 @@ unsafe fn linux_read_memfd(
     }
     PROC_MEMFD_POS[slot][instancia]
         .store(pos + n, Ordering::Relaxed);
+    // M-592: leer de verdad actualiza el acceso.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_ACCESO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
     n
 }
 
@@ -8852,6 +8919,13 @@ unsafe fn linux_write_memfd(
     }
     PROC_MEMFD_POS[slot][instancia]
         .store(pos + n, Ordering::Relaxed);
+    // M-592: escribir de verdad actualiza
+    // modificacion y cambio.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
     Some(n)
 }
 
@@ -8928,7 +9002,396 @@ fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
     }
     PROC_MEMFD_LEN[slot][instancia]
         .store(longitud, Ordering::Relaxed);
+    // M-592: truncar actualiza modificacion y cambio.
+    let ahora = unsafe { linux_reloj_real_segundos() };
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
     0
+}
+
+// ---------------- metadatos estilo Linux (M-592) ----------------
+// Vigesima tercera pieza de la capa minima que el
+// runtime Go espera, tras la pila de M-548, la entrada
+// syscall de M-549, el TLS de M-552, el mmap de M-555,
+// el futex de M-557, las llamadas chicas de M-562,
+// getrandom de M-567, la preparacion de hilos de M-568,
+// la identidad de M-570, la afinidad de M-571, los
+// limites de M-572, las senales de M-573, madvise de
+// M-574, los descriptores de M-575, las tuberias de
+// M-576, el epoll de M-578, el eventfd de M-581, el
+// poll/ppoll de M-583, el select/pselect6 de M-586, el
+// timerfd de M-588, el iovec de M-590 y el memfd de
+// M-591: fstat (5), newfstatat (262) y statx (332),
+// los metadatos que Go y glibc piden de cada descriptor
+// para saber si es archivo regular, tuberia, consola o
+// descriptor anonimo, su tamano y sus tiempos. Struct
+// stat x86-64 de 144 bytes y struct statx de 256 bytes,
+// escritos enteros en cero antes de llenar campos, con
+// el bufer validado entero o -14 EFAULT sin parcial.
+// Semantica de Linux declarada, sin fingir:
+//   consola 0/1/2 y sus duplicados: mismo ino, modo
+//     caracter 020600, rdev 5:1 y dev 5:1 declarados,
+//     nlink 1, tamano 0, blksize 4096, bloques 0.
+//   tuberia: ambos extremos comparten ino y dev anonimo
+//     0:16 declarado, modo FIFO 010600, nlink 1, tamano
+//     0 aunque haya bytes en el bufer, como Linux.
+//   epoll/eventfd/timerfd: modo anonimo 000600 y dev
+//     0:17 declarados, nlink 1, tamano 0, ino propio.
+//   memfd: modo regular 0100777, nlink 0 como Linux,
+//     dev 0:1 declarado, tamano real de su longitud,
+//     bloques 8 si tiene contenido (su pagina fija) y
+//     0 vacio; acceso/modificacion/cambio se actualizan
+//     al leer/escribir/truncar/sellar de verdad.
+//   uid/gid 0 fijos sin usuarios todavia, tiempos en
+//     segundos RTC con resolucion declarada de 1 s y
+//     nsec 0; si el RTC no verifica el nacimiento queda
+//     0, nunca una fecha inventada. Sin memfd, los
+//     tiempos declarados son los de nacimiento de la
+//     descripcion todavia.
+//   newfstatat/statx con AT_EMPTY_PATH y ruta vacia
+//     describen el descriptor dirfd, como Linux; ruta
+//     vacia sin la bandera -2 ENOENT; "/" y "."/".."
+//     desde AT_FDCWD describen la raiz declarada
+//     (directorio 040755, ino 1, nlink 2, tamano 4096);
+//     cualquier otra ruta -2 ENOENT declarado porque
+//     todavia no hay namespace de archivos Linux montado
+//     (la FAT del cargador no es ese namespace); ruta
+//     relativa con dirfd que no es directorio -20
+//     ENOTDIR, dirfd malo relativo -9 EBADF y absoluto
+//     lo ignora, como Linux; ruta mala -14, mas de 512
+//     bytes sin NUL -36 ENAMETOOLONG declarado.
+//   banderas newfstatat solo AT_SYMLINK_NOFOLLOW y
+//     AT_EMPTY_PATH; statx ademas AT_NO_AUTOMOUNT y el
+//     tipo de sincronia 0x6000; otra bandera -22.
+//     Mascara statx con bits sobre 0x3fff -22 declarado;
+//     se rellena todo lo ofrecido y la mascara devuelta
+//     es 0x1fff (basicos, btime y mnt_id 1 declarado),
+//     atributos 0 porque no hay atributos todavia.
+// Limites honestos: sin namespace de archivos ni
+// openat todavia, sin duenos ni permisos reales, tiempos
+// de 1 s y solo el memfd los mueve tras nacer; el
+// runtime Go aun no corre: le faltan clone/hilos de
+// verdad y una arena mayor; sin WiFi real todavia.
+unsafe fn linux_reloj_real_segundos() -> u64 {
+    match rtc_now() {
+        Some((anio, mes, dia, hora, min, seg)) => {
+            let dias = dias_desde_civil(
+                anio as i64, mes as i64, dia as i64,
+            );
+            let sec = dias * 86_400 + hora as i64 * 3600
+                + min as i64 * 60 + seg as i64;
+            if sec > 0 { sec as u64 } else { 0 }
+        }
+        None => 0, // RTC no verifica: 0, no se inventa
+    }
+}
+
+struct MetadatosLinux {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    modo: u32,
+    rdev: u64,
+    tamano: u64,
+    bloques: u64,
+    acceso: u64,
+    modificacion: u64,
+    cambio: u64,
+    nacimiento: u64,
+}
+
+fn linux_metadatos_descripcion(
+    slot: usize,
+    descripcion: u64,
+) -> MetadatosLinux {
+    // La consola comparte ino entre 1/2/3 y la tuberia
+    // entre sus dos extremos, como un solo inode.
+    let ino_desc = if descripcion <= 3 {
+        1
+    } else if let Some(tuberia) = fd_desc_tuberia(descripcion) {
+        16 + 2 * tuberia as u64
+    } else {
+        descripcion
+    };
+    let nacimiento = PROC_DESC_NACIMIENTO_SEC[slot]
+        [(descripcion - 1) as usize]
+        .load(Ordering::Relaxed);
+    let mut meta = MetadatosLinux {
+        dev: 17,
+        ino: 0x4348_0000 + slot as u64 * 256 + ino_desc,
+        nlink: 1,
+        modo: 0o000600,
+        rdev: 0,
+        tamano: 0,
+        bloques: 0,
+        acceso: nacimiento,
+        modificacion: nacimiento,
+        cambio: nacimiento,
+        nacimiento,
+    };
+    if descripcion <= 3 {
+        meta.dev = (5 << 8) | 1;
+        meta.modo = 0o020600;
+        meta.rdev = (5 << 8) | 1;
+    } else if fd_desc_tuberia(descripcion).is_some() {
+        meta.dev = 16;
+        meta.modo = 0o010600;
+    } else if let Some(instancia) = fd_desc_memfd(descripcion) {
+        let len = PROC_MEMFD_LEN[slot][instancia]
+            .load(Ordering::Relaxed);
+        meta.dev = 1;
+        meta.nlink = 0;
+        meta.modo = 0o100777;
+        meta.tamano = len;
+        meta.bloques = if len > 0 { 8 } else { 0 };
+        meta.acceso = PROC_MEMFD_ACCESO_SEC[slot][instancia]
+            .load(Ordering::Relaxed);
+        meta.modificacion = PROC_MEMFD_MODIF_SEC[slot][instancia]
+            .load(Ordering::Relaxed);
+        meta.cambio = PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+            .load(Ordering::Relaxed);
+    }
+    meta
+}
+
+fn linux_metadatos_raiz(slot: usize) -> MetadatosLinux {
+    let nacimiento = PROC_DESC_NACIMIENTO_SEC[slot][0]
+        .load(Ordering::Relaxed);
+    MetadatosLinux {
+        dev: (0x43 << 8) | 1,
+        ino: 1,
+        nlink: 2,
+        modo: 0o040755,
+        rdev: 0,
+        tamano: 4096,
+        bloques: 8,
+        acceso: nacimiento,
+        modificacion: nacimiento,
+        cambio: nacimiento,
+        nacimiento,
+    }
+}
+
+unsafe fn linux_escribir_stat(
+    destino: u64,
+    meta: &MetadatosLinux,
+) -> u64 {
+    if !user_buffer_ok(destino, 144) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    for i in 0..144u64 {
+        ptr::write_volatile((destino + i) as *mut u8, 0);
+    }
+    ptr::write_volatile(destino as *mut u64, meta.dev);
+    ptr::write_volatile((destino + 8) as *mut u64, meta.ino);
+    ptr::write_volatile((destino + 16) as *mut u64, meta.nlink);
+    ptr::write_volatile((destino + 24) as *mut u32, meta.modo);
+    // uid/gid 0 en 28/32: sin usuarios todavia, declarado.
+    ptr::write_volatile((destino + 40) as *mut u64, meta.rdev);
+    ptr::write_volatile((destino + 48) as *mut u64, meta.tamano);
+    ptr::write_volatile((destino + 56) as *mut u64, 4096);
+    ptr::write_volatile((destino + 64) as *mut u64, meta.bloques);
+    ptr::write_volatile((destino + 72) as *mut u64, meta.acceso);
+    ptr::write_volatile(
+        (destino + 88) as *mut u64,
+        meta.modificacion,
+    );
+    ptr::write_volatile((destino + 104) as *mut u64, meta.cambio);
+    0
+}
+
+fn linux_dev_mayor(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+fn linux_dev_menor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+unsafe fn linux_escribir_statx(
+    destino: u64,
+    meta: &MetadatosLinux,
+) -> u64 {
+    if !user_buffer_ok(destino, 256) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    for i in 0..256u64 {
+        ptr::write_volatile((destino + i) as *mut u8, 0);
+    }
+    // Mascara ofrecida: basicos, btime y mnt_id.
+    ptr::write_volatile(destino as *mut u32, 0x1fff);
+    ptr::write_volatile((destino + 4) as *mut u32, 4096);
+    // Atributos 0 en 8 y mascara de atributos 0 en 56.
+    ptr::write_volatile(
+        (destino + 16) as *mut u32,
+        meta.nlink as u32,
+    );
+    // uid/gid 0 en 20/24: sin usuarios todavia.
+    ptr::write_volatile(
+        (destino + 28) as *mut u16,
+        meta.modo as u16,
+    );
+    ptr::write_volatile((destino + 32) as *mut u64, meta.ino);
+    ptr::write_volatile((destino + 40) as *mut u64, meta.tamano);
+    ptr::write_volatile((destino + 48) as *mut u64, meta.bloques);
+    ptr::write_volatile((destino + 64) as *mut u64, meta.acceso);
+    ptr::write_volatile(
+        (destino + 80) as *mut u64,
+        meta.nacimiento,
+    );
+    ptr::write_volatile((destino + 96) as *mut u64, meta.cambio);
+    ptr::write_volatile(
+        (destino + 112) as *mut u64,
+        meta.modificacion,
+    );
+    ptr::write_volatile(
+        (destino + 128) as *mut u32,
+        linux_dev_mayor(meta.rdev),
+    );
+    ptr::write_volatile(
+        (destino + 132) as *mut u32,
+        linux_dev_menor(meta.rdev),
+    );
+    ptr::write_volatile(
+        (destino + 136) as *mut u32,
+        linux_dev_mayor(meta.dev),
+    );
+    ptr::write_volatile(
+        (destino + 140) as *mut u32,
+        linux_dev_menor(meta.dev),
+    );
+    ptr::write_volatile((destino + 144) as *mut u64, 1);
+    0
+}
+
+unsafe fn linux_fstat(fd: u64, destino: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF manda primero
+    };
+    let meta = linux_metadatos_descripcion(slot, entrada & 0xff);
+    linux_escribir_stat(destino, &meta)
+}
+
+// Resuelve dirfd/ruta a metadatos o a su errno: solo el
+// descriptor con AT_EMPTY_PATH y la raiz declarada
+// existen todavia en el namespace Linux.
+unsafe fn linux_metadatos_ruta(
+    slot: usize,
+    dirfd: u64,
+    ruta: u64,
+    banderas: u64,
+) -> Result<MetadatosLinux, u64> {
+    let mut texto = [0u8; 512];
+    let mut longitud = 0usize;
+    let mut cerrada = false;
+    for i in 0..512u64 {
+        if !user_buffer_ok(ruta + i, 1) {
+            return Err((-14i64) as u64); // -EFAULT
+        }
+        let byte = ptr::read_volatile((ruta + i) as *const u8);
+        if byte == 0 {
+            cerrada = true;
+            break;
+        }
+        texto[i as usize] = byte;
+        longitud = i as usize + 1;
+    }
+    if !cerrada {
+        return Err((-36i64) as u64); // -ENAMETOOLONG declarado
+    }
+    let camino = &texto[..longitud];
+    if camino.is_empty() {
+        if banderas & 0x1000 == 0 {
+            return Err((-2i64) as u64); // -ENOENT sin EMPTY
+        }
+        return match fd_entry(slot, dirfd) {
+            Some(entrada) => Ok(linux_metadatos_descripcion(
+                slot,
+                entrada & 0xff,
+            )),
+            None => Err((-9i64) as u64), // -EBADF
+        };
+    }
+    if camino[0] == b'/' {
+        // Absoluta ignora dirfd, como Linux; solo la
+        // raiz declarada existe todavia.
+        if camino.iter().all(|&b| b == b'/') {
+            return Ok(linux_metadatos_raiz(slot));
+        }
+        return Err((-2i64) as u64); // -ENOENT declarado
+    }
+    if dirfd != (-100i64) as u64 {
+        // Relativa a un descriptor: ninguno de los
+        // nuestros es directorio todavia.
+        return match fd_entry(slot, dirfd) {
+            Some(_) => Err((-20i64) as u64), // -ENOTDIR
+            None => Err((-9i64) as u64),     // -EBADF
+        };
+    }
+    if camino == b"." || camino == b".." {
+        return Ok(linux_metadatos_raiz(slot));
+    }
+    Err((-2i64) as u64) // -ENOENT declarado
+}
+
+unsafe fn linux_newfstatat(
+    dirfd: u64,
+    ruta: u64,
+    destino: u64,
+    banderas: u64,
+) -> u64 {
+    if banderas & !(0x100 | 0x1000) != 0 {
+        return (-22i64) as u64; // -EINVAL: bandera mala
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    match linux_metadatos_ruta(
+        proc_slot(pid),
+        dirfd,
+        ruta,
+        banderas,
+    ) {
+        Ok(meta) => linux_escribir_stat(destino, &meta),
+        Err(errno) => errno,
+    }
+}
+
+unsafe fn linux_statx(
+    dirfd: u64,
+    ruta: u64,
+    banderas: u64,
+    mascara: u64,
+    destino: u64,
+) -> u64 {
+    if banderas & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0 {
+        return (-22i64) as u64; // -EINVAL: bandera mala
+    }
+    if mascara & !0x3fff != 0 {
+        return (-22i64) as u64; // -EINVAL declarado: mascara
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    match linux_metadatos_ruta(
+        proc_slot(pid),
+        dirfd,
+        ruta,
+        banderas,
+    ) {
+        Ok(meta) => linux_escribir_statx(destino, &meta),
+        Err(errno) => errno,
+    }
 }
 
 // ---------------- futex minimo estilo Linux (M-557) ----------------
@@ -9293,8 +9756,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 74,
-//     0x000C0050), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 75,
+//     0x000C0051), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -9326,8 +9789,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.74",
-        b"#74 ChaseOS ABI 0x000C0050",
+        b"12.75",
+        b"#75 ChaseOS ABI 0x000C0051",
         b"x86_64",
         b"(none)",
     ];
@@ -10056,6 +10519,24 @@ extern "C" fn chase_linux_syscall_handler(
             // (M-591).
             linux_ftruncate(arg1, arg2)
         }
+        5 => unsafe {
+            // fstat(fd, stat): metadatos reales de la
+            // descripcion, struct de 144 bytes (M-592).
+            linux_fstat(arg1, arg2)
+        },
+        262 => unsafe {
+            // newfstatat(dirfd, ruta, stat, banderas):
+            // AT_EMPTY_PATH sobre descriptores y raiz
+            // declarada; sin namespace de archivos
+            // todavia, el resto -ENOENT (M-592).
+            linux_newfstatat(arg1, arg2, arg3, arg4)
+        },
+        332 => unsafe {
+            // statx(dirfd, ruta, banderas, mascara,
+            // statx): struct de 256 bytes con btime y
+            // mnt_id declarados (M-592).
+            linux_statx(arg1, arg2, arg3, arg4, arg5)
+        },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
@@ -11368,7 +11849,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0050",
+    "cmp rax, 0x000c0051",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -20883,6 +21364,13 @@ unsafe fn report_loader() {
     // compartiendo posicion y contenido, capacidad e
     // instancias declaradas, y sale 112 por exit_group.
     let memfd_elf = loader_run(b"MEMFD.ELF");
+    // M-592: STAT.ELF (init-stat/stat.c, -pie)
+    // verifica metadatos desde anillo 3: fstat,
+    // newfstatat y statx sobre consola, tuberia,
+    // memfd, epoll, eventfd y timerfd, raiz/dot
+    // declarados, errores exactos sin parciales, y
+    // sale 113 por exit_group.
+    let stat_elf = loader_run(b"STAT.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -21213,6 +21701,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MEMFD_OK\n");
     } else {
         print("cargador: la verificacion memfd Linux no paso, sin OK\n");
+    }
+    // M-592: el marcador metadatos solo sale si
+    // STAT.ELF salio 113 (fstat/newfstatat/statx
+    // verificados en anillo 3 sobre consola,
+    // tuberia, memfd, epoll, eventfd y timerfd) y
+    // el nucleo sigue vivo en la version nueva.
+    if stat_elf == Ok(113) && alive_version == SYSCALL_VERSION {
+        print("cargador: metadatos Linux fstat/newfstatat/statx verificados, descriptores y raiz declarada sin namespace de archivos todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_STAT_OK\n");
+    } else {
+        print("cargador: la verificacion metadatos Linux no paso, sin OK\n");
     }
 }
 
