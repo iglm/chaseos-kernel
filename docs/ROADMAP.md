@@ -3016,6 +3016,72 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6ck. ✅ M-599 fsync/fdatasync/sync/syncfs estilo
+   Linux (2026-12-25): vigésima novena pieza de la
+   capa mínima Linux para el runtime Go, tras
+   fallocate de M-598: la familia de
+   sincronización a disco, fsync (74), fdatasync
+   (75), sync (162) y syncfs (306), verificada
+   contra la semántica del Linux real medida con
+   syscall cruda sobre memfd, tubería, eventfd,
+   epoll, timerfd y consola de caracteres. Sobre
+   el memfd, el único archivo regular todavía,
+   fsync y fdatasync devuelven 0 sin mover la
+   posición, sin tocar contenido ni tamaño y sin
+   actualizar ningún tiempo, porque el dato ya
+   vive en memoria y no hay disco detrás que
+   vaciar: no se finge una escritura a disco que
+   no existe. Sobre todo lo que no es archivo
+   regular (ambos extremos de tubería, eventfd,
+   epoll, timerfd y consola stdin, stdout y
+   stderr) dan -22 EINVAL como el Linux real.
+   syncfs devuelve 0 sobre cualquier descriptor
+   válido, también tubería, epoll, eventfd,
+   timerfd y consola, como el Linux real, porque
+   sincroniza el sistema de archivos entero del
+   descriptor y aquí no hay ninguno sucio que
+   vaciar; sync devuelve 0 siempre, sin
+   argumentos. Descriptor malo o ya cerrado da -9
+   EBADF en las tres llamadas con descriptor, y
+   los sellos del memfd, solos o combinados, no
+   frenan ninguna de las cuatro, como el Linux
+   real. SYNC.ELF (init-fsync/fsync.c, -pie, 14320
+   bytes, clusters 5500 a 5513, código 4504, datos
+   480, entrada 7014) verifica todo eso en anillo
+   3, códigos de fallo 448 a 457 y sale 119 por
+   exit_group, 162 llamadas, cs puerta 0x0043;
+   FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+   VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+   SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+   TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   118/117/116/115/114/113/112/111/110/109/108/
+   107/106/105/104/103/102/101/100/99/98/97/96/
+   95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_FSYNC_OK, versión
+   0x000C0057. Suite: 149 derivados, 148
+   exigibles, 1 exento ath9k, 1002 ticks/s.
+   Límites: sin namespace de archivos ni archivos
+   de disco todavía, la FAT del cargador no se
+   finge como ese namespace, así que no hay datos
+   sucios de disco que sincronizar ni errores de
+   E/S de disco que devolver; solo el memfd es
+   archivo regular y su contenido ya está en
+   memoria, sin mmap del memfd todavía; sin clone
+   ni hilos de verdad todavía; arena mmap acotada
+   tras la imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m599-fsync-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

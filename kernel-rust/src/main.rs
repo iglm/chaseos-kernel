@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0056 (etapa 12, revision 80:
-//     M-598 fallocate estilo Linux sobre el memfd,
+//   3 version: devuelve 0x000C0057 (etapa 12, revision 81:
+//     M-599 fsync/fdatasync/sync/syncfs estilo Linux,
+//     verificado contra el Linux real tras M-598
+//     fallocate estilo Linux sobre el memfd,
 //     verificado contra el Linux real tras M-596
 //     ftruncate estilo Linux sobre el memfd,
 //     completado y verificado contra el Linux real
@@ -3402,7 +3404,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0056;
+const SYSCALL_VERSION: u64 = 0x000C_0057;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9208,6 +9210,75 @@ fn linux_fallocate(
     0
 }
 
+// ---------------- fsync estilo Linux (M-599) ----------------
+// Vigesima novena pieza de la capa minima que el
+// runtime Go espera, tras fallocate de M-598: la
+// familia de sincronizacion a disco, fsync (74),
+// fdatasync (75), sync (162) y syncfs (306),
+// verificada contra la semantica del Linux real
+// medida con syscall cruda sobre memfd, tuberia,
+// eventfd, epoll, timerfd y consola de caracteres.
+// Sobre el memfd, el unico archivo regular todavia,
+// fsync y fdatasync devuelven 0 sin mover la
+// posicion, sin tocar contenido ni tamano y sin
+// actualizar ningun tiempo, porque el dato ya vive
+// en memoria y no hay disco detras que vaciar: no
+// se finge una escritura a disco que no existe.
+// Sobre todo lo que no es archivo regular (ambos
+// extremos de tuberia, eventfd, epoll, timerfd y
+// consola stdin, stdout y stderr) dan -22 EINVAL
+// como el Linux real. syncfs devuelve 0 sobre
+// cualquier descriptor valido, tambien tuberia,
+// epoll, eventfd, timerfd y consola, como el Linux
+// real, porque sincroniza el sistema de archivos
+// entero del descriptor y aqui no hay ninguno
+// sucio que vaciar; sync devuelve 0 siempre, sin
+// argumentos. Descriptor malo o ya cerrado da -9
+// EBADF en las tres llamadas con descriptor,
+// mandando sobre todo, y los sellos del memfd no
+// frenan ninguna de las cuatro, como el Linux
+// real. Limite honesto declarado: sin namespace de
+// archivos ni archivos de disco todavia, la FAT
+// del cargador no se finge como ese namespace, asi
+// que no hay datos sucios de disco que sincronizar
+// ni errores de E/S de disco que devolver; solo el
+// memfd es archivo regular y su contenido ya esta
+// en memoria, sin mmap del memfd todavia.
+fn linux_fsync(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    if fd_desc_memfd(entrada & 0xff).is_none() {
+        // Tuberia, consola, epoll, eventfd y timerfd:
+        // -EINVAL, como el Linux real.
+        return (-22i64) as u64;
+    }
+    // El memfd ya vive en memoria: nada que vaciar,
+    // sin mover posicion ni tiempos, como Linux.
+    0
+}
+
+fn linux_syncfs(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    if fd_entry(slot, fd).is_none() {
+        return (-9i64) as u64; // -EBADF: descriptor malo
+    }
+    // Todo descriptor valido sincroniza su sistema de
+    // archivos entero, y aqui no hay ninguno sucio
+    // que vaciar: 0 como el Linux real.
+    0
+}
+
 // ---------------- metadatos estilo Linux (M-592) ----------------
 // Vigesima tercera pieza de la capa minima que el
 // runtime Go espera, tras la pila de M-548, la entrada
@@ -10514,8 +10585,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 80,
-//     0x000C0056), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 81,
+//     0x000C0057), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10547,8 +10618,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.80",
-        b"#80 ChaseOS ABI 0x000C0056",
+        b"12.81",
+        b"#81 ChaseOS ABI 0x000C0057",
         b"x86_64",
         b"(none)",
     ];
@@ -11285,6 +11356,23 @@ extern "C" fn chase_linux_syscall_handler(
             // resto de modos -EOPNOTSUPP como el memfd
             // del Linux real, sellos mediante (M-598).
             linux_fallocate(arg1, arg2, arg3, arg4)
+        }
+        74 | 75 => {
+            // fsync(fd) y fdatasync(fd): 0 sobre el
+            // memfd, -EINVAL sobre lo que no es
+            // archivo regular, -EBADF si el descriptor
+            // es malo, como el Linux real (M-599).
+            linux_fsync(arg1)
+        }
+        306 => {
+            // syncfs(fd): 0 sobre cualquier descriptor
+            // valido, -EBADF si es malo (M-599).
+            linux_syncfs(arg1)
+        }
+        162 => {
+            // sync(): sincroniza todo y devuelve 0
+            // siempre, sin argumentos (M-599).
+            0
         }
         5 => unsafe {
             // fstat(fd, stat): metadatos reales de la
@@ -12656,7 +12744,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0056",
+    "cmp rax, 0x000c0057",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22229,6 +22317,16 @@ unsafe fn report_loader() {
     // -EFBIG asignando y punchar mas alla permitido, y
     // tiempos, y sale 118 por exit_group.
     let falloc_elf = loader_run(b"FALLOC.ELF");
+    // M-599: SYNC.ELF (init-fsync/fsync.c, -pie)
+    // verifica fsync/fdatasync/sync/syncfs desde
+    // anillo 3: 0 sobre el memfd sin mover posicion
+    // ni tiempos, -EINVAL sobre tuberia, epoll,
+    // eventfd, timerfd y consola en fsync y
+    // fdatasync, syncfs 0 sobre todo descriptor
+    // valido, sync 0 siempre, descriptor malo o
+    // cerrado -EBADF y sellos sin frenar, y sale 119
+    // por exit_group.
+    let sync_elf = loader_run(b"SYNC.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22625,6 +22723,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_FALLOCATE_OK\n");
     } else {
         print("cargador: la verificacion fallocate Linux no paso, sin OK\n");
+    }
+    // M-599: el marcador fsync solo sale si SYNC.ELF
+    // salio 119 (fsync/fdatasync/sync/syncfs
+    // verificados en anillo 3) y el nucleo sigue vivo
+    // en la version nueva.
+    if sync_elf == Ok(119) && alive_version == SYSCALL_VERSION {
+        print("cargador: fsync Linux fsync/fdatasync/sync/syncfs verificados, sincronizar el memfd no mueve posicion ni tiempos y lo no regular da EINVAL\n");
+        serial_write("CHASEOS_RUST_LINUX_FSYNC_OK\n");
+    } else {
+        print("cargador: la verificacion fsync Linux no paso, sin OK\n");
     }
 }
 

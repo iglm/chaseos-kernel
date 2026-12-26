@@ -4439,3 +4439,69 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m598-fallocate-2026-12-25.log`.
+
+- **fsync/fdatasync/sync/syncfs estilo Linux**
+  (M-599, marcador `CHASEOS_RUST_LINUX_FSYNC_OK`,
+  versión de la ventanilla `0x000C0057`): vigésima
+  novena pieza de la capa mínima de llamadas Linux
+  que el runtime Go espera, tras fallocate de
+  M-598. Es la familia de sincronización a disco:
+  `fsync` (74), `fdatasync` (75), `sync` (162) y
+  `syncfs` (306), verificada contra la semántica
+  del Linux real medida con syscall cruda sobre
+  memfd, tubería, eventfd, epoll, timerfd y
+  consola de caracteres. Sobre el memfd, el único
+  archivo regular todavía, fsync y fdatasync
+  devuelven 0 sin mover la posición, sin tocar
+  contenido ni tamaño y sin actualizar ningún
+  tiempo (acceso, modificación y cambio quedan
+  como estaban, también durmiendo 1,1 s entre
+  medias por la resolución RTC declarada de 1 s),
+  porque el dato ya vive en memoria y no hay disco
+  detrás que vaciar: no se finge una escritura a
+  disco que no existe. Sobre todo lo que no es
+  archivo regular (ambos extremos de tubería,
+  eventfd, epoll, timerfd y consola stdin, stdout
+  y stderr) fsync y fdatasync dan -22 EINVAL como
+  el Linux real. `syncfs` devuelve 0 sobre
+  cualquier descriptor válido, también tubería,
+  epoll, eventfd, timerfd y consola, como el
+  Linux real, porque sincroniza el sistema de
+  archivos entero del descriptor y aquí no hay
+  ninguno sucio que vaciar; `sync` devuelve 0
+  siempre, sin argumentos. Descriptor malo o ya
+  cerrado da -9 EBADF en las tres llamadas con
+  descriptor, mandando sobre todo, y los sellos
+  del memfd (WRITE, FUTURE_WRITE, GROW, SHRINK y
+  SEAL, solos o combinados) no frenan ninguna de
+  las cuatro, como el Linux real. La prueba es
+  `init-fsync/fsync.c` compilado en cada corrida
+  con `cc -nostdlib -pie --hash-style=sysv`:
+  `SYNC.ELF` de 14320 bytes, clusters 5500 a
+  5513, código 4504, datos 480, entrada 7014;
+  desde anillo 3 verifica todo lo anterior y sale
+  119 por `exit_group` con 162 llamadas y cs
+  puerta `0x0043`, con códigos de fallo distintos
+  448 a 457, y con FALLOC/FTRUNC/PREADV2/PREADV/
+  PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
+  AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 118/117/116/
+  115/114/113/112/111/110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite: 149
+  marcadores derivados, 148 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  1002 ticks/s. Límites honestos: sin namespace
+  de archivos ni archivos de disco todavía, la
+  FAT del cargador no se finge como ese namespace,
+  así que no hay datos sucios de disco que
+  sincronizar ni errores de E/S de disco que
+  devolver; solo el memfd es archivo regular y su
+  contenido ya está en memoria, sin `mmap` del
+  memfd todavía; la arena `mmap` sigue acotada
+  tras la imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de verdad y
+  una arena mayor; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m599-fsync-2026-12-25.log`.
