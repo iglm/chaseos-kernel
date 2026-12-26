@@ -4762,3 +4762,102 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    ~/workspace/.qemu-root-m608
    cuando el sistema vuelva a tener
    QEMU instalado.
+6dp. ✅ M-663 creación de directorio de
+   la raíz estilo Linux (mkdir 83 y
+   mkdirat 258 sobre la única raíz
+   "/" declarada sin namespace
+   todavía; todo lo que resuelve a
+   la raíz ya existe y da -17
+   EEXIST y no hay directorio nuevo
+   que crear sin fingir, medido con
+   syscall cruda en el Linux real
+   sobre directorio temporal propio
+   uid 0: mkdir de existente -17
+   EEXIST por "/", ".", "..", "//",
+   "/./", "/../", "./", "../" y
+   barra final, también sobre
+   archivo regular y enlace a
+   directorio, modo ignorado si ya
+   existe 0, 0777, 0107777, -1 y
+   enorme todos -17; directorio
+   nuevo real sí se crea con modo
+   & ~umask, 0777 con umask 022
+   queda 0755, con umask 077 queda
+   0700, modo 0 queda 0, -1 y
+   0107777 quedan 01755 sticky
+   guardado y setuid/setgid
+   quitados, aquí sin namespace sin
+   éxito declarado; vacía/ausente
+   -2 ENOENT, nula/mala -14 EFAULT,
+   componente mayor de 255 -36
+   ENAMETOOLONG, 255 exactos sí se
+   crea en el real, archivo como
+   componente -20 ENOTDIR, archivo
+   con barra final -17, aquí
+   ausente sigue -2 declarado,
+   extra ignorados; mkdirat dirfd
+   malo relativo -9 EBADF también
+   con componente largo manda sobre
+   -36, pero vacía -2 antes,
+   absoluto ignora dirfd, nula/mala
+   -14 antes, consola relativa -20
+   ENOTDIR, dirfd directorio y
+   O_PATH valen, dirfd truncado a
+   int; CREAR.ELF de 13984 bytes,
+   clusters 8334 a 8347) verifica
+   todo eso en anillo 3 corriendo
+   el último sin mover estado,
+   códigos de fallo 704 a 710 y
+   sale 150 por exit_group; BORRAR/
+   TRUNCAR/TIEMPOS/CHOWN/CHMOD/
+   ENLACE/STATFS/ACCESO/LISTA/
+   ABRIR/CHDIR/CWD/TIEMPO/RESID/
+   GRUPOS/HORA/DORMIR/RESOL/PADRE/
+   UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+   RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+   ACONSE/SYNC/FALLOC/FTRUNC/
+   PREADV2/PREADV/PREAD/STAT/MEMFD/
+   VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/
+   MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 149/148/
+   147/146/145/144/143/142/141/140/
+   139/138/137/136/135/134/133/132/
+   131/130/129/128/127/126/125/124/
+   123/122/121/120/119/118/117/116/
+   115/114/113/112/111/110/109/108/
+   107/106/105/104/103/102/101/100/
+   99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador
+   CHASEOS_RUST_LINUX_MKDIR_OK,
+   versión 0x000C007C. Suite: 180
+   derivados, 179 exigibles, 1
+   exento ath9k, 1001 ticks/s.
+   Límites: solo la raíz resuelve y
+   ya existe, así que la creación
+   nunca tiene éxito por ruta
+   todavía, sin persistencia, arena
+   mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin
+   WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m663-crear-2026-12-26.log.
+   Siguiente paso: clone/hilos de
+   verdad o agrandar la ventana/
+   arena para la imagen Go completa,
+   una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda
+   anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso
+   de regresión QEMU desde M-570
+   pese a que la regresión local
+   pasa completa, cuando se pueda
+   leer el artefacto de registro de
+   la corrida, podar la cola viva,
+   que sigue por encima del umbral
+   de 50 completadas, y retirar
+   ~/workspace/.qemu-root-m608
+   cuando el sistema vuelva a tener
+   QEMU instalado.

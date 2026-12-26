@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007B (etapa 12, revision 111:
+//   3 version: devuelve 0x000C007C (etapa 12, revision 112:
 //     M-659 truncate estilo Linux por ruta,
 //     verificado contra el Linux real tras M-653
 //     utimes/futimesat/utimensat estilo Linux,
@@ -3433,7 +3433,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007B;
+const SYSCALL_VERSION: u64 = 0x000C_007C;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9018,6 +9018,89 @@ unsafe fn linux_unlinkat(dirfd: u64, ruta: u64, banderas: u64) -> u64 {
     linux_borrar_resuelta(ruta, banderas & 0x200 != 0)
 }
 
+// ---------------- crear directorio raiz (M-663) ----------------
+// Sexagesima pieza de la capa minima de
+// llamadas Linux, tras el borrado de
+// M-662: mkdir (83) y mkdirat (258)
+// sobre la unica raiz "/" declarada, sin
+// namespace montado todavia: todo lo que
+// resuelve a la raiz ya existe y da -17
+// EEXIST, y no hay directorio nuevo que
+// crear sin fingir. Medido con syscall
+// cruda en el Linux real sobre directorio
+// temporal propio (uid 0): mkdir de
+// existente da -17 EEXIST por "/", ".",
+// "..", "//", "/./", "/../", "./", "../"
+// y barra final, tambien sobre archivo
+// regular y enlace a directorio, y el
+// modo se ignora si ya existe (0, 0777,
+// 0107777, -1 y enorme dan todos -17);
+// directorio nuevo real si se crea con
+// modo & ~umask (0777 con umask 022
+// queda 0755, con umask 077 queda 0700,
+// modo 0 queda 0, -1 y 0107777 quedan
+// 01755 con umask 022: el sticky se
+// guarda y setuid/setgid se quitan),
+// aqui sin namespace no hay exito que
+// fingir, declarado; vacia o ausente -2
+// ENOENT, nula o mala -14 EFAULT,
+// componente de mas de 255 -36
+// ENAMETOOLONG (255 exactos si se crea
+// en el real), archivo como componente
+// -20 ENOTDIR y archivo con barra final
+// -17 (aqui lo ausente sigue -2
+// declarado) y argumentos extra
+// ignorados. mkdirat: dirfd malo
+// relativo -9 EBADF (tambien con
+// componente largo: el dirfd manda
+// sobre el -36), pero vacia -2 antes
+// que el dirfd, absoluto ignora el
+// dirfd, nula o mala -14 antes, consola
+// relativa -20 ENOTDIR, dirfd de
+// directorio y O_PATH valen y el dirfd
+// se trunca a int. Limites honestos:
+// solo la raiz resuelve y ya existe, sin
+// persistencia entre arranques; sin WiFi
+// real todavia.
+unsafe fn linux_mkdir(ruta: u64, _modo: u64) -> u64 {
+    // El modo se ignora: lo que resuelve
+    // ya existe y lo que no, no se crea
+    // sin namespace, como el medido.
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-17i64) as u64 // -EEXIST: la raiz ya existe
+}
+
+unsafe fn linux_mkdirat(dirfd: u64, ruta: u64, _modo: u64) -> u64 {
+    // Primer byte: malo -EFAULT manda; vacia
+    // -ENOENT antes que el dirfd y absoluto
+    // lo ignora, como el Linux medido.
+    if !user_buffer_ok(ruta, 1) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        return (-2i64) as u64; // -ENOENT: cadena vacia
+    }
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if primero != b'/' && dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() => {}
+            Some(_) => return (-20i64) as u64, // -ENOTDIR
+            None => return (-9i64) as u64,     // -EBADF
+        }
+    }
+    linux_mkdir(ruta, _modo)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14202,7 +14285,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 111, 0x000C007B), machine
+//     (etapa 12, revision 112, 0x000C007C), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14265,8 +14348,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.111"),
-        (3, b"#111 ChaseOS ABI 0x000C007B"),
+        (2, b"12.112"),
+        (3, b"#112 ChaseOS ABI 0x000C007C"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15602,6 +15685,17 @@ extern "C" fn chase_linux_syscall_handler(
             // (M-662).
             linux_unlinkat(arg1, arg2, arg3)
         },
+        83 => unsafe {
+            // mkdir(ruta, modo): la raiz
+            // declarada ya existe, -EEXIST
+            // y el modo se ignora (M-663).
+            linux_mkdir(arg1, arg2)
+        },
+        258 => unsafe {
+            // mkdirat(dirfd, ruta, modo):
+            // raiz declarada (M-663).
+            linux_mkdirat(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -16808,7 +16902,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007b",
+    "cmp rax, 0x000c007c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26632,6 +26726,15 @@ unsafe fn report_loader() {
     // 149. Corre el ultimo, tras
     // TRUNCAR.ELF, y no mueve estado.
     let borrar_elf = loader_run(b"BORRAR.ELF");
+    // M-663: CREAR.ELF (init-directorio/
+    // crear.c, -pie) verifica mkdir y
+    // mkdirat desde anillo 3: la raiz
+    // declarada ya existe y da -EEXIST
+    // con el modo que sea, errores
+    // medidos y salida 150. Corre el
+    // ultimo, tras BORRAR.ELF, y no
+    // mueve estado.
+    let crear_elf = loader_run(b"CREAR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27329,6 +27432,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_UNLINK_OK\n");
     } else {
         print("cargador: la verificacion borrado raiz Linux no paso, sin OK\n");
+    }
+    // M-663: el marcador crear directorio
+    // raiz solo sale si CREAR.ELF salio
+    // 150 y el nucleo sigue vivo en la
+    // version nueva.
+    if crear_elf == Ok(150) && alive_version == SYSCALL_VERSION {
+        print("cargador: creacion directorio raiz Linux verificado, mkdir/mkdirat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_MKDIR_OK\n");
+    } else {
+        print("cargador: la verificacion creacion directorio raiz Linux no paso, sin OK\n");
     }
 }
 

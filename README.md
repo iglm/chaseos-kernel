@@ -6370,3 +6370,76 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m662-borrar-2026-12-26.log`.
+- **creación de directorio de la raíz estilo Linux**
+  (M-663, marcador `CHASEOS_RUST_LINUX_MKDIR_OK`,
+  versión de la ventanilla `0x000C007C`):
+  sexagésima pieza de la capa mínima de
+  llamadas Linux, tras el borrado de M-662.
+  `mkdir` (83) y `mkdirat` (258) sobre la
+  única raíz `/` declarada, sin namespace de
+  archivos montado todavía: todo lo que
+  resuelve a la raíz ya existe y da -17
+  EEXIST, y no hay directorio nuevo que
+  crear sin fingir. Medido con syscall cruda
+  en el Linux real sobre directorio temporal
+  propio (uid 0): `mkdir` de existente da
+  -17 EEXIST por `/`, `.`, `..`, `//`,
+  `/./`, `/../`, `./`, `../` y barra final,
+  también sobre archivo regular y enlace a
+  directorio, y el modo se ignora si ya
+  existe (0, 0777, 0107777, -1 y enorme dan
+  todos -17); directorio nuevo real sí se
+  crea con modo & ~umask (0777 con umask 022
+  queda 0755, con umask 077 queda 0700, modo
+  0 queda 0, -1 y 0107777 quedan 01755 con
+  umask 022: el sticky se guarda y
+  setuid/setgid se quitan), aquí sin
+  namespace no hay éxito que fingir,
+  declarado; vacía o ausente -2 ENOENT, nula
+  o mala -14 EFAULT, componente de más de
+  255 -36 ENAMETOOLONG (255 exactos sí se
+  crea en el real), archivo como componente
+  -20 ENOTDIR y archivo con barra final -17
+  (aquí lo ausente sigue -2 declarado) y
+  argumentos extra ignorados. `mkdirat`:
+  dirfd malo relativo -9 EBADF (también con
+  componente largo: el dirfd manda sobre el
+  -36), pero vacía -2 antes que el dirfd,
+  absoluto ignora el dirfd, nula o mala -14
+  antes, consola relativa -20 ENOTDIR,
+  dirfd de directorio y O_PATH valen y el
+  dirfd se trunca a int. La prueba es
+  `init-directorio/crear.c`: `CREAR.ELF` de
+  13984 bytes, clusters 8334 a 8347; corre
+  el último, desde anillo 3 verifica todo
+  eso sin mover estado y sale 150 por
+  `exit_group`, códigos de fallo 704 a 710,
+  con BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/
+  ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/
+  CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/
+  PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/
+  MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/
+  FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/
+  TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+  SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+  MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 149/148/147/146/145/144/
+  143/142/141/140/139/138/137/136/135/134/
+  133/132/131/130/129/128/127/126/125/124/
+  123/122/121/120/119/118/117/116/115/114/
+  113/112/111/110/109/108/107/106/105/104/
+  103/102/101/100/99/98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite:
+  180 marcadores derivados, 179 exigibles en
+  QEMU y 1 exento ath9k de hardware real,
+  medición 1001 ticks/s. Límites honestos:
+  solo la raíz resuelve y ya existe, así que
+  la creación nunca tiene éxito por ruta
+  todavía, sin persistencia entre arranques,
+  la arena sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque
+  le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable).
+  Evidencia
+  `evidencia/prueba-qemu-m663-crear-2026-12-26.log`.
