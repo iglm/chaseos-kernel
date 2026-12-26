@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0055 (etapa 12, revision 79:
-//     M-596 ftruncate estilo Linux sobre el memfd,
+//   3 version: devuelve 0x000C0056 (etapa 12, revision 80:
+//     M-598 fallocate estilo Linux sobre el memfd,
+//     verificado contra el Linux real tras M-596
+//     ftruncate estilo Linux sobre el memfd,
 //     completado y verificado contra el Linux real
 //     tras M-595 preadv2/pwritev2 estilo Linux sobre el
 //     memfd con offset -1 usando y avanzando la
@@ -3400,7 +3402,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0055;
+const SYSCALL_VERSION: u64 = 0x000C_0056;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9050,6 +9052,162 @@ fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
     0
 }
 
+// ---------------- fallocate estilo Linux (M-598) ----------------
+// Vigesima octava pieza de la capa minima que el
+// runtime Go espera, tras ftruncate de M-596:
+// fallocate (285) sobre el memfd de M-591, verificado
+// contra la semantica del Linux real medida con
+// syscall cruda sobre memfd, tuberia, eventfd, epoll,
+// timerfd y consola de caracteres. Solo tres modos
+// tienen exito sobre un memfd, como en el Linux real
+// (su shmem no ofrece los demas): modo 0 asigna y
+// crece el tamano si desplazamiento+longitud pasa el
+// fin, sin encoger jamas y con el hueco en cero;
+// FALLOC_FL_KEEP_SIZE (0x01) asigna sin cambiar el
+// tamano; FALLOC_FL_PUNCH_HOLE|KEEP_SIZE (0x03) pone
+// en cero el rango que cae dentro del archivo sin
+// cambiar el tamano, tambien si el rango pasa el fin
+// o nace mas alla de el. La posicion no se mueve
+// jamas y el contenido fuera del rango queda intacto.
+// ZERO_RANGE (0x10, con o sin KEEP_SIZE),
+// COLLAPSE_RANGE (0x08), INSERT_RANGE (0x20),
+// UNSHARE_RANGE (0x40, con o sin KEEP_SIZE) y
+// WRITE_ZEROES (0x80) son modos validos en general
+// pero el memfd del Linux real los rechaza con -95
+// EOPNOTSUPP, y aqui igual, sin fingirlos aunque el
+// bufer en memoria podria desplazar bytes: la pieza
+// calca el memfd real, no un archivo de disco.
+// Orden de validacion como el Linux real verificado:
+// fd malo -9 EBADF mandando sobre todo; despues
+// desplazamiento negativo o longitud cero o negativa
+// -22 EINVAL; despues modo invalido en general -95
+// EOPNOTSUPP (PUNCH_HOLE sin KEEP_SIZE, COLLAPSE o
+// INSERT combinados con cualquier otro bit, UNSHARE
+// con bits que no sean KEEP_SIZE, NO_HIDE_STALE
+// 0x04 en cualquier combinacion, WRITE_ZEROES
+// combinado y bits desconocidos, medido modo por
+// modo de 0 a 255); despues lo abierto solo para
+// lectura (stdin, extremo de lectura de tuberia) -9
+// EBADF; despues la tuberia de escritura -29 ESPIPE
+// y el resto que no es archivo regular (consola de
+// salida, epoll, eventfd, timerfd) -19 ENODEV;
+// despues desplazamiento+longitud pasando el maximo
+// de archivo con signo -27 EFBIG, mandando incluso
+// sobre los modos que el memfd no ofrece y sobre los
+// sellos; y ya sobre el memfd, los modos no ofrecidos
+// -95 antes que los sellos. Sellos como el Linux
+// real: F_SEAL_WRITE y F_SEAL_FUTURE_WRITE frenan
+// PUNCH_HOLE con -1 EPERM pero dejan asignar y crecer
+// en modo 0 y KEEP_SIZE; F_SEAL_GROW frena con -1
+// todo asignar cuyo fin pase el tamano, tambien con
+// KEEP_SIZE mas alla del fin, dejando el fin justo en
+// el tamano y PUNCH_HOLE; F_SEAL_SHRINK y F_SEAL_SEAL
+// no frenan ningun modo. Los sellos mandan antes que
+// la capacidad. Todo exito actualiza modificacion y
+// cambio, tambien asignar dentro del tamano y punchar
+// mas alla del fin, sin tocar el acceso; los errores
+// no mueven tiempos. Limite honesto declarado:
+// capacidad fija de 4096 bytes, asignar en modo 0 o
+// KEEP_SIZE con el fin pasando la capacidad da -27
+// EFBIG sin cambiar nada (el Linux real asigna
+// paginas de verdad hasta rangos enormes; aqui no se
+// finge), mientras PUNCH_HOLE si puede punchar mas
+// alla de la capacidad porque no necesita guardar
+// nada, como en el Linux real. Sin extents todavia:
+// los bloques de fstat siguen el modelo de pagina por
+// longitud de M-592 y fallocate no los mueve, sin
+// fingir asignacion por extents; solo el memfd es
+// archivo regular sin namespace de archivos todavia.
+fn linux_fallocate(
+    fd: u64,
+    modo: u64,
+    desplazamiento: u64,
+    longitud: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    if (desplazamiento as i64) < 0 || (longitud as i64) <= 0 {
+        return (-22i64) as u64; // -EINVAL: rango invalido
+    }
+    // Modos validos en general, medidos de 0 a 255
+    // contra el Linux real: el resto -EOPNOTSUPP.
+    if !matches!(
+        modo,
+        0 | 0x01 | 0x03 | 0x08 | 0x10 | 0x11 | 0x20 | 0x40
+            | 0x41 | 0x80
+    ) {
+        return (-95i64) as u64; // -EOPNOTSUPP: modo invalido
+    }
+    let descripcion = entrada & 0xff;
+    if fd_desc_lectura(descripcion) {
+        // stdin y extremo de lectura: -EBADF, como Linux.
+        return (-9i64) as u64;
+    }
+    if fd_desc_tuberia(descripcion).is_some() {
+        return (-29i64) as u64; // -ESPIPE: tuberia
+    }
+    let instancia = match fd_desc_memfd(descripcion) {
+        Some(v) => v,
+        // Consola, epoll, eventfd y timerfd: -ENODEV.
+        None => return (-19i64) as u64,
+    };
+    let fin = desplazamiento + longitud;
+    if fin > i64::MAX as u64 {
+        return (-27i64) as u64; // -EFBIG: fin desbordado
+    }
+    if !matches!(modo, 0 | 0x01 | 0x03) {
+        // ZERO/COLLAPSE/INSERT/UNSHARE/WRITE_ZEROES: el
+        // memfd real no los ofrece, -EOPNOTSUPP declarado.
+        return (-95i64) as u64;
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if modo == 0x03 && sellos & 0x18 != 0 {
+        // F_SEAL_WRITE/FUTURE_WRITE frenan punchar.
+        return (-1i64) as u64; // -EPERM
+    }
+    if modo != 0x03 && fin > len && sellos & 0x4 != 0 {
+        return (-1i64) as u64; // -EPERM: F_SEAL_GROW
+    }
+    if modo != 0x03 && fin > MEMFD_CAP as u64 {
+        return (-27i64) as u64; // -EFBIG: capacidad declarada
+    }
+    if modo == 0x03 {
+        // Punchar: ceros en lo que cae dentro del
+        // archivo, tamano intacto, como Linux.
+        let desde = desplazamiento.min(len);
+        let hasta = fin.min(len);
+        for i in desde..hasta {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+    } else if modo == 0 && fin > len {
+        // Crecer asignando: el hueco nace en cero y el
+        // tamano llega al fin del rango, como Linux.
+        for i in len..fin {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+        PROC_MEMFD_LEN[slot][instancia]
+            .store(fin, Ordering::Relaxed);
+    }
+    // M-592: fallocate actualiza modificacion y cambio.
+    let ahora = unsafe { linux_reloj_real_segundos() };
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    0
+}
+
 // ---------------- metadatos estilo Linux (M-592) ----------------
 // Vigesima tercera pieza de la capa minima que el
 // runtime Go espera, tras la pila de M-548, la entrada
@@ -10356,8 +10514,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 79,
-//     0x000C0055), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 80,
+//     0x000C0056), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10389,8 +10547,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.79",
-        b"#79 ChaseOS ABI 0x000C0055",
+        b"12.80",
+        b"#80 ChaseOS ABI 0x000C0056",
         b"x86_64",
         b"(none)",
     ];
@@ -11119,6 +11277,14 @@ extern "C" fn chase_linux_syscall_handler(
             // (M-591, completado y verificado contra
             // el Linux real en M-596).
             linux_ftruncate(arg1, arg2)
+        }
+        285 => {
+            // fallocate(fd, modo, desplazamiento,
+            // longitud): modo 0 y KEEP_SIZE asignan,
+            // PUNCH_HOLE|KEEP_SIZE puncha en cero, el
+            // resto de modos -EOPNOTSUPP como el memfd
+            // del Linux real, sellos mediante (M-598).
+            linux_fallocate(arg1, arg2, arg3, arg4)
         }
         5 => unsafe {
             // fstat(fd, stat): metadatos reales de la
@@ -12490,7 +12656,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0055",
+    "cmp rax, 0x000c0056",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22050,6 +22216,19 @@ unsafe fn report_loader() {
     // declarada 4096 con -EFBIG y tiempos, y sale 117
     // por exit_group.
     let ftrunc_elf = loader_run(b"FTRUNC.ELF");
+    // M-598: FALLOC.ELF (init-fallocate/fallocate.c,
+    // -pie) verifica fallocate desde anillo 3 sobre el
+    // memfd: modo 0 que crece sin encoger, KEEP_SIZE sin
+    // cambiar el tamano, PUNCH_HOLE|KEEP_SIZE en cero,
+    // ZERO/COLLAPSE/INSERT/UNSHARE/WRITE_ZEROES
+    // -EOPNOTSUPP como el memfd real, orden de
+    // validacion exacto, no regulares -EBADF/-ESPIPE/
+    // -ENODEV segun el caso, sellos WRITE/FUTURE_WRITE
+    // frenando punchar y GROW frenando asignar mas
+    // alla del fin, capacidad declarada 4096 con
+    // -EFBIG asignando y punchar mas alla permitido, y
+    // tiempos, y sale 118 por exit_group.
+    let falloc_elf = loader_run(b"FALLOC.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22435,6 +22614,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_FTRUNCATE_OK\n");
     } else {
         print("cargador: la verificacion ftruncate Linux no paso, sin OK\n");
+    }
+    // M-598: el marcador fallocate solo sale si
+    // FALLOC.ELF salio 118 (fallocate verificado en
+    // anillo 3 sobre el memfd con modos, sellos,
+    // capacidad declarada y tiempos) y el nucleo sigue
+    // vivo en la version nueva.
+    if falloc_elf == Ok(118) && alive_version == SYSCALL_VERSION {
+        print("cargador: fallocate Linux fallocate verificado, asignar crece o guarda el tamano y punchar pone ceros sin mover la posicion sobre memfd\n");
+        serial_write("CHASEOS_RUST_LINUX_FALLOCATE_OK\n");
+    } else {
+        print("cargador: la verificacion fallocate Linux no paso, sin OK\n");
     }
 }
 

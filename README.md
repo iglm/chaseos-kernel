@@ -4351,3 +4351,91 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m596-ftruncate-2026-12-25.log`.
+
+- **fallocate estilo Linux** (M-598, marcador
+  `CHASEOS_RUST_LINUX_FALLOCATE_OK`, versión de la
+  ventanilla `0x000C0056`): vigésima octava pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras ftruncate de M-596. Es `fallocate`
+  (285) sobre el memfd de M-591, verificado contra
+  la semántica del Linux real medida con syscall
+  cruda sobre memfd, tubería, eventfd, epoll,
+  timerfd y consola de caracteres. Solo tres modos
+  tienen éxito sobre un memfd, como en el Linux
+  real, cuyo shmem no ofrece los demás: modo 0
+  asigna y crece el tamaño si el fin del rango pasa
+  el fin del archivo, sin encoger jamás y con el
+  hueco en cero; `FALLOC_FL_KEEP_SIZE` (0x01) asigna
+  sin cambiar el tamaño;
+  `FALLOC_FL_PUNCH_HOLE|KEEP_SIZE` (0x03) pone en
+  cero el rango dentro del archivo sin cambiar el
+  tamaño, también pasando el fin o naciendo más
+  allá de él. La posición no se mueve jamás y el
+  contenido fuera del rango queda intacto.
+  `ZERO_RANGE` (0x10 con o sin `KEEP_SIZE`),
+  `COLLAPSE_RANGE` (0x08), `INSERT_RANGE` (0x20),
+  `UNSHARE_RANGE` (0x40 con o sin `KEEP_SIZE`) y
+  `WRITE_ZEROES` (0x80) dan -95 EOPNOTSUPP como el
+  memfd real, sin fingirlos aunque el búfer en
+  memoria podría desplazar bytes. Orden de
+  validación como el Linux real: fd malo -9 EBADF
+  mandando sobre todo, desplazamiento negativo o
+  longitud cero o negativa -22 EINVAL, modo
+  inválido en general -95 (PUNCH_HOLE sin
+  KEEP_SIZE, COLLAPSE o INSERT combinados, UNSHARE
+  con bits que no sean KEEP_SIZE, NO_HIDE_STALE
+  0x04 en cualquier combinación, WRITE_ZEROES
+  combinado y bits desconocidos, medido modo por
+  modo de 0 a 255), lo abierto solo para lectura
+  (stdin, extremo de lectura de tubería) -9 EBADF,
+  tubería de escritura -29 ESPIPE, y consola de
+  salida, epoll, eventfd y timerfd -19 ENODEV; el
+  fin del rango pasando el máximo con signo da -27
+  EFBIG mandando incluso sobre los modos no
+  ofrecidos y sobre los sellos. Sellos como el
+  Linux real: `F_SEAL_WRITE` y
+  `F_SEAL_FUTURE_WRITE` frenan PUNCH_HOLE con -1
+  EPERM pero dejan asignar y crecer,
+  `F_SEAL_GROW` frena con -1 asignar con el fin
+  pasando el tamaño también con KEEP_SIZE, dejando
+  el fin justo en el tamaño y PUNCH_HOLE, y
+  `F_SEAL_SHRINK` y `F_SEAL_SEAL` no frenan ningún
+  modo; los sellos mandan antes que la capacidad.
+  Tiempos como el Linux real: todo éxito actualiza
+  modificación y cambio sin tocar el acceso, y los
+  errores no mueven ningún tiempo. La prueba es
+  `init-fallocate/fallocate.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `FALLOC.ELF` de 18360 bytes, clusters 5400 a
+  5417, código 6648, datos 480,
+  entrada 9154; desde anillo 3 verifica todo
+  lo anterior y sale 118 por `exit_group` con
+  209 llamadas y cs puerta `0x0043`, con
+  códigos de fallo distintos 438 a 447, y con
+  FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+  SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+  AUXV/INITELF/INITPIE/GOPIE intactos saliendo 117/
+  116/115/114/113/112/111/110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/91/
+  85/86/90 en la misma corrida. Suite: 148
+  marcadores derivados, 147 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  1005 ticks/s. Límites honestos: capacidad fija
+  declarada de 4096 bytes, asignar en modo 0 o
+  KEEP_SIZE pasando la capacidad da -27 EFBIG sin
+  cambiar nada (el Linux real asigna páginas de
+  verdad hasta rangos enormes; aquí no se finge),
+  mientras punchar más allá de la capacidad sí vale
+  porque no hay que guardar nada; sin extents
+  todavía, los bloques de fstat siguen el modelo de
+  página por longitud y fallocate no los mueve;
+  solo el memfd es archivo regular porque todavía
+  no hay namespace de archivos ni archivos de
+  disco, sin `mmap` del memfd todavía; la arena
+  `mmap` sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m598-fallocate-2026-12-25.log`.
