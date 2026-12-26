@@ -4367,3 +4367,66 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dk. ✅ M-646 permisos de la raíz estilo
+   Linux (chmod 90, fchmod 91 y fchmodat 268
+   sobre la única raíz "/" declarada sin
+   namespace todavía, el modo vive en estado
+   del kernel nace 0755 y stat lo describe
+   040000|modo y access da 0 incluso con
+   0000 como el Linux medido con uid 0 sin
+   usuarios todavía; medido con syscall cruda
+   en el Linux real sobre directorio temporal
+   propio: modo truncado a mode_t de 32 bits
+   y enmascarado a 07777 sin error jamás
+   010000 da 0000 -1 da 07777 tipo incluido
+   descartado setuid/setgid/sticky guardados,
+   vacía/ausente -2, nula/mala -14, fchmod
+   directorio y consola guardan modo
+   malo/O_PATH -9 fd truncado a int otro
+   descriptor -95 declarado, fchmodat
+   banderas ignoradas enteras en la llamada
+   cruda 0x100/0x200/0x400/1/0x1000/-1 dan 0
+   vacía con 0x1000 sigue -2 dirfd malo
+   relativo -9 pero vacía -2 antes que el
+   dirfd consola relativa -20 pero vacía -2
+   absoluto ignora dirfd dirfd directorio y
+   O_PATH valen dirfd truncado a int extra
+   ignorados; CHMOD.ELF de 14040 bytes,
+   clusters 8100 a 8113) verifica todo eso
+   en anillo 3 corriendo el último, restaura
+   040755, códigos de fallo 661 a 668 y sale
+   145 por exit_group; ENLACE/STATFS/ACCESO/
+   LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/
+   HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+   SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+   MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+   PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 144/143/142/141/140/139/138/137/
+   136/135/134/133/132/131/130/129/128/127/
+   126/125/124/123/122/121/120/119/118/117/
+   116/115/114/113/112/111/110/109/108/107/
+   106/105/104/103/102/101/100/99/98/97/96/
+   95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_CHMOD_OK, versión
+   0x000C0077. Suite: 175 derivados, 174
+   exigibles, 1 exento ath9k, 1004
+   ticks/s. Límites: solo la raíz y la
+   consola guardan modo, sin usuarios ni
+   persistencia, arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi
+   real todavía. Evidencia
+   evidencia/prueba-qemu-m646-chmod-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

@@ -6003,3 +6003,70 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m645-enlace-2026-12-26.log`.
+
+- **permisos de la raíz estilo Linux**
+  (M-646, marcador `CHASEOS_RUST_LINUX_CHMOD_OK`,
+  versión de la ventanilla `0x000C0077`):
+  quincuagésima quinta pieza de la capa mínima
+  de llamadas Linux, tras enlace de M-645.
+  `chmod` (90), `fchmod` (91) y `fchmodat`
+  (268) sobre la única raíz `/` declarada, sin
+  namespace de archivos montado todavía: el
+  modo vive en estado del kernel (nace 0755),
+  `stat`/`statx` lo describen como
+  040000|modo y `access` da 0 para R/W/X
+  incluso con modo 0000, como el Linux medido
+  con uid 0, sin fingir un modelo de permisos
+  ni usuarios. Medido con syscall cruda en el
+  Linux real sobre directorio temporal propio:
+  el modo se trunca a `mode_t` de 32 bits y se
+  enmascara a 07777 sin error jamás (010000 da
+  0000, -1 y 0777777 dan 07777, el tipo
+  incluido se descarta y setuid/setgid/sticky
+  se guardan), ruta vacía o ausente -2 ENOENT,
+  nula o mala -14 EFAULT; `fchmod` sobre
+  directorio cambia la raíz y sobre consola
+  cambia su modo visible en `fstat`, descriptor
+  malo u O_PATH -9 EBADF, el descriptor se
+  trunca a int y otro descriptor válido da -95
+  EOPNOTSUPP declarado; `fchmodat` ignora las
+  banderas enteras en la llamada cruda (0x100
+  AT_SYMLINK_NOFOLLOW, 0x200, 0x400, 1, 0x1000
+  y -1 dan 0, y vacía con 0x1000 sigue -2),
+  dirfd malo relativo -9 pero vacía -2 antes
+  que el dirfd, consola relativa -20 ENOTDIR
+  pero vacía -2, absoluto ignora el dirfd,
+  dirfd de directorio y O_PATH valen, el dirfd
+  se trunca a int y los argumentos extra se
+  ignoran. La prueba es
+  `init-directorio/permisos.c`: `CHMOD.ELF` de
+  14040 bytes, clusters 8100 a 8113; corre el
+  último, desde anillo 3 verifica todo eso,
+  restaura 040755 y consola 020600 y sale 145
+  por `exit_group`, códigos de fallo 661 a
+  668, con ENLACE/STATFS/ACCESO/LISTA/ABRIR/
+  CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+  RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+  RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+  FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/
+  TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 144/143/
+  142/141/140/139/138/137/136/135/134/133/
+  132/131/130/129/128/127/126/125/124/123/
+  122/121/120/119/118/117/116/115/114/113/
+  112/111/110/109/108/107/106/105/104/103/
+  102/101/100/99/98/97/96/95/94/93/92/91/
+  85/86/90 en la misma corrida. Suite: 175
+  marcadores derivados, 174 exigibles en QEMU
+  y 1 exento ath9k de hardware real, medición
+  1004 ticks/s. Límites honestos: solo la
+  raíz y la consola guardan modo, sin usuarios
+  ni persistencia entre arranques, la arena
+  sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m646-chmod-2026-12-26.log`.

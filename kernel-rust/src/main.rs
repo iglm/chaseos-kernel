@@ -2924,9 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0076 (etapa 12, revision 106:
-//     M-645 readlink/readlinkat estilo Linux, verificado
-//     contra el Linux real tras M-643 statfs/fstatfs estilo
+//   3 version: devuelve 0x000C0077 (etapa 12, revision 107:
+//     M-646 chmod/fchmod/fchmodat estilo Linux, verificado
+//     contra el Linux real tras M-645 readlink/readlinkat estilo
+//     Linux, verificado contra el Linux real tras M-643 statfs/fstatfs estilo
 //     Linux, verificado contra el Linux real tras M-642 access/faccessat estilo Linux,
 //     verificado contra el Linux real tras M-640 getdents64
 //     estilo Linux, verificado contra el Linux real tras
@@ -3426,7 +3427,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0076;
+const SYSCALL_VERSION: u64 = 0x000C_0077;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3847,6 +3848,12 @@ static PROC_DIR_FLAGS: [[AtomicU64; DIR_SLOTS]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; DIR_SLOTS] }; PROC_SLOTS];
 static PROC_DIR_POS: [[AtomicU64; DIR_SLOTS]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; DIR_SLOTS] }; PROC_SLOTS];
+// Modos vivos de la raiz y la consola declaradas
+// (M-646): chmod/fchmod/fchmodat los cambian y
+// stat/statx/access los describen coherentes; nacen
+// 0755 y 0600, sin usuarios todavia (dueno 0).
+static RAIZ_MODO: AtomicU64 = AtomicU64::new(0o755);
+static CONSOLA_MODO: AtomicU64 = AtomicU64::new(0o600);
 // Tiempos de metadatos estilo Linux (M-592): nacimiento
 // por descripcion (indice descripcion - 1, segundos RTC
 // con resolucion declarada de 1 s; 0 si el RTC no
@@ -8086,7 +8093,9 @@ unsafe fn linux_faccessat(dirfd: u64, ruta: u64, modo: u64) -> u64 {
         }
     }
     // La raiz existe y admite R/W/X para su dueno
-    // 0 (040755): si resuelve, el acceso vale.
+    // 0: si resuelve, el acceso vale, incluso con
+    // modo 0000 tras chmod (M-646), como el Linux
+    // medido con uid 0.
     linux_resolver_raiz(ruta)
 }
 
@@ -8219,6 +8228,118 @@ unsafe fn linux_readlinkat(dirfd: u64, ruta: u64) -> u64 {
         return resuelta;
     }
     (-22i64) as u64 // -EINVAL: no es enlace
+}
+
+// ---------------- permisos de la raiz (M-646) ----------------
+// Quincuagesima quinta pieza de la capa minima de
+// llamadas Linux, tras enlace de M-645: chmod (90),
+// fchmod (91) y fchmodat (268) sobre la unica raiz
+// "/" declarada, sin namespace montado todavia: el
+// modo vive en RAIZ_MODO (nace 0755) y stat/statx lo
+// describen como 040000|modo, access sigue dando 0
+// para R/W/X como el Linux medido con uid 0 incluso
+// con modo 0000 (sin usuarios todavia, dueno 0, no
+// se finge un modelo de permisos). Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio: el modo se trunca a mode_t de
+// 32 bits y se enmascara a 07777 sin error jamas
+// (010000 da 0000, -1 y 0777777 dan 07777, el tipo
+// 040755/0100644 se descarta, setuid/setgid/sticky
+// se guardan), ruta vacia o ausente -2 ENOENT, nula
+// o mala -14 EFAULT y el modo nunca manda; fchmod
+// sobre descriptor de directorio cambia la raiz,
+// sobre consola (caracter, como /dev/null medido)
+// cambia CONSOLA_MODO visible en fstat, descriptor
+// malo u O_PATH -9 EBADF, el descriptor se trunca a
+// int; fchmodat ignora las banderas enteras en la
+// llamada cruda (0x100 NOFOLLOW, 0x200, 0x400, 1,
+// 0x1000 y -1 dan 0 y NOFOLLOW sigue el enlace en
+// el Linux medido; aqui no hay enlaces), dirfd malo
+// relativo -9 pero vacia -2 antes que el dirfd,
+// consola relativa -20 ENOTDIR pero vacia -2,
+// absoluto ignora el dirfd, dirfd de directorio y
+// O_PATH valen, dirfd truncado a int y argumentos
+// extra ignorados. Limites honestos: solo la raiz
+// y la consola guardan modo; otro descriptor valido
+// (tuberia, memfd, epoll...) da -95 EOPNOTSUPP
+// declarado aunque en el Linux medido tuberia y
+// memfd si aceptan y los anonimos dan -95; sin
+// usuarios ni persistencia entre arranques; sin
+// WiFi real todavia.
+fn linux_modo_enmascarado(modo: u64) -> u64 {
+    // mode_t de 32 bits, enmascarado a 07777.
+    (modo as u32 as u64) & 0o7777
+}
+
+unsafe fn linux_fchmodat(dirfd: u64, ruta: u64, modo: u64) -> u64 {
+    // El dirfd se trunca a int, como el medido.
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        // Primer byte: malo -EFAULT manda; absoluto
+        // ignora dirfd y vacia -ENOENT antes que el
+        // dirfd, como el Linux medido y faccessat.
+        if !user_buffer_ok(ruta, 1) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let primero = ptr::read_volatile(ruta as *const u8);
+        if primero == 0 {
+            return (-2i64) as u64; // -ENOENT: vacia
+        }
+        if primero != b'/' {
+            match fd_entry(slot, dirfd) {
+                Some(entrada)
+                    if fd_desc_directorio(entrada & 0xff).is_some() => {}
+                Some(_) => return (-20i64) as u64, // -ENOTDIR
+                None => return (-9i64) as u64,     // -EBADF
+            }
+        }
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    RAIZ_MODO.store(linux_modo_enmascarado(modo), Ordering::Relaxed);
+    0
+}
+
+fn linux_fchmod(fd: u64, modo: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // El descriptor se trunca a int, como el medido.
+    let fd_int = fd as u32 as i32;
+    if fd_int < 0 {
+        return (-9i64) as u64; // -EBADF
+    }
+    let entrada = match fd_entry(slot, fd_int as u64) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let descripcion = entrada & 0xff;
+    if let Some(instancia) = fd_desc_directorio(descripcion) {
+        if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+            & 0x20_0000
+            != 0
+        {
+            return (-9i64) as u64; // -EBADF: O_PATH
+        }
+        RAIZ_MODO.store(linux_modo_enmascarado(modo), Ordering::Relaxed);
+        return 0;
+    }
+    if descripcion <= 3 {
+        // Consola caracter declarada, como el
+        // /dev/null medido: guarda su modo.
+        CONSOLA_MODO.store(linux_modo_enmascarado(modo), Ordering::Relaxed);
+        return 0;
+    }
+    (-95i64) as u64 // -EOPNOTSUPP declarado
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -11907,7 +12028,7 @@ fn linux_metadatos_descripcion(
         meta.bloques = raiz.bloques;
     } else if descripcion <= 3 {
         meta.dev = (5 << 8) | 1;
-        meta.modo = 0o020600;
+        meta.modo = 0o020000 | CONSOLA_MODO.load(Ordering::Relaxed) as u32;
         meta.rdev = (5 << 8) | 1;
     } else if fd_desc_tuberia(descripcion).is_some() {
         meta.dev = 16;
@@ -11937,7 +12058,7 @@ fn linux_metadatos_raiz(slot: usize) -> MetadatosLinux {
         dev: (0x43 << 8) | 1,
         ino: 1,
         nlink: 2,
-        modo: 0o040755,
+        modo: 0o040000 | RAIZ_MODO.load(Ordering::Relaxed) as u32,
         rdev: 0,
         tamano: 4096,
         bloques: 8,
@@ -13324,7 +13445,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 106, 0x000C0076), machine
+//     (etapa 12, revision 107, 0x000C0077), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13387,8 +13508,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.106"),
-        (3, b"#106 ChaseOS ABI 0x000C0076"),
+        (2, b"12.107"),
+        (3, b"#107 ChaseOS ABI 0x000C0077"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14645,6 +14766,24 @@ extern "C" fn chase_linux_syscall_handler(
             // enlace (M-645).
             linux_readlinkat(arg1, arg2)
         },
+        90 => unsafe {
+            // chmod(ruta, modo): modo de la raiz
+            // declarada, enmascarado a 07777
+            // (M-646).
+            linux_fchmodat((-100i64) as u64, arg1, arg2)
+        },
+        91 => {
+            // fchmod(fd, modo): raiz o consola
+            // declaradas (M-646).
+            linux_fchmod(arg1, arg2)
+        },
+        268 => unsafe {
+            // fchmodat(dirfd, ruta, modo,
+            // banderas ignoradas como la llamada
+            // cruda medida): raiz declarada
+            // (M-646).
+            linux_fchmodat(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15851,7 +15990,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0076",
+    "cmp rax, 0x000c0077",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25631,6 +25770,14 @@ unsafe fn report_loader() {
     // anillo 3: la raiz declarada no es enlace,
     // errores medidos, salida 144.
     let enlace_elf = loader_run(b"ENLACE.ELF");
+    // M-646: CHMOD.ELF (init-directorio/permisos.c,
+    // -pie) verifica chmod/fchmod/fchmodat desde
+    // anillo 3: modo vivo de la raiz declarada
+    // coherente con stat/access, errores medidos,
+    // restaura 040755 y salida 145. Corre el
+    // ultimo: ningun programa anterior ve otro
+    // modo que el 040755 de nacimiento.
+    let chmod_elf = loader_run(b"CHMOD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26283,6 +26430,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_READLINK_OK\n");
     } else {
         print("cargador: la verificacion enlace raiz Linux no paso, sin OK\n");
+    }
+    // M-646: el marcador permisos raiz solo sale
+    // si CHMOD.ELF salio 145 y el nucleo sigue
+    // vivo en la version nueva.
+    if chmod_elf == Ok(145) && alive_version == SYSCALL_VERSION {
+        print("cargador: permisos raiz Linux verificado, chmod/fchmod/fchmodat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_CHMOD_OK\n");
+    } else {
+        print("cargador: la verificacion permisos raiz Linux no paso, sin OK\n");
     }
 }
 
