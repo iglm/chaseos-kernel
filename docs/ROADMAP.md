@@ -3657,3 +3657,47 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    regresión QEMU desde M-570 pese a que la regresión
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+
+6cv. ✅ M-622 máscara de creación de archivos
+   estilo Linux (umask 95 por proceso, nace 022
+   declarado sin fork que herede todavía,
+   devuelve siempre la anterior y guarda la
+   nueva recortada a 0777 con argumento truncado
+   a 32 bits como el Linux real medido con
+   syscall cruda, todavía sin recortar creación
+   de archivos por no haber namespace ni openat;
+   UMASK.ELF de 13856 bytes, clusters 6600 a
+   6613, código 1393, datos 224, entrada 4343)
+   verifica todo eso en anillo 3, restaura 022,
+   códigos de fallo 546 a 553 y sale 130 por
+   exit_group, 9 llamadas, cs puerta 0x0043;
+   NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/
+   BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+   PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+   POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   129/128/127/126/125/124/123/122/121/120/119/
+   118/117/116/115/114/113/112/111/110/109/108/
+   107/106/105/104/103/102/101/100/99/98/97/96/
+   95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_UMASK_OK, versión
+   0x000C0068. Suite: 160 derivados, 159
+   exigibles, 1 exento ath9k, 958 ticks/s.
+   Límites: máscara guardada por proceso sin
+   recortar creación de archivos todavía (solo
+   memfd regular, sin namespace ni openat), sin
+   herencia por fork, arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m622-umask-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

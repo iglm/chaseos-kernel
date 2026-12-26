@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0067 (etapa 12, revision 91:
+//   3 version: devuelve 0x000C0068 (etapa 12, revision 92:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0067;
+const SYSCALL_VERSION: u64 = 0x000C_0068;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3565,6 +3565,18 @@ static PROC_SCHED_POLICY: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
 static PROC_SCHED_PRIO: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0) }; PROC_SLOTS];
+// Mascara de creacion de archivos estilo Linux por
+// proceso (M-622): umask (95) devuelve la anterior
+// y guarda la nueva recortada a 0777, como el
+// Linux real medido. Todo proceso nace en 022, el
+// valor clasico de un init, declarado: en Linux
+// se hereda del padre y todavia no hay fork que
+// herede; nada se hereda del hueco reciclado.
+// Todavia no recorta la creacion de archivos: el
+// unico archivo regular es el memfd y no hay
+// namespace de archivos ni openat, declarado.
+static PROC_UMASK: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0o22) }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4137,6 +4149,9 @@ fn proc_register_state(state: u64) -> u64 {
     // 0; nada se hereda del hueco reciclado.
     PROC_SCHED_POLICY[slot].store(0, Ordering::Relaxed);
     PROC_SCHED_PRIO[slot].store(0, Ordering::Relaxed);
+    // M-622: proceso nuevo nace con umask 022; nada
+    // se hereda del hueco reciclado.
+    PROC_UMASK[slot].store(0o22, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7422,6 +7437,31 @@ fn linux_setsid() -> u64 {
 //     cambiar ninguno (sin cambios parciales).
 //   - Sin proceso corriente las dos dan -3 ESRCH:
 //     el nucleo no es un proceso con nice.
+// ---------------- umask estilo Linux (M-622) ----------------
+// umask (95) por proceso: devuelve siempre la
+// mascara anterior y guarda la nueva recortada a
+// los bits de permisos 0777, como el Linux real
+// medido con syscall cruda (fijar 012345 deja
+// 0345 y fijar -1 deja 0777); el argumento se
+// trunca a 32 bits (2^32+027 vale como 027,
+// medido) y nunca da error. Nace en 022 por
+// proceso (ver PROC_UMASK). Sin proceso corriente
+// no hay ficha que tocar: devuelve 022 y no
+// guarda nada, declarado.
+fn linux_umask(mascara_arg: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return 0o22;
+    }
+    let slot = proc_slot(pid);
+    let anterior = PROC_UMASK[slot].load(Ordering::Relaxed);
+    PROC_UMASK[slot].store(
+        (mascara_arg as u32 as u64) & 0o777,
+        Ordering::Relaxed,
+    );
+    anterior
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -12232,7 +12272,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 91, 0x000C0067), machine
+//     (etapa 12, revision 92, 0x000C0068), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12295,8 +12335,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.91"),
-        (3, b"#91 ChaseOS ABI 0x000C0067"),
+        (2, b"12.92"),
+        (3, b"#92 ChaseOS ABI 0x000C0068"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13371,6 +13411,12 @@ extern "C" fn chase_linux_syscall_handler(
             // sched_rr_get_interval(pid, timespec):
             // quantum real de la casa, 10 ms (M-614).
             linux_sched_rr_get_interval(arg1, arg2)
+        },
+        95 => {
+            // umask(mascara): devuelve la anterior y
+            // guarda la nueva recortada a 0777 por
+            // proceso, nace 022 (M-622).
+            linux_umask(arg1)
         },
         170 => unsafe {
             // sethostname(nombre, len): nodename vivo
@@ -14628,7 +14674,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0067",
+    "cmp rax, 0x000c0068",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24298,6 +24344,12 @@ unsafe fn report_loader() {
     // vacio con longitud 0 y restauracion, y
     // sale 129 por exit_group.
     let nombre_elf = loader_run(b"NOMBRE.ELF");
+    // M-622: UMASK.ELF (init-umask/umask.c, -pie)
+    // verifica umask desde anillo 3: nace 022,
+    // devuelve la anterior, recorte a 0777,
+    // truncado a 32 bits, -1 deja 0777 y
+    // restauracion, y sale 130 por exit_group.
+    let umask_elf = loader_run(b"UMASK.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24803,6 +24855,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SETHOSTNAME_OK\n");
     } else {
         print("cargador: la verificacion nombre maquina Linux no paso, sin OK\n");
+    }
+    // M-622: el marcador umask solo sale si
+    // UMASK.ELF salio 130 (umask verificado en
+    // anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if umask_elf == Ok(130) && alive_version == SYSCALL_VERSION {
+        print("cargador: umask Linux verificado, nace 022, devuelve la anterior y recorta a 0777 como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_UMASK_OK\n");
+    } else {
+        print("cargador: la verificacion umask Linux no paso, sin OK\n");
     }
 }
 

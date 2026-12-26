@@ -5157,3 +5157,50 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m616-nombre-2026-12-26.log`.
+
+- **máscara de creación de archivos estilo Linux**
+  (M-622, marcador `CHASEOS_RUST_LINUX_UMASK_OK`,
+  versión de la ventanilla `0x000C0068`):
+  cuadragésima pieza de la capa mínima de llamadas
+  Linux que el runtime Go espera, tras nombre de
+  máquina y dominio de M-616. Es `umask` (95) por
+  proceso, verificada contra el Linux real medido
+  con syscall cruda: devuelve siempre la máscara
+  anterior y guarda la nueva recortada a los bits
+  de permisos 0777 (fijar 012345 deja 0345 y fijar
+  -1 deja 0777, medido); el argumento se trunca a
+  32 bits (2^32+027 vale como 027, medido) y nunca
+  da error. Aquí todo proceso nace con 022, el
+  valor clásico de un init, declarado: en Linux se
+  hereda del padre y todavía no hay fork que
+  herede, y nada se hereda del hueco reciclado. La
+  prueba es `init-umask/umask.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `UMASK.ELF` de 13856 bytes, clusters 6600 a 6613,
+  código 1393, datos 224, entrada 4343; desde
+  anillo 3 verifica todo lo anterior, restaura 022
+  y sale 130 por `exit_group` con 9 llamadas y cs
+  puerta `0x0043`, con códigos de fallo distintos
+  546 a 553, y con NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/
+  MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/
+  FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/
+  TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/
+  LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 129/128/127/126/125/124/123/122/121/
+  120/119/118/117/116/115/114/113/112/111/110/109/
+  108/107/106/105/104/103/102/101/100/99/98/97/96/
+  95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 160 marcadores derivados, 159 exigibles
+  en QEMU y 1 exento ath9k de hardware real,
+  segunda medición 958 ticks/s. Límites honestos:
+  la máscara se guarda y se relee exacta por
+  proceso, pero todavía no recorta la creación de
+  archivos porque el único archivo regular es el
+  memfd y no hay namespace de archivos ni
+  `openat` todavía; la arena sigue acotada tras la
+  imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m622-umask-2026-12-26.log`.
