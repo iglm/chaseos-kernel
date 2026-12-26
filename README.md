@@ -4725,3 +4725,80 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m606-brk-2026-12-26.log`.
+
+- **mlock estilo Linux** (M-607, marcador
+  `CHASEOS_RUST_LINUX_MLOCK_OK`, versión de la
+  ventanilla `0x000C0061`): trigésima tercera pieza
+  de la capa mínima de llamadas Linux que el runtime
+  Go espera, tras brk de M-606. Son `mlock` (149),
+  `munlock` (150), `mlockall` (151), `munlockall`
+  (152) y `mlock2` (325) sobre la arena anónima de
+  M-555, verificadas contra el Linux real medido con
+  syscall cruda. Honestidad declarada: aquí no hay
+  swap ni desalojo, una página tocada nunca sale de
+  RAM, así que lo real y observable del bloqueo es
+  la población (`mlock` sin ONFAULT trae la página
+  a RAM y `mincore` la cuenta residente sin toque;
+  `MLOCK_ONFAULT` bloquea sin poblar hasta el
+  primer toque), la marca de bloqueada
+  (MADV_DONTNEED y MADV_FREE sobre una bloqueada dan
+  -22 EINVAL sin tocar ninguna del rango, también
+  ONFAULT sin poblar, y los consejos de patrón
+  valen) y el estado `mlockall`. Semántica medida:
+  la dirección se redondea hacia abajo a página y
+  la longitud hacia arriba con el desplazamiento
+  incluido, con la aritmética envolvente del Linux
+  real (una longitud que al redondear desborda a 0,
+  como -1, vale como longitud 0: éxito también sin
+  mapear, sin bloquear nada); rango no mapeado,
+  nulo, enorme o cruzando a liberado -12 ENOMEM
+  validando el rango entero sin parcial; `mlock`
+  sobre PROT_NONE -12, `munlock` sobre PROT_NONE
+  mapeada y sobre no bloqueada vale 0; `mlock2`
+  solo acepta `MLOCK_ONFAULT` (1) y otra bandera da
+  -22 mandando sobre la longitud 0; `mlockall` con
+  banderas 0, ONFAULT solo o bits fuera de 0x7 da
+  -22, CURRENT bloquea y puebla lo ya mapeado con
+  protección sin fallar por una reserva PROT_NONE
+  presente, FUTURE hace nacer bloqueado y poblado
+  todo mapeo nuevo y todo crecimiento del montón
+  `brk` salvo ONFAULT, una reserva PROT_NONE bajo
+  FUTURE se bloquea y puebla al comprometerla con
+  `mprotect`, llamar `mlockall` sin FUTURE apaga el
+  FUTURE anterior y `munlockall` siempre devuelve
+  0, desbloquea todo y apaga FUTURE. `mprotect`
+  conserva el bloqueo aunque pase por PROT_NONE,
+  `munmap` de una bloqueada vale y el bloqueo muere
+  con el mapeo (la página reusada nace sin bloquear
+  y no residente) y encoger el montón libera el
+  bloqueo de sus páginas. La prueba es
+  `init-mlock/mlock.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `MLOCK.ELF` de 13984 bytes, clusters 5900 a 5913,
+  código 4487, datos 240, entrada 7373; desde anillo
+  3 verifica todo lo anterior y sale 123 por
+  `exit_group` con 113 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 487 a
+  495, y con BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 122/121/
+  120/119/118/117/116/115/114/113/112/111/110/109/
+  108/107/106/105/104/103/102/101/100/99/98/97/96/
+  95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 153 marcadores derivados, 152 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 973 ticks/s. Límites honestos: solo
+  páginas de la arena (la imagen da -12 como rango
+  no mapeado, declarado, y CURRENT no la bloquea),
+  sin RLIMIT_MEMLOCK aplicado como freno (la
+  capacidad es la arena), sin estado por hilo ni
+  por proceso todavía porque la arena es una sola,
+  con planificador no hay arena y todo rango da -12
+  declarado, la arena sigue acotada tras la imagen
+  y el runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m607-mlock-2026-12-26.log`.

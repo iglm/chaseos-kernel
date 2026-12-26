@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0060 (etapa 12, revision 84:
-//     M-606 brk estilo Linux, verificado contra el
+//   3 version: devuelve 0x000C0061 (etapa 12, revision 85:
+//     M-607 mlock/munlock/mlockall/munlockall/mlock2
+//     estilo Linux, verificado contra el Linux real
+//     tras M-606 brk estilo Linux, verificado contra el
 //     Linux real tras M-604 msync/mincore estilo Linux, verificado
 //     contra el Linux real tras M-601 sync_file_range/readahead/fadvise64 estilo
 //     Linux, verificado contra el Linux real tras
@@ -3408,7 +3410,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0060;
+const SYSCALL_VERSION: u64 = 0x000C_0061;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5796,6 +5798,31 @@ static MMAP_PAGE_STATE: [AtomicU64; 32] =
 // junto a asignada (0x8) y proteccion RW (0x3).
 static BRK_START: AtomicU64 = AtomicU64::new(0);
 static BRK_CUR: AtomicU64 = AtomicU64::new(0);
+// M-607: paginas bloqueadas con mlock sobre la
+// arena: un bit por pagina (511 paginas en 8 u64),
+// aparte del nibble de estado porque ese ya lleva
+// asignada, marca de monton y proteccion. Y el
+// estado mlockall FUTURE (bit 1) con su ONFAULT
+// (bit 2) para los mapeos que nazcan despues.
+static MLOCK_BITS: [AtomicU64; 8] =
+    [const { AtomicU64::new(0) }; 8];
+static MLOCKALL_FUTURE: AtomicU64 = AtomicU64::new(0);
+
+fn mlock_page_locked(index: usize) -> bool {
+    MLOCK_BITS[index / 64].load(Ordering::Relaxed)
+        & (1u64 << (index % 64))
+        != 0
+}
+
+fn mlock_set_page(index: usize, locked: bool) {
+    let slot = &MLOCK_BITS[index / 64];
+    let bit = 1u64 << (index % 64);
+    let word = slot.load(Ordering::Relaxed);
+    slot.store(
+        if locked { word | bit } else { word & !bit },
+        Ordering::Relaxed,
+    );
+}
 
 fn mmap_page_state(index: usize) -> u64 {
     let word = MMAP_PAGE_STATE[index / 16].load(Ordering::Relaxed);
@@ -5824,6 +5851,12 @@ fn mmap_reset(base: u64, pages: u64) {
     // planificador (base 0) no hay monton declarado.
     BRK_START.store(base, Ordering::Relaxed);
     BRK_CUR.store(base, Ordering::Relaxed);
+    // M-607: ningun bloqueo mlock ni FUTURE se
+    // hereda al programa siguiente.
+    MLOCKALL_FUTURE.store(0, Ordering::Relaxed);
+    for slot in MLOCK_BITS.iter() {
+        slot.store(0, Ordering::Relaxed);
+    }
     for slot in MMAP_PAGE_STATE.iter() {
         slot.store(0, Ordering::Relaxed);
     }
@@ -5891,6 +5924,24 @@ unsafe fn mmap_clear_accessed(addr: u64) {
     let index = code_index + ((addr - window) / 4096) as usize;
     let leaf = ptr::read_volatile(pte(pt, index));
     ptr::write_volatile(pte(pt, index), leaf & !PTE_ACCESSED_DIRTY);
+    asm!("invlpg [{}]", in(reg) addr, options(nostack));
+}
+
+// Marca acceso en la hoja de una pagina de la
+// arena (M-607): poblar una pagina al bloquearla
+// con mlock sin ONFAULT la deja residente para
+// mincore sin que el usuario la haya tocado, como
+// el Linux real, que la trae a RAM al bloquearla.
+unsafe fn mmap_mark_accessed(addr: u64) {
+    let window = user_window_base();
+    let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((window >> 12) & 0x1FF) as usize;
+    let index = code_index + ((addr - window) / 4096) as usize;
+    let leaf = ptr::read_volatile(pte(pt, index));
+    ptr::write_volatile(
+        pte(pt, index),
+        leaf | (1u64 << 5),
+    );
     asm!("invlpg [{}]", in(reg) addr, options(nostack));
 }
 
@@ -6013,6 +6064,24 @@ unsafe fn linux_mmap(
     // del nucleo no es un toque del usuario.
     for i in first..first + count {
         mmap_clear_accessed(base + (i as u64) * 4096);
+        // M-607: una pagina reusada no hereda el
+        // bloqueo de su vida anterior.
+        mlock_set_page(i, false);
+    }
+    // M-607: con mlockall FUTURE el mapeo nuevo nace
+    // bloqueado y poblado (residente sin toque),
+    // salvo ONFAULT, que bloquea sin poblar; una
+    // reserva PROT_NONE nace sin bloquear y se
+    // bloquea al comprometerla con mprotect, como
+    // el Linux real medido.
+    let future = MLOCKALL_FUTURE.load(Ordering::Relaxed);
+    if future & 2 != 0 && prot != 0 {
+        for i in first..first + count {
+            mlock_set_page(i, true);
+            if future & 4 == 0 {
+                mmap_mark_accessed(base + (i as u64) * 4096);
+            }
+        }
     }
     base + (first as u64) * 4096
 }
@@ -6040,6 +6109,18 @@ unsafe fn linux_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
         if !mmap_set_leaf(base + (i as u64) * 4096, state) {
             return (-12i64) as u64;
         }
+        // M-607: comprometer con mprotect bajo
+        // mlockall FUTURE bloquea y puebla la pagina
+        // (salvo ONFAULT); una ya bloqueada conserva
+        // su bloqueo aunque pase por PROT_NONE, como
+        // el Linux real medido.
+        let future = MLOCKALL_FUTURE.load(Ordering::Relaxed);
+        if future & 2 != 0 && prot != 0 && !mlock_page_locked(i) {
+            mlock_set_page(i, true);
+            if future & 4 == 0 {
+                mmap_mark_accessed(base + (i as u64) * 4096);
+            }
+        }
     }
     0
 }
@@ -6057,6 +6138,9 @@ unsafe fn linux_munmap(addr: u64, len: u64) -> u64 {
     let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
     for i in first..first + count {
         mmap_set_page_state(i, 0);
+        // M-607: desmapear una bloqueada vale y su
+        // bloqueo muere con el mapeo, como Linux.
+        mlock_set_page(i, false);
         if !mmap_set_leaf(base + (i as u64) * 4096, 0) {
             return (-22i64) as u64;
         }
@@ -6139,6 +6223,15 @@ unsafe fn linux_madvise(addr: u64, len: u64, advice: u64) -> u64 {
         // Rango entero validado antes de tocar un byte:
         // sin efectos parciales si cruza a no asignado.
         return (-12i64) as u64; // -ENOMEM: no asignado
+    }
+    if (advice == 4 || advice == 8)
+        && (first..first + count).any(mlock_page_locked)
+    {
+        // M-607: descartar una pagina bloqueada con
+        // mlock da -EINVAL y no toca ninguna del
+        // rango, como el Linux real medido (tambien
+        // con ONFAULT sin poblar todavia).
+        return (-22i64) as u64;
     }
     if advice == 4 || advice == 8 {
         // DONTNEED y FREE inmediato declarado: ceros de
@@ -6393,6 +6486,9 @@ unsafe fn linux_brk(addr: u64) -> u64 {
         for i in keep..old {
             if mmap_page_state(i) & 0x8 != 0 {
                 mmap_set_page_state(i, 0);
+                // M-607: la pagina del monton liberada
+                // pierde su bloqueo mlock.
+                mlock_set_page(i, false);
                 mmap_set_leaf(base + (i as u64) * 4096, 0);
                 mmap_clear_accessed(base + (i as u64) * 4096);
             }
@@ -6444,9 +6540,164 @@ unsafe fn linux_brk(addr: u64) -> u64 {
         // Nace no residente para mincore: el cero del
         // nucleo no es un toque del usuario.
         mmap_clear_accessed(page);
+        // M-607: crecer el monton bajo mlockall
+        // FUTURE nace bloqueado y poblado, salvo
+        // ONFAULT, como el Linux real medido; sin
+        // FUTURE no hereda bloqueo anterior.
+        let future = MLOCKALL_FUTURE.load(Ordering::Relaxed);
+        mlock_set_page(i, future & 2 != 0);
+        if future & 2 != 0 && future & 4 == 0 {
+            mmap_mark_accessed(page);
+        }
     }
     BRK_CUR.store(addr, Ordering::Relaxed);
     addr
+}
+
+
+// ---------------- mlock estilo Linux (M-607) ----------------
+// Trigesima tercera pieza de la capa minima que el
+// runtime Go espera, tras brk de M-606: mlock (149),
+// munlock (150), mlockall (151), munlockall (152) y
+// mlock2 (325) sobre la arena anonima de M-555,
+// verificadas contra el Linux real medido con
+// syscall cruda. Honestidad primero: aqui no hay
+// swap ni desalojo, una pagina tocada nunca sale de
+// RAM, asi que bloquear no cambia donde vive la
+// pagina; lo que si es real y observable es la
+// poblacion (mlock sin ONFAULT trae la pagina a RAM
+// y mincore la cuenta residente sin toque; con
+// MLOCK_ONFAULT bloquea sin poblar hasta el primer
+// toque), la marca de bloqueada (MADV_DONTNEED y
+// MADV_FREE sobre una bloqueada dan -22 EINVAL sin
+// tocar ninguna del rango, tambien ONFAULT sin
+// poblar, y los consejos de patron valen) y el
+// estado mlockall. Semantica medida: la direccion se
+// redondea hacia abajo a pagina y la longitud hacia
+// arriba incluyendo el desplazamiento, con la
+// aritmetica envolvente del Linux real (una longitud
+// que al redondear desborda a 0, como -1, vale como
+// longitud 0: exito tambien sin mapear, sin bloquear
+// nada); rango no mapeado, nulo, enorme o cruzando a
+// liberado -12 ENOMEM validando el rango entero sin
+// parcial (la pagina buena de un cruce no queda
+// bloqueada ni poblada); mlock sobre PROT_NONE -12,
+// munlock sobre PROT_NONE mapeada vale 0 y munlock
+// sobre no bloqueada vale 0; mlock2 solo acepta
+// MLOCK_ONFAULT (1), otra bandera -22 mandando sobre
+// la longitud 0; mlockall exige MCL_CURRENT (1) y/o
+// MCL_FUTURE (2), MCL_ONFAULT (4) solo acompanando,
+// banderas 0, ONFAULT solo o bits fuera de 0x7 -22;
+// CURRENT bloquea y puebla lo ya mapeado con
+// proteccion (una reserva PROT_NONE presente no lo
+// hace fallar y queda sin bloquear, declarado),
+// FUTURE hace nacer bloqueado y poblado todo mapeo
+// nuevo y todo crecimiento del monton brk (salvo
+// ONFAULT, sin poblar), una reserva PROT_NONE bajo
+// FUTURE nace sin bloquear y se bloquea y puebla al
+// comprometerla con mprotect, y llamar mlockall sin
+// FUTURE apaga el FUTURE anterior, todo medido;
+// munlockall siempre 0, desbloquea todo y apaga
+// FUTURE. mprotect conserva el bloqueo aunque pase
+// por PROT_NONE, munmap de una bloqueada vale y el
+// bloqueo muere con el mapeo (al reusar la pagina
+// nace sin bloquear y no residente), encoger el
+// monton libera el bloqueo de sus paginas. Limites
+// honestos: solo paginas de la arena (la imagen, el
+// codigo y la pila dan -12 como rango no mapeado,
+// declarado, y CURRENT no las bloquea), sin
+// RLIMIT_MEMLOCK aplicado como freno (la capacidad
+// es la arena entera tras la imagen, como brk), sin
+// estado por hilo ni por proceso todavia porque la
+// arena es una sola, con planificador no hay arena
+// y todo rango da -12 declarado; la arena sigue
+// acotada tras la imagen y el runtime Go todavia no
+// corre encima: le falta clone/hilos de verdad y
+// una arena mayor; sin WiFi real todavia.
+unsafe fn linux_mlock_rango(
+    addr: u64,
+    len: u64,
+    bloquear: bool,
+    onfault: bool,
+) -> u64 {
+    // Redondeo del Linux real con aritmetica
+    // envolvente: direccion hacia abajo y longitud
+    // hacia arriba con el desplazamiento incluido.
+    let start = addr & !4095;
+    let total = len.wrapping_add(addr & 4095);
+    let rounded = total.wrapping_add(4095) & !4095;
+    if rounded == 0 {
+        // Longitud 0 (o que desborda a 0 al
+        // redondear, como -1): exito sin mapear y
+        // sin tocar nada, como Linux medido.
+        return 0;
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed);
+    let count = rounded / 4096;
+    if base == 0
+        || start < base
+        || start >= base + pages * 4096
+        || count > pages - (start - base) / 4096
+    {
+        return (-12i64) as u64; // -ENOMEM: fuera de la arena
+    }
+    let first = ((start - base) / 4096) as usize;
+    let count = count as usize;
+    // Rango entero validado antes de tocar nada: sin
+    // parcial si cruza a liberado, y bloquear exige
+    // proteccion (PROT_NONE -ENOMEM, como Linux).
+    for i in first..first + count {
+        let state = mmap_page_state(i);
+        if state & 0x8 == 0 || (bloquear && state & 0x7 == 0) {
+            return (-12i64) as u64; // -ENOMEM: no mapeado
+        }
+    }
+    for i in first..first + count {
+        mlock_set_page(i, bloquear);
+        if bloquear && !onfault {
+            // Poblar de verdad: residente para
+            // mincore sin toque del usuario.
+            mmap_mark_accessed(base + (i as u64) * 4096);
+        }
+    }
+    0
+}
+
+unsafe fn linux_mlockall(flags: u64) -> u64 {
+    if flags & !0x7 != 0 || flags == 0 || flags == 4 {
+        // Sin CURRENT ni FUTURE, ONFAULT solo o bits
+        // desconocidos: -EINVAL como Linux medido.
+        return (-22i64) as u64;
+    }
+    // El estado FUTURE nuevo reemplaza al anterior:
+    // llamar sin FUTURE lo apaga, como Linux medido.
+    MLOCKALL_FUTURE.store(flags & 0x6, Ordering::Relaxed);
+    if flags & 1 != 0 {
+        // CURRENT: bloquear y poblar lo ya mapeado
+        // con proteccion; la reserva PROT_NONE queda
+        // sin bloquear sin hacer fallar la llamada.
+        let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+        let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed) as usize;
+        for i in 0..pages {
+            let state = mmap_page_state(i);
+            if state & 0x8 != 0 && state & 0x7 != 0 {
+                mlock_set_page(i, true);
+                if flags & 4 == 0 {
+                    mmap_mark_accessed(base + (i as u64) * 4096);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn linux_munlockall() -> u64 {
+    MLOCKALL_FUTURE.store(0, Ordering::Relaxed);
+    for slot in MLOCK_BITS.iter() {
+        slot.store(0, Ordering::Relaxed);
+    }
+    0
 }
 
 // ---------------- descriptores de consola (M-575) ----------------
@@ -11047,8 +11298,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 84,
-//     0x000C0060), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 85,
+//     0x000C0061), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -11080,8 +11331,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.84",
-        b"#84 ChaseOS ABI 0x000C0060",
+        b"12.85",
+        b"#85 ChaseOS ABI 0x000C0061",
         b"x86_64",
         b"(none)",
     ];
@@ -12000,6 +12251,36 @@ extern "C" fn chase_linux_syscall_handler(
             // lo invalido devuelve el break actual
             // (M-606).
             linux_brk(arg1)
+        },
+        149 => unsafe {
+            // mlock(addr, len): bloquea y puebla
+            // paginas de la arena (M-607).
+            linux_mlock_rango(arg1, arg2, true, false)
+        },
+        150 => unsafe {
+            // munlock(addr, len): desbloquea paginas
+            // de la arena (M-607).
+            linux_mlock_rango(arg1, arg2, false, false)
+        },
+        151 => unsafe {
+            // mlockall(flags): CURRENT/FUTURE/ONFAULT
+            // sobre la arena (M-607).
+            linux_mlockall(arg1)
+        },
+        152 => {
+            // munlockall(): desbloquea todo y apaga
+            // FUTURE, siempre 0 (M-607).
+            linux_munlockall()
+        },
+        325 => unsafe {
+            // mlock2(addr, len, flags): solo
+            // MLOCK_ONFAULT, otra bandera -EINVAL
+            // mandando sobre la longitud 0 (M-607).
+            if arg3 & !1 != 0 {
+                (-22i64) as u64
+            } else {
+                linux_mlock_rango(arg1, arg2, true, arg3 & 1 != 0)
+            }
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -13247,7 +13528,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0060",
+    "cmp rax, 0x000c0061",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22855,6 +23136,15 @@ unsafe fn report_loader() {
     // de malloc de 64 KiB, y sale 122 por
     // exit_group.
     let brk_elf = loader_run(b"BRK.ELF");
+    // M-607: MLOCK.ELF (init-mlock/mlock.c, -pie)
+    // verifica mlock/munlock/mlockall/munlockall/
+    // mlock2 desde anillo 3 sobre la arena:
+    // poblacion vista por mincore, ONFAULT sin
+    // poblar, DONTNEED/FREE -EINVAL sobre bloqueada
+    // sin parcial, FUTURE sobre mmap/mprotect/brk y
+    // CURRENT apagando FUTURE, y sale 123 por
+    // exit_group.
+    let mlock_elf = loader_run(b"MLOCK.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -23290,6 +23580,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_BRK_OK\n");
     } else {
         print("cargador: la verificacion brk Linux no paso, sin OK\n");
+    }
+    // M-607: el marcador mlock solo sale si
+    // MLOCK.ELF salio 123 (familia mlock verificada
+    // en anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if mlock_elf == Ok(123) && alive_version == SYSCALL_VERSION {
+        print("cargador: mlock Linux verificado, poblacion y ONFAULT por mincore, DONTNEED -EINVAL sobre bloqueada y FUTURE sobre mmap y monton como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_MLOCK_OK\n");
+    } else {
+        print("cargador: la verificacion mlock Linux no paso, sin OK\n");
     }
 }
 
