@@ -4074,3 +4074,54 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6de. ✅ M-637 cambiar de directorio estilo Linux
+   (chdir 80, solo rutas que resuelven a la
+   raíz "/" declarada sin namespace ni fchdir
+   todavía, coherente con getcwd M-636 y
+   newfstatat/statx M-592; medido con syscall
+   cruda en el Linux real cwd "/" y "/tmp":
+   raíz, punto, punto-punto y mezclas 0 con
+   cwd en "/", vacía y ausente -2 ENOENT,
+   archivo -20 ENOTDIR en el real y -2
+   declarado aquí sin archivos, nulo/malo
+   -14 EFAULT, componente mayor de 255 o
+   ruta total de 4096 o más -36
+   ENAMETOOLONG con 4095 válida y primer
+   componente que falla decidiendo, extra
+   ignorados; CHDIR.ELF de 14328 bytes,
+   clusters 7500 a 7513, código 2383, datos
+   4648, entrada 4858) verifica todo eso en
+   anillo 3, códigos de fallo 614 a 620 y sale
+   139 por exit_group, 30 llamadas, cs puerta
+   0x0043; CWD/TIEMPO/RESID/GRUPOS/HORA/
+   DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+   GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+   ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/
+   PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+   EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   138/137/136/135/134/133/132/131/130/129/
+   128/127/126/125/124/123/122/121/120/119/
+   118/117/116/115/114/113/112/111/110/109/
+   108/107/106/105/104/103/102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_CHDIR_OK, versión
+   0x000C0071. Suite: 169 derivados, 168
+   exigibles, 1 exento ath9k, 988 ticks/s.
+   Límites: sin fchdir el cwd siempre es la
+   raíz, sin permisos ni usuarios, arena
+   mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m637-chdir-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

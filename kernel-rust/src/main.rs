@@ -2924,9 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0070 (etapa 12, revision 100:
-//     M-636 getcwd estilo Linux, verificado contra el
-//     Linux real tras M-635 time estilo Linux, verificado
+//   3 version: devuelve 0x000C0071 (etapa 12, revision 101:
+//     M-637 chdir estilo Linux, verificado contra el
+//     Linux real tras M-636 getcwd estilo Linux, verificado
+//     contra el Linux real tras M-635 time estilo Linux, verificado
 //     contra el Linux real tras
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
@@ -3419,7 +3420,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0070;
+const SYSCALL_VERSION: u64 = 0x000C_0071;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7701,6 +7702,102 @@ unsafe fn linux_getcwd(destino: u64, tamano: u64) -> u64 {
     ptr::write_volatile(destino as *mut u8, b'/');
     ptr::write_volatile((destino + 1) as *mut u8, 0);
     2
+}
+
+// ---------------- cambiar de directorio Linux (M-637) ----------------
+// chdir (80): acepta solo las rutas que resuelven a
+// la raiz "/" declarada (componentes "." y ".." y
+// barras en cualquier combinacion), porque todavia
+// no hay namespace de archivos Linux montado ni
+// directorios reales salvo esa raiz, coherente con
+// getcwd (79) de M-636 y con newfstatat/statx que
+// describen "/" y "." como esa raiz (M-592). Sin
+// fingir directorios que no existen. Medido con
+// syscall cruda en el Linux real de desarrollo
+// (cwd "/" y "/tmp"): "/", ".", "..", "//", "/.",
+// "/..", "./", "../" y mezclas dan 0 y el cwd
+// queda en la raiz; cadena vacia -2 ENOENT; nombre
+// que no existe -2 ENOENT; ruta a archivo regular
+// -20 ENOTDIR en el Linux real, aqui -2 declarado
+// porque no hay archivos en el namespace; puntero
+// nulo o malo -14 EFAULT; componente de mas de
+// 255 bytes -36 ENAMETOOLONG y ruta total de 4096
+// bytes o mas -36, con 4095 valida si resuelve; el
+// primer componente que falla decide entre -2 y
+// -36; argumentos extra se ignoran. La ruta se lee
+// byte a byte validando cada uno con
+// user_buffer_ok, como las rutas de
+// newfstatat/statx, y el limite total manda sobre
+// el contenido como en el Linux medido. Sin
+// fchdir todavia, el cwd siempre es la raiz, sin
+// permisos ni usuarios, declarado; sin WiFi real
+// todavia.
+unsafe fn linux_chdir(ruta: u64) -> u64 {
+    // Primera pasada estilo getname: validar y
+    // medir hasta el NUL, con tope 4096 total.
+    // De paso se anota el primer componente que
+    // no resuelve a la raiz, sin decidir todavia:
+    // un puntero malo o el limite total mandan
+    // sobre el contenido, como el Linux medido.
+    let mut longitud = 0u64;
+    let mut cerrada = false;
+    let mut comp_inicio = 0u64;
+    let mut comp_puntos = 0u64; // puntos seguidos del componente
+    let mut comp_otro = false; // algo que no es punto
+    let mut primer_fallo: u64 = 0; // errno del primer componente malo
+    for i in 0..4096u64 {
+        if !user_buffer_ok(ruta + i, 1) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let byte = ptr::read_volatile((ruta + i) as *const u8);
+        if byte == 0 {
+            cerrada = true;
+            longitud = i;
+            break;
+        }
+        if byte == b'/' {
+            // Cierra el componente [comp_inicio, i).
+            let comp_len = i - comp_inicio;
+            if primer_fallo == 0 && comp_len > 0 && comp_otro {
+                primer_fallo = if comp_len > 255 {
+                    (-36i64) as u64 // -ENAMETOOLONG
+                } else {
+                    (-2i64) as u64 // -ENOENT declarado
+                };
+            }
+            comp_inicio = i + 1;
+            comp_puntos = 0;
+            comp_otro = false;
+        } else if byte == b'.' && !comp_otro {
+            comp_puntos += 1;
+            if comp_puntos > 2 {
+                comp_otro = true; // "..." no es "." ni ".."
+            }
+        } else {
+            comp_otro = true;
+        }
+    }
+    if !cerrada {
+        return (-36i64) as u64; // -ENAMETOOLONG: 4096 o mas
+    }
+    if longitud == 0 {
+        return (-2i64) as u64; // -ENOENT: cadena vacia
+    }
+    // Ultimo componente [comp_inicio, longitud).
+    let comp_len = longitud - comp_inicio;
+    if primer_fallo == 0 && comp_len > 0 && comp_otro {
+        primer_fallo = if comp_len > 255 {
+            (-36i64) as u64 // -ENAMETOOLONG
+        } else {
+            (-2i64) as u64 // -ENOENT declarado
+        };
+    }
+    if primer_fallo != 0 {
+        return primer_fallo;
+    }
+    // Todo resolvio a la raiz: el cwd ya era "/"
+    // y sigue siendolo, sin estado que mover.
+    0
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -12734,7 +12831,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 100, 0x000C0070), machine
+//     (etapa 12, revision 101, 0x000C0071), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12797,8 +12894,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.100"),
-        (3, b"#100 ChaseOS ABI 0x000C0070"),
+        (2, b"12.101"),
+        (3, b"#101 ChaseOS ABI 0x000C0071"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13989,6 +14086,13 @@ extern "C" fn chase_linux_syscall_handler(
             // -ERANGE manda sobre el puntero,
             // malo -EFAULT (M-636).
             linux_getcwd(arg1, arg2)
+        },
+        80 => unsafe {
+            // chdir(ruta): solo rutas que
+            // resuelven a la raiz declarada,
+            // ausente -ENOENT, malo -EFAULT,
+            // largo -ENAMETOOLONG (M-637).
+            linux_chdir(arg1)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -15196,7 +15300,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0070",
+    "cmp rax, 0x000c0071",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24941,6 +25045,15 @@ unsafe fn report_loader() {
     // ignorados y desalineado vale como el
     // Linux real, y sale 138 por exit_group.
     let cwd_elf = loader_run(b"CWD.ELF");
+    // M-637: CHDIR.ELF
+    // (init-directorio/chdir.c, -pie) verifica
+    // chdir desde anillo 3: rutas que resuelven
+    // a la raiz valen y getcwd sigue en "/",
+    // vacia/ausente -2 ENOENT, nulo/malo -14
+    // EFAULT, componente o ruta larga -36
+    // ENAMETOOLONG y extra ignorados como el
+    // Linux real, y sale 139 por exit_group.
+    let chdir_elf = loader_run(b"CHDIR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25538,6 +25651,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETCWD_OK\n");
     } else {
         print("cargador: la verificacion directorio actual Linux no paso, sin OK\n");
+    }
+    // M-637: el marcador cambiar de directorio
+    // solo sale si CHDIR.ELF salio 139 (chdir
+    // verificado en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if chdir_elf == Ok(139) && alive_version == SYSCALL_VERSION {
+        print("cargador: cambiar de directorio Linux verificado, solo raiz declarada sin namespace todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_CHDIR_OK\n");
+    } else {
+        print("cargador: la verificacion cambiar de directorio Linux no paso, sin OK\n");
     }
 }
 

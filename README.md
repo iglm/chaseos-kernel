@@ -5668,3 +5668,67 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m636-directorio-2026-12-26.log`.
+
+- **cambiar de directorio estilo Linux**
+  (M-637, marcador `CHASEOS_RUST_LINUX_CHDIR_OK`,
+  versión de la ventanilla `0x000C0071`):
+  cuadragésima novena pieza de la capa mínima de
+  llamadas Linux, tras directorio actual de
+  M-636. `chdir` (80) acepta solo las rutas que
+  resuelven a la raíz `/` declarada (componentes
+  `.` y `..` y barras en cualquier combinación:
+  `/`, `.`, `..`, `//`, `/.`, `/..`, `./`, `../`
+  y mezclas), porque todavía no hay namespace de
+  archivos Linux montado ni directorios reales
+  salvo esa raíz, coherente con `getcwd` (79) de
+  M-636 y con `newfstatat`/`statx` que ya
+  describen `/` y `.` como esa raíz (M-592). Sin
+  fingir directorios que no existen: cualquier
+  otro nombre da -2 ENOENT. Medido con syscall
+  cruda en el Linux real de desarrollo (cwd `/`
+  y `/tmp`): las rutas a la raíz dan 0 y el cwd
+  queda en `/`; cadena vacía -2 ENOENT; nombre
+  que no existe -2 ENOENT; ruta a archivo
+  regular (`/etc/hosts`) -20 ENOTDIR en el Linux
+  real, aquí -2 declarado porque no hay archivos
+  en el namespace; puntero nulo o malo -14
+  EFAULT; componente de más de 255 bytes -36
+  ENAMETOOLONG y ruta total de 4096 bytes o más
+  -36, con 4095 válida si resuelve; el primer
+  componente que falla decide entre -2 y -36; los
+  argumentos extra se ignoran. La prueba es
+  `init-directorio/chdir.c` compilado en cada
+  corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `CHDIR.ELF` de 14328 bytes,
+  clusters 7500 a 7513, código 2383, datos 4648,
+  entrada 4858; desde anillo 3 verifica rutas a
+  la raíz con `getcwd` siguiendo en `/`, vacía y
+  ausentes -2, nulo/malo -14, componente y ruta
+  larga -36 con 4095 válida, extra ignorados
+  como el Linux real, y sale 139 por
+  `exit_group` con 30 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 614 a
+  620, y con CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+  RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+  RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+  FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+  VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+  SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+  TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 138/137/136/135/134/133/132/131/130/
+  129/128/127/126/125/124/123/122/121/120/119/
+  118/117/116/115/114/113/112/111/110/109/108/
+  107/106/105/104/103/102/101/100/99/98/97/96/
+  95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 169 marcadores derivados, 168
+  exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 988
+  ticks/s. Límites honestos: sin `fchdir`
+  todavía el cwd siempre es la raíz, sin
+  permisos ni usuarios, la arena sigue acotada
+  tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m637-chdir-2026-12-26.log`.
