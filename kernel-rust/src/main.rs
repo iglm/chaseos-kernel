@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004F (etapa 12, revision 73:
-//     M-590 readv/writev estilo Linux con vectores
+//   3 version: devuelve 0x000C0050 (etapa 12, revision 74:
+//     M-591 memfd_create/lseek/ftruncate estilo Linux,
+//     primer archivo buscable en memoria con sellos,
+//     sobre M-590 readv/writev estilo Linux con vectores
 //     iovec sobre consola, tuberias, eventfd, timerfd
 //     y fd epoll, sobre M-588 timerfd estilo Linux
 //     sobre descriptores,
@@ -3386,7 +3388,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004F;
+const SYSCALL_VERSION: u64 = 0x000C_0050;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3614,8 +3616,8 @@ static PROC_ALTSTACK_SIZE: [AtomicU64; PROC_SLOTS] =
 const FD_SLOTS: usize = 16;
 static PROC_FD: [[AtomicU64; FD_SLOTS]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; FD_SLOTS] }; PROC_SLOTS];
-static PROC_FD_NONBLOCK: [[AtomicU64; 36]; PROC_SLOTS] =
-    [const { [const { AtomicU64::new(0) }; 36] }; PROC_SLOTS];
+static PROC_FD_NONBLOCK: [[AtomicU64; 40]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 40] }; PROC_SLOTS];
 const PIPE_SLOTS: usize = 4;
 const PIPE_CAP: usize = 4096;
 static PROC_PIPE_HEAD: [[AtomicU64; PIPE_SLOTS]; PROC_SLOTS] =
@@ -3698,6 +3700,36 @@ static PROC_TIMERFD_PENDIENTES: [[AtomicU64; TIMERFD_SLOTS];
     PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
         PROC_SLOTS];
+// Instancias memfd por proceso (M-591): 4 instancias
+// como descripciones nuevas 36+i en la tabla de M-575,
+// tras las timerfd 32..35, duplicables y cerrables
+// como cualquier fd; cerrar el ultimo descriptor libera
+// la instancia y una nueva nace vacia. Cada una guarda
+// su contenido (capacidad fija declarada de 4096
+// bytes), su longitud, su posicion de lectura/escritura
+// compartida por los duplicados como la descripcion de
+// Linux, si nacio con MFD_ALLOW_SEALING y sus sellos.
+// Cada proceso nace sin instancias.
+const MEMFD_SLOTS: usize = 4;
+const MEMFD_CAP: usize = 4096;
+static PROC_MEMFD_LEN: [[AtomicU64; MEMFD_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_POS: [[AtomicU64; MEMFD_SLOTS]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_SELLOS: [[AtomicU64; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_PERMITE_SELLOS: [[AtomicU64; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; MEMFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_MEMFD_DATA: [[[AtomicU8; MEMFD_CAP]; MEMFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { [const { AtomicU8::new(0) }; MEMFD_CAP] };
+        MEMFD_SLOTS] }; PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
 // ventana de usuario de 511 paginas (2093056 bytes) para
@@ -4062,7 +4094,7 @@ fn proc_register_state(state: u64) -> u64 {
             Ordering::Relaxed,
         );
     }
-    for descripcion in 0..36 {
+    for descripcion in 0..40 {
         PROC_FD_NONBLOCK[slot][descripcion]
             .store(0, Ordering::Relaxed);
     }
@@ -4104,6 +4136,18 @@ fn proc_register_state(state: u64) -> u64 {
         PROC_TIMERFD_INTERVALO_MS[slot][instancia]
             .store(0, Ordering::Relaxed);
         PROC_TIMERFD_PENDIENTES[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
+    // M-591: proceso nuevo nace sin instancias memfd;
+    // nada se hereda del hueco reciclado.
+    for instancia in 0..MEMFD_SLOTS {
+        PROC_MEMFD_LEN[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_MEMFD_POS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_MEMFD_SELLOS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_MEMFD_PERMITE_SELLOS[slot][instancia]
             .store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
@@ -6227,8 +6271,9 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
             let acceso = if fd_desc_epoll(descripcion).is_some()
                 || fd_desc_eventfd(descripcion).is_some()
                 || fd_desc_timerfd(descripcion).is_some()
+                || fd_desc_memfd(descripcion).is_some()
             {
-                2 // O_RDWR: fd epoll/eventfd/timerfd, como Linux
+                2 // O_RDWR: epoll/eventfd/timerfd/memfd, Linux
             } else if fd_desc_lectura(descripcion) {
                 0
             } else {
@@ -6270,6 +6315,49 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
                 PIPE_CAP as u64
             }
         }
+        1033 => {
+            // F_ADD_SEALS (M-591): solo sobre memfd nacido
+            // con MFD_ALLOW_SEALING; sellos conocidos
+            // SEAL/SHRINK/GROW/WRITE/FUTURE_WRITE.
+            let instancia = match fd_desc_memfd(descripcion) {
+                Some(v) => v,
+                None => return (-22i64) as u64, // -EINVAL
+            };
+            if arg & !0x1f != 0 {
+                return (-22i64) as u64; // -EINVAL: sello malo
+            }
+            if PROC_MEMFD_PERMITE_SELLOS[slot][instancia]
+                .load(Ordering::Relaxed)
+                == 0
+            {
+                return (-1i64) as u64; // -EPERM: sin ALLOW
+            }
+            let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+                .load(Ordering::Relaxed);
+            if sellos & 0x1 != 0 {
+                return (-1i64) as u64; // -EPERM: F_SEAL_SEAL
+            }
+            PROC_MEMFD_SELLOS[slot][instancia]
+                .store(sellos | arg, Ordering::Relaxed);
+            0
+        }
+        1034 => {
+            // F_GET_SEALS (M-591): sin ALLOW_SEALING el
+            // unico sello es F_SEAL_SEAL, como Linux.
+            let instancia = match fd_desc_memfd(descripcion) {
+                Some(v) => v,
+                None => return (-22i64) as u64, // -EINVAL
+            };
+            if PROC_MEMFD_PERMITE_SELLOS[slot][instancia]
+                .load(Ordering::Relaxed)
+                == 0
+            {
+                0x1 // F_SEAL_SEAL
+            } else {
+                PROC_MEMFD_SELLOS[slot][instancia]
+                    .load(Ordering::Relaxed)
+            }
+        }
         _ => (-22i64) as u64, // -EINVAL: comando no atendido
     }
 }
@@ -6288,6 +6376,23 @@ fn linux_ioctl(fd: u64, peticion: u64, arg: u64) -> u64 {
     // los bytes listos para leer, de verdad; puntero
     // malo -14 sin escribir parcial.
     if peticion == 0x541b {
+        if let Some(instancia) = fd_desc_memfd(entrada & 0xff) {
+            // M-591: FIONREAD sobre memfd dice los bytes
+            // desde la posicion hasta el fin, como un
+            // archivo regular; puntero malo -14.
+            if !user_buffer_ok(arg, 4) {
+                return (-14i64) as u64; // -EFAULT
+            }
+            let len = PROC_MEMFD_LEN[slot][instancia]
+                .load(Ordering::Relaxed);
+            let pos = PROC_MEMFD_POS[slot][instancia]
+                .load(Ordering::Relaxed);
+            let listos = len.saturating_sub(pos) as u32;
+            unsafe {
+                ptr::write_volatile(arg as *mut u32, listos);
+            }
+            return 0;
+        }
         if let Some(tuberia) = fd_desc_tuberia(entrada & 0xff) {
             if !user_buffer_ok(arg, 4) {
                 return (-14i64) as u64; // -EFAULT
@@ -6483,6 +6588,11 @@ unsafe fn linux_read(fd: u64, bufer: u64, cuenta: u64) -> u64 {
     // expiraciones de 64 bits, no como tuberia.
     if let Some(instancia) = fd_desc_timerfd(descripcion) {
         return linux_read_timerfd(slot, instancia, bufer, cuenta);
+    }
+    // M-591: un fd memfd se lee desde su posicion
+    // compartida, como un archivo regular en memoria.
+    if let Some(instancia) = fd_desc_memfd(descripcion) {
+        return linux_read_memfd(slot, instancia, bufer, cuenta);
     }
     if !fd_desc_lectura(descripcion) {
         return (-9i64) as u64; // -EBADF: extremo de escritura
@@ -6942,6 +7052,11 @@ fn epoll_listos(slot: usize, descripcion: u64) -> u32 {
             listos |= OUT;
         }
         return listos;
+    }
+    if fd_desc_memfd(descripcion).is_some() {
+        // M-591: un archivo regular siempre esta listo
+        // para leer y escribir, como Linux.
+        return IN | OUT;
     }
     if let Some(instancia) = fd_desc_timerfd(descripcion) {
         // M-588: EPOLLIN si hay expiraciones pendientes
@@ -8231,6 +8346,40 @@ unsafe fn linux_readv(fd: u64, iov: u64, cuenta: u64) -> u64 {
         PROC_TIMERFD_PENDIENTES[slot][instancia]
             .store(0, Ordering::Relaxed);
         pendientes
+    } else if let Some(instancia) = fd_desc_memfd(descripcion) {
+        // M-591: readv reparte desde la posicion
+        // compartida y la avanza lo leido, como read.
+        if total == 0 {
+            return 0;
+        }
+        let len = PROC_MEMFD_LEN[slot][instancia]
+            .load(Ordering::Relaxed);
+        let pos = PROC_MEMFD_POS[slot][instancia]
+            .load(Ordering::Relaxed);
+        if pos >= len {
+            return 0; // EOF, como Linux
+        }
+        let n = total.min(len - pos);
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+            return (-14i64) as u64; // -EFAULT: sin mover pos
+        }
+        let mut hecho: u64 = 0;
+        for i in 0..cuenta {
+            if hecho >= n {
+                break;
+            }
+            let trozo = longitudes[i].min(n - hecho);
+            for j in 0..trozo {
+                let byte = PROC_MEMFD_DATA[slot][instancia]
+                    [(pos + hecho + j) as usize]
+                    .load(Ordering::Relaxed);
+                ptr::write_volatile((bases[i] + j) as *mut u8, byte);
+            }
+            hecho += trozo;
+        }
+        PROC_MEMFD_POS[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+        return n;
     } else {
         // Consola, tuberia o fd no legible: abajo.
         if !fd_desc_lectura(descripcion) {
@@ -8357,6 +8506,58 @@ unsafe fn linux_writev(fd: u64, iov: u64, cuenta: u64) -> u64 {
             .store(contador + valor, Ordering::Relaxed);
         return 8;
     }
+    // M-591: writev junta en la posicion compartida,
+    // extiende la longitud con hueco en cero y respeta
+    // la capacidad declarada y los sellos, como write.
+    if let Some(instancia) = fd_desc_memfd(descripcion) {
+        if total == 0 {
+            return 0;
+        }
+        let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+            .load(Ordering::Relaxed);
+        if sellos & 0x18 != 0 {
+            return (-1i64) as u64; // -EPERM: sello escritura
+        }
+        let pos = PROC_MEMFD_POS[slot][instancia]
+            .load(Ordering::Relaxed);
+        if pos >= MEMFD_CAP as u64 {
+            return (-28i64) as u64; // -ENOSPC declarado
+        }
+        let n = total.min(MEMFD_CAP as u64 - pos);
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+            return (-14i64) as u64; // -EFAULT: sin copiar
+        }
+        let len = PROC_MEMFD_LEN[slot][instancia]
+            .load(Ordering::Relaxed);
+        if pos > len {
+            for i in len..pos {
+                PROC_MEMFD_DATA[slot][instancia][i as usize]
+                    .store(0, Ordering::Relaxed);
+            }
+        }
+        let mut hecho: u64 = 0;
+        for i in 0..cuenta {
+            if hecho >= n {
+                break;
+            }
+            let trozo = longitudes[i].min(n - hecho);
+            for j in 0..trozo {
+                let byte =
+                    ptr::read_volatile((bases[i] + j) as *const u8);
+                PROC_MEMFD_DATA[slot][instancia]
+                    [(pos + hecho + j) as usize]
+                    .store(byte, Ordering::Relaxed);
+            }
+            hecho += trozo;
+        }
+        if pos + n > len {
+            PROC_MEMFD_LEN[slot][instancia]
+                .store(pos + n, Ordering::Relaxed);
+        }
+        PROC_MEMFD_POS[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+        return n;
+    }
     // Tuberia: juntar los segmentos en orden al bufer.
     if let Some(tuberia) = fd_desc_tuberia(descripcion) {
         if !fd_desc_escritura(descripcion) {
@@ -8428,6 +8629,306 @@ unsafe fn linux_writev(fd: u64, iov: u64, cuenta: u64) -> u64 {
         hecho += trozo;
     }
     n
+}
+
+
+// ---------------- memfd estilo Linux (M-591) ----------------
+// Vigesima segunda pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574, los
+// descriptores de M-575, las tuberias de M-576, el
+// epoll de M-578, el eventfd de M-581, el poll/ppoll
+// de M-583, el select/pselect6 de M-586, el timerfd
+// de M-588 y el iovec de M-590: memfd_create (319) con
+// lseek (8) y ftruncate (77), el primer archivo
+// buscable detras de la tabla de 16 fds: contenido en
+// memoria por proceso, posicion compartida por los
+// duplicados como la descripcion de Linux y sellos
+// F_ADD_SEALS/F_GET_SEALS de verdad. Cuatro instancias
+// por proceso como descripciones 36+i tras timerfd,
+// capacidad fija declarada de 4096 bytes por instancia
+// (Linux crece sin ese tope; aqui escribir mas alla da
+// -28 ENOSPC declarado y ftruncate mayor da -27 EFBIG
+// declarado, sin fingir crecimiento).
+// Semantica de Linux declarada, sin fingir:
+//   memfd_create acepta MFD_CLOEXEC (1) y
+//     MFD_ALLOW_SEALING (2); MFD_HUGETLB (4) y cualquier
+//     otro bit dan -22 EINVAL declarado sin crear nada
+//     (sin paginas enormes todavia), nombre malo -14
+//     EFAULT sin crear nada y nombre sin NUL en 256
+//     bytes -22 declarado; tabla llena o sin instancia
+//     libre -24 EMFILE sin crear nada. Nace vacio, con
+//     posicion 0, O_RDWR y O_NONBLOCK apagado.
+//   read/write y readv/writev (M-590) operan desde la
+//     posicion compartida: leer al fin da 0 EOF,
+//     escribir extiende la longitud con el hueco en
+//     cero, parcial legal hasta la capacidad, cuenta 0
+//     da 0 tras validar el fd y puntero malo -14 sin
+//     mover posicion ni copiar nada.
+//   lseek SEEK_SET/CUR/END devuelve la posicion nueva;
+//     resultado negativo o whence malo -22 sin moverla,
+//     buscar mas alla del fin es legal como Linux (la
+//     escritura posterior respeta la capacidad
+//     declarada). Sobre consola, tuberia, eventfd,
+//     timerfd y fd epoll da -29 ESPIPE como Linux, y fd
+//     malo -9 manda primero.
+//   ftruncate acorta y alarga de verdad (lo alargado
+//     nace en cero, la posicion no se mueve); longitud
+//     negativa -22, mayor que la capacidad -27 EFBIG
+//     declarado, sobre lo que no es memfd -22 como
+//     Linux y fd malo -9.
+//   Sellos: sin MFD_ALLOW_SEALING, F_GET_SEALS dice
+//     F_SEAL_SEAL y F_ADD_SEALS da -1 EPERM, como Linux;
+//     con el, F_ADD_SEALS suma SEAL/SHRINK/GROW/WRITE/
+//     FUTURE_WRITE (bit desconocido -22, con F_SEAL_SEAL
+//     puesto -1), WRITE/FUTURE_WRITE frenan write y
+//     writev con -1 EPERM y SHRINK/GROW frenan el
+//     ftruncate en su direccion con -1, sin efectos.
+//   Readiness de archivo regular: EPOLLIN y EPOLLOUT
+//     siempre en epoll/poll/select, como Linux; ioctl
+//     FIONREAD dice los bytes desde la posicion al fin
+//     y el resto -25 ENOTTY; fcntl F_GETFL dice O_RDWR
+//     y F_GETPIPE_SZ -22 honestos. Cerrar el ultimo
+//     descriptor libera la instancia quitando su
+//     vigilancia epoll y una nueva nace vacia sin
+//     sellos heredados.
+// Limites honestos: capacidad fija declarada de 4096
+// bytes y 4 instancias por proceso, sin MFD_HUGETLB,
+// sin mmap del memfd todavia (mmap sigue anonimo de
+// M-555), sin nombre visible en /proc porque no hay
+// /proc, sin archivos de disco ni sockets todavia y el
+// runtime Go aun no corre: le faltan clone/hilos de
+// verdad y una arena mayor; sin WiFi real todavia.
+fn fd_desc_memfd(descripcion: u64) -> Option<usize> {
+    if (36..36 + MEMFD_SLOTS as u64).contains(&descripcion) {
+        Some((descripcion - 36) as usize)
+    } else {
+        None
+    }
+}
+
+unsafe fn linux_memfd_create(nombre: u64, banderas: u64) -> u64 {
+    // Solo MFD_CLOEXEC (1) y MFD_ALLOW_SEALING (2);
+    // MFD_HUGETLB (4) declarado sin paginas enormes.
+    if banderas & !0x3 != 0 {
+        return (-22i64) as u64; // -EINVAL: sin crear nada
+    }
+    // Nombre: cadena valida con NUL en 256 bytes.
+    let mut cerrado = false;
+    for i in 0..256u64 {
+        if !user_buffer_ok(nombre + i, 1) {
+            return (-14i64) as u64; // -EFAULT: sin crear nada
+        }
+        if ptr::read_volatile((nombre + i) as *const u8) == 0 {
+            cerrado = true;
+            break;
+        }
+    }
+    if !cerrado {
+        return (-22i64) as u64; // -EINVAL declarado: largo
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-24i64) as u64; // -EMFILE: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let libres = (0..FD_SLOTS)
+        .filter(|&fd| {
+            PROC_FD[slot][fd].load(Ordering::Relaxed) == 0
+        })
+        .count();
+    if libres == 0 {
+        return (-24i64) as u64; // -EMFILE: sin crear nada
+    }
+    let mut elegida = None;
+    for instancia in 0..MEMFD_SLOTS {
+        if fd_descripcion_refs(slot, 36 + instancia as u64) == 0 {
+            elegida = Some(instancia);
+            break;
+        }
+    }
+    let instancia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    // Nace vacio y limpio: nada se hereda del hueco.
+    for i in 0..MEMFD_CAP {
+        PROC_MEMFD_DATA[slot][instancia][i]
+            .store(0, Ordering::Relaxed);
+    }
+    PROC_MEMFD_LEN[slot][instancia].store(0, Ordering::Relaxed);
+    PROC_MEMFD_POS[slot][instancia].store(0, Ordering::Relaxed);
+    PROC_MEMFD_SELLOS[slot][instancia].store(0, Ordering::Relaxed);
+    PROC_MEMFD_PERMITE_SELLOS[slot][instancia].store(
+        if banderas & 0x2 != 0 { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
+    let descripcion = 36 + instancia as u64;
+    PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize]
+        .store(0, Ordering::Relaxed);
+    fd_asignar(slot, 0, descripcion, banderas & 0x1 != 0)
+}
+
+unsafe fn linux_read_memfd(
+    slot: usize,
+    instancia: usize,
+    bufer: u64,
+    cuenta: u64,
+) -> u64 {
+    if cuenta == 0 {
+        return 0;
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    let pos = PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed);
+    if pos >= len {
+        return 0; // EOF, como Linux
+    }
+    let n = cuenta.min(len - pos);
+    if !user_buffer_ok(bufer, n) {
+        return (-14i64) as u64; // -EFAULT: sin mover posicion
+    }
+    for i in 0..n {
+        let byte = PROC_MEMFD_DATA[slot][instancia]
+            [(pos + i) as usize]
+            .load(Ordering::Relaxed);
+        ptr::write_volatile((bufer + i) as *mut u8, byte);
+    }
+    PROC_MEMFD_POS[slot][instancia]
+        .store(pos + n, Ordering::Relaxed);
+    n
+}
+
+// Escritura a memfd: Some(resultado) si el fd es memfd,
+// None si es otra descripcion (consola o tuberia).
+unsafe fn linux_write_memfd(
+    fd: u64,
+    bufer: u64,
+    cuenta: u64,
+) -> Option<u64> {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return None;
+    }
+    let slot = proc_slot(pid);
+    let entrada = fd_entry(slot, fd)?;
+    let instancia = fd_desc_memfd(entrada & 0xff)?;
+    if cuenta == 0 {
+        return Some(0);
+    }
+    let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if sellos & 0x18 != 0 {
+        // F_SEAL_WRITE/FUTURE_WRITE: -EPERM sin copiar.
+        return Some((-1i64) as u64);
+    }
+    let pos = PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed);
+    if pos >= MEMFD_CAP as u64 {
+        return Some((-28i64) as u64); // -ENOSPC declarado
+    }
+    let n = cuenta.min(MEMFD_CAP as u64 - pos);
+    if !user_buffer_ok(bufer, n) {
+        return Some((-14i64) as u64); // -EFAULT: sin copiar
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    if pos > len {
+        // Hueco entre el fin y la posicion: en cero.
+        for i in len..pos {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+    }
+    for i in 0..n {
+        let byte = ptr::read_volatile((bufer + i) as *const u8);
+        PROC_MEMFD_DATA[slot][instancia][(pos + i) as usize]
+            .store(byte, Ordering::Relaxed);
+    }
+    if pos + n > len {
+        PROC_MEMFD_LEN[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
+    PROC_MEMFD_POS[slot][instancia]
+        .store(pos + n, Ordering::Relaxed);
+    Some(n)
+}
+
+fn linux_lseek(fd: u64, desplazamiento: u64, desde: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let instancia = match fd_desc_memfd(entrada & 0xff) {
+        Some(v) => v,
+        // Consola, tuberia, epoll, eventfd y timerfd no
+        // son buscables: -ESPIPE como Linux.
+        None => return (-29i64) as u64,
+    };
+    let base = match desde {
+        0 => 0i64, // SEEK_SET
+        1 => PROC_MEMFD_POS[slot][instancia]
+            .load(Ordering::Relaxed) as i64, // SEEK_CUR
+        2 => PROC_MEMFD_LEN[slot][instancia]
+            .load(Ordering::Relaxed) as i64, // SEEK_END
+        _ => return (-22i64) as u64, // -EINVAL: whence malo
+    };
+    let nueva = match base.checked_add(desplazamiento as i64) {
+        Some(v) if v >= 0 => v,
+        // Negativa o desbordada: -EINVAL sin moverla.
+        _ => return (-22i64) as u64,
+    };
+    PROC_MEMFD_POS[slot][instancia]
+        .store(nueva as u64, Ordering::Relaxed);
+    nueva as u64
+}
+
+fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let instancia = match fd_desc_memfd(entrada & 0xff) {
+        Some(v) => v,
+        // No es archivo regular: -EINVAL como Linux.
+        None => return (-22i64) as u64,
+    };
+    if (longitud as i64) < 0 {
+        return (-22i64) as u64; // -EINVAL: longitud negativa
+    }
+    if longitud > MEMFD_CAP as u64 {
+        return (-27i64) as u64; // -EFBIG: capacidad declarada
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if longitud < len && sellos & 0x2 != 0 {
+        return (-1i64) as u64; // -EPERM: F_SEAL_SHRINK
+    }
+    if longitud > len && sellos & 0x4 != 0 {
+        return (-1i64) as u64; // -EPERM: F_SEAL_GROW
+    }
+    if longitud > len {
+        // Lo alargado nace en cero, como Linux.
+        for i in len..longitud {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+    }
+    PROC_MEMFD_LEN[slot][instancia]
+        .store(longitud, Ordering::Relaxed);
+    0
 }
 
 // ---------------- futex minimo estilo Linux (M-557) ----------------
@@ -8792,8 +9293,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 73,
-//     0x000C004F), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 74,
+//     0x000C0050), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -8825,8 +9326,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.73",
-        b"#73 ChaseOS ABI 0x000C004F",
+        b"12.74",
+        b"#74 ChaseOS ABI 0x000C0050",
         b"x86_64",
         b"(none)",
     ];
@@ -9538,6 +10039,23 @@ extern "C" fn chase_linux_syscall_handler(
             // sin SIGPIPE entregada todavia (M-590).
             linux_writev(arg1, arg2, arg3)
         },
+        319 => unsafe {
+            // memfd_create(nombre, banderas): archivo en
+            // memoria buscable con sellos, capacidad
+            // declarada de 4096 bytes (M-591).
+            linux_memfd_create(arg1, arg2)
+        },
+        8 => {
+            // lseek(fd, desplazamiento, desde): solo
+            // memfd es buscable; el resto -ESPIPE (M-591).
+            linux_lseek(arg1, arg2, arg3)
+        }
+        77 => {
+            // ftruncate(fd, longitud): acorta y alarga
+            // el memfd de verdad, sellos mediante
+            // (M-591).
+            linux_ftruncate(arg1, arg2)
+        }
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
@@ -9552,6 +10070,11 @@ extern "C" fn chase_linux_syscall_handler(
                 return resultado;
             }
             if let Some(resultado) = linux_write_timerfd(arg1) {
+                return resultado;
+            }
+            if let Some(resultado) =
+                unsafe { linux_write_memfd(arg1, arg2, arg3) }
+            {
                 return resultado;
             }
             if let Some(resultado) =
@@ -10845,7 +11368,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004f",
+    "cmp rax, 0x000c0050",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -20351,6 +20874,15 @@ unsafe fn report_loader() {
     // parciales, parciales legales, EPIPE sin SIGPIPE,
     // y sale 111 por exit_group.
     let vec_elf = loader_run(b"VEC.ELF");
+    // M-591: MEMFD.ELF (init-memfd/memfd.c, -pie)
+    // verifica memfd desde anillo 3: memfd_create con
+    // banderas y nombre exactos, read/write y
+    // readv/writev desde la posicion compartida,
+    // lseek y ftruncate reales, sellos que frenan de
+    // verdad, readiness de archivo regular, dup
+    // compartiendo posicion y contenido, capacidad e
+    // instancias declaradas, y sale 112 por exit_group.
+    let memfd_elf = loader_run(b"MEMFD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -20670,6 +21202,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_IOVEC_OK\n");
     } else {
         print("cargador: la verificacion iovec Linux no paso, sin OK\n");
+    }
+    // M-591: el marcador memfd solo sale si MEMFD.ELF
+    // salio 112 (memfd_create/lseek/ftruncate
+    // verificados en anillo 3 sobre descriptores,
+    // iovec, epoll, poll y select) y el nucleo sigue
+    // vivo en la version nueva.
+    if memfd_elf == Ok(112) && alive_version == SYSCALL_VERSION {
+        print("cargador: memfd Linux memfd_create/lseek/ftruncate verificadas, archivo buscable en memoria con sellos\n");
+        serial_write("CHASEOS_RUST_LINUX_MEMFD_OK\n");
+    } else {
+        print("cargador: la verificacion memfd Linux no paso, sin OK\n");
     }
 }
 

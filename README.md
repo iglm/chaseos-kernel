@@ -3988,3 +3988,62 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m590-iovec-2026-12-25.log`.
+
+- **memfd estilo Linux** (M-591, marcador
+  `CHASEOS_RUST_LINUX_MEMFD_OK`, versión de la
+  ventanilla `0x000C0050`): vigésima segunda pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras el iovec de M-590. Son
+  `memfd_create` (319) con `lseek` (8) y `ftruncate`
+  (77): el primer archivo buscable en memoria sobre
+  la tabla de 16 fds, con posición compartida por los
+  duplicados y sellos `F_ADD_SEALS`/`F_GET_SEALS` de
+  verdad. Capacidad fija declarada de 4096 bytes y 4
+  instancias por proceso (Linux crece sin ese tope):
+  escribir más allá da -28 ENOSPC declarado y
+  `ftruncate` mayor da -27 EFBIG declarado, sin
+  fingir crecimiento. `MFD_CLOEXEC` y
+  `MFD_ALLOW_SEALING` aceptados; `MFD_HUGETLB` y otro
+  bit -22 declarado, nombre malo -14 sin crear nada,
+  tabla llena o sin instancia libre -24. `read`/
+  `write` y `readv`/`writev` desde la posición
+  compartida, hueco en cero al escribir más allá del
+  fin, EOF 0 y puntero malo -14 sin mover la
+  posición. `lseek` SET/CUR/END con negativa o
+  whence malo -22 sin moverla y -29 ESPIPE sobre
+  consola y tubería; `ftruncate` acorta y alarga en
+  cero sin mover la posición y sobre lo que no es
+  memfd -22. Sellos: sin `MFD_ALLOW_SEALING`,
+  `F_GET_SEALS` dice `F_SEAL_SEAL` y `F_ADD_SEALS`
+  -1 EPERM como Linux; con él, WRITE/FUTURE_WRITE
+  frenan la escritura y SHRINK/GROW el `ftruncate`
+  en su dirección, todo con -1 y sin efectos.
+  Readiness de archivo regular: EPOLLIN y EPOLLOUT
+  siempre en epoll/poll/select; `FIONREAD` dice los
+  bytes desde la posición al fin. La prueba es
+  `init-memfd/memfd.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `MEMFD.ELF` de 14208 bytes, clusters 4800 a 4813,
+  código 5314, datos 4864, entrada 8056; desde
+  anillo 3 verifica todo lo anterior, el llenado
+  entero de la capacidad con parcial al borde, las
+  instancias declaradas y la tabla llena, y sale 112
+  por `exit_group` con 141 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 378 a
+  387, y con VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+  FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+  MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 111/110/109/108/107/106/105/104/
+  103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/
+  90 en la misma corrida. Suite: 142 marcadores
+  derivados, 141 exigibles en QEMU y 1 exento ath9k
+  de hardware real, segunda medición 1003 ticks/s.
+  Límites honestos: capacidad e instancias fijas
+  declaradas, sin `MFD_HUGETLB`, sin `mmap` del
+  memfd todavía, sin archivos de disco ni sockets
+  todavía; la arena `mmap` sigue acotada tras la
+  imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m591-memfd-2026-12-25.log`.

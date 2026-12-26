@@ -2568,6 +2568,62 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6cd. ✅ M-591 memfd estilo Linux (2026-12-25):
+   vigésima segunda pieza de la capa mínima Linux
+   para el runtime Go, tras el iovec de M-590:
+   memfd_create (319) con lseek (8) y ftruncate
+   (77), primer archivo buscable en memoria sobre
+   la tabla de 16 fds, posición compartida por dup
+   y sellos F_ADD_SEALS/F_GET_SEALS de verdad.
+   Capacidad fija declarada de 4096 bytes y 4
+   instancias por proceso: escribir más allá -28
+   ENOSPC declarado y ftruncate mayor -27 EFBIG
+   declarado, sin fingir crecimiento.
+   MFD_CLOEXEC/MFD_ALLOW_SEALING exactos,
+   MFD_HUGETLB -22 declarado, nombre malo -14 sin
+   crear, tabla llena o sin instancia -24.
+   read/write y readv/writev desde la posición,
+   hueco en cero, EOF 0, puntero malo -14 sin
+   moverla; lseek SET/CUR/END con negativa o
+   whence malo -22 sin moverla y ESPIPE -29 sobre
+   consola y tubería; ftruncate acorta y alarga
+   en cero sin mover la posición, no memfd -22.
+   Sellos WRITE/FUTURE_WRITE y SHRINK/GROW
+   frenando con -1 EPERM y sin ALLOW_SEALING
+   F_SEAL_SEAL como Linux; readiness de archivo
+   regular EPOLLIN/EPOLLOUT en epoll/poll/select
+   y FIONREAD desde la posición. MEMFD.ELF
+   (init-memfd/memfd.c, -pie, 14208 bytes,
+   clusters 4800 a 4813, código 5314, datos 4864,
+   entrada 8056) verifica todo eso en anillo 3,
+   códigos de fallo 378 a 387 y sale 112 por
+   exit_group, 141 llamadas, cs puerta 0x0043;
+   VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+   SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+   TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   111/110/109/108/107/106/105/104/103/102/101/
+   100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_MEMFD_OK, versión
+   0x000C0050. Suite: 142 derivados, 141
+   exigibles, 1 exento ath9k, 1003 ticks/s.
+   Límites: capacidad e instancias fijas
+   declaradas, sin MFD_HUGETLB, sin mmap del
+   memfd todavía, sin archivos de disco/sockets
+   todavía; sin clone ni hilos de verdad todavía;
+   arena mmap acotada tras la imagen, el runtime
+   Go todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m591-memfd-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
