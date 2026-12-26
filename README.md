@@ -6628,3 +6628,59 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m669-duro-2026-12-26.log`.
+
+- **nodo especial de la raíz estilo Linux**
+  (M-671, marcador `CHASEOS_RUST_LINUX_MKNOD_OK`,
+  versión de la ventanilla `0x000C0080`): sexagésima
+  cuarta pieza de la capa mínima de llamadas Linux,
+  tras el enlace duro de M-669. `mknod` (133) y
+  `mknodat` (259) sobre la única raíz `/` declarada,
+  sin namespace de archivos montado todavía: todo lo
+  que resuelve a la raíz ya existe y da -17 EEXIST, y
+  no hay nodo nuevo que crear sin fingir. Medido con
+  syscall cruda en el Linux real sobre directorio
+  temporal propio (uid 0): el modo se valida primero
+  y entero, truncado a u32, tipo válido 0, 010000
+  fifo, 020000 carácter, 060000 bloque, 0100000
+  regular y 0140000 socket; tipo 040000 directorio
+  da -1 EPERM mandando incluso sobre ruta nula, vacía
+  o larga y sobre el dirfd, y cualquier otro tipo da
+  -22 EINVAL también mandando primero. Con modo
+  válido: existente -17 por `/`, `.`, `..`, doble
+  barra y barra final, también archivo, enlace y
+  colgante; nombre nuevo real sí se crea fifo,
+  regular, sin tipo, socket y 255 exactos con modo y
+  no-umask (aquí sin namespace sin éxito declarado,
+  ausente sigue -2; carácter y bloque a nombre nuevo
+  dieron -1 EPERM en el contenedor medido sin
+  capacidad de crear dispositivos, aquí lo ausente
+  sigue -2 declarado), barra final sobre nombre
+  nuevo -2, archivo como componente -20 ENOTDIR
+  (aquí lo ausente sigue -2 declarado), vacía o
+  ausente -2 ENOENT, nula o mala -14 EFAULT,
+  componente de más de 255 -36 ENAMETOOLONG y dev y
+  argumentos extra ignorados. `mknodat`: tras el
+  modo, ruta vacía -2 y nula -14 antes que el dirfd,
+  dirfd malo relativo -9 EBADF (también con
+  componente largo), absoluto ignora el dirfd, consola
+  relativa -20 ENOTDIR, dirfd de directorio y O_PATH
+  valen y el dirfd se trunca a int. La prueba es
+  `init-directorio/nodo.c`: `NODO.ELF` de 13984 bytes,
+  clusters 8494 a 8507; corre el último, desde anillo
+  3 verifica todo eso sin mover estado y sale 154 por
+  `exit_group`, códigos de fallo 732 a 738, con
+  DURO/SIMBOL/RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo
+  153/152/151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 184 marcadores
+  derivados, 183 exigibles en QEMU y 1 exento ath9k
+  de hardware real, medición 1003 ticks/s. Límites
+  honestos: solo la raíz resuelve y ya existe, así
+  que crear el nodo nunca tiene éxito por ruta
+  todavía, sin persistencia entre arranques, la
+  arena sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m671-nodo-2026-12-26.log`.

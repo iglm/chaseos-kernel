@@ -5099,3 +5099,76 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    artefacto de registro de la corrida,
    y podar la cola viva, que sigue por
    encima del umbral de 50 completadas.
+
+6dt. ✅ M-671 nodo especial de la raíz
+   estilo Linux (mknod 133 y mknodat 259
+   sobre la única raíz declarada sin
+   namespace todavía, todo lo que
+   resuelve a la raíz ya existe y da
+   -17 EEXIST sin nodo nuevo que crear
+   sin fingir, medido con syscall cruda
+   en el Linux real sobre directorio
+   temporal propio uid 0: el modo se
+   valida primero y entero truncado a
+   u32 tipo válido 0 010000 fifo 020000
+   carácter 060000 bloque 0100000
+   regular 0140000 socket, tipo 040000
+   directorio -1 EPERM mandando incluso
+   sobre ruta nula vacía o larga y sobre
+   el dirfd y cualquier otro tipo -22
+   EINVAL también mandando primero, con
+   modo válido existente -17 por barra
+   punto punto-punto doble barra y barra
+   final también archivo enlace y
+   colgante, nombre nuevo real sí se
+   crea fifo regular sin tipo socket y
+   255 exactos con modo y no-umask aquí
+   sin namespace ausente sigue -2
+   declarado carácter y bloque a nombre
+   nuevo -1 en el contenedor medido sin
+   capacidad de dispositivos aquí
+   ausente -2 declarado, barra final
+   sobre nombre nuevo -2 archivo como
+   componente -20 aquí ausente -2
+   declarado vacía/ausente -2 nula/mala
+   -14 componente mayor de 255 -36 dev
+   y extra ignorados, mknodat tras el
+   modo ruta vacía -2 y nula -14 antes
+   que el dirfd dirfd malo relativo -9
+   también con componente largo absoluto
+   ignora dirfd consola relativa -20
+   dirfd directorio y O_PATH valen
+   dirfd truncado a int; NODO.ELF de
+   13984 bytes, clusters 8494 a 8507)
+   verifica todo eso en anillo 3
+   corriendo el último sin mover estado,
+   códigos de fallo 732 a 738 y sale 154
+   por exit_group;
+   DURO/SIMBOL/RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos
+   153/152/151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_MKNOD_OK,
+   versión 0x000C0080. Suite: 184
+   derivados, 183 exigibles, 1 exento
+   ath9k, 1003 ticks/s. Límites: solo la
+   raíz resuelve y ya existe, así que
+   crear el nodo nunca tiene éxito por
+   ruta todavía, sin persistencia, arena
+   mmap acotada tras la imagen, el runtime
+   Go todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m671-nodo-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad
+   o agrandar la ventana/arena para la
+   imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por
+   chip sigue esperando hardware real.
+   Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que
+   la regresión local pasa completa,
+   cuando se pueda leer el artefacto de
+   registro de la corrida, y podar la cola
+   viva, que sigue por encima del umbral
+   de 50 completadas.

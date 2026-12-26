@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007F (etapa 12, revision 115:
+//   3 version: devuelve 0x000C0080 (etapa 12, revision 116:
 //     M-669 link/linkat estilo Linux,
 //     verificado contra el Linux real tras M-668
 //     symlink/symlinkat estilo Linux,
@@ -3442,7 +3442,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007F;
+const SYSCALL_VERSION: u64 = 0x000C_0080;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9516,6 +9516,113 @@ unsafe fn linux_linkat(
     linux_link_comun(dirfd_vieja, vieja, dirfd_nueva, nueva)
 }
 
+// ---------------- nodo especial raiz (M-671) ----------------
+// Sexagesima cuarta pieza de la capa
+// minima de llamadas Linux, tras el
+// enlace duro de M-669: mknod (133) y
+// mknodat (259) sobre la unica raiz
+// "/" declarada, sin namespace montado
+// todavia: todo lo que resuelve a la
+// raiz ya existe y da -17 EEXIST, y no
+// hay nodo nuevo que crear sin fingir.
+// Medido con syscall cruda en el Linux
+// real sobre directorio temporal propio
+// (uid 0): el modo se valida primero y
+// entero, truncado a u32: tipo (modo y
+// 0170000) valido 0 y 010000 fifo,
+// 020000 caracter, 060000 bloque,
+// 0100000 regular y 0140000 socket;
+// tipo 040000 directorio da -1 EPERM
+// mandando incluso sobre ruta nula,
+// vacia o larga y sobre el dirfd, y
+// cualquier otro tipo (030000, 050000,
+// 070000, 0110000, 0120000 enlace, -1 y
+// enorme) da -22 EINVAL tambien
+// mandando primero. Con modo valido:
+// existente -17 EEXIST por "/", ".",
+// "..", doble barra y barra final,
+// tambien archivo, enlace y colgante;
+// nombre nuevo real si se crea fifo,
+// regular, sin tipo (queda regular),
+// socket y 255 exactos, con modo y
+// no-umask y setuid/setgid/sticky
+// guardados en el real (aqui sin
+// namespace sin exito declarado,
+// ausente sigue -2; caracter y bloque
+// a nombre nuevo dieron -1 EPERM en el
+// contenedor medido sin capacidad de
+// crear dispositivos, aqui lo ausente
+// sigue -2 declarado), barra final
+// sobre nombre nuevo -2, archivo como
+// componente -20 ENOTDIR (aqui lo
+// ausente sigue -2 declarado), vacia o
+// ausente -2 ENOENT, nula o mala -14
+// EFAULT, componente de mas de 255 -36
+// ENAMETOOLONG y dev y argumentos extra
+// ignorados para tipos que no son
+// dispositivo. mknodat: tras el modo,
+// ruta vacia -2 y nula -14 antes que el
+// dirfd, dirfd malo relativo -9 EBADF
+// (tambien con componente largo),
+// absoluto ignora el dirfd, consola
+// relativa -20 ENOTDIR, dirfd de
+// directorio y O_PATH valen y el dirfd
+// se trunca a int. Limites honestos:
+// solo la raiz resuelve y ya existe, sin
+// persistencia; sin WiFi real todavia.
+unsafe fn linux_mknod_modo(modo: u64) -> u64 {
+    // El modo manda primero y entero:
+    // solo el tipo decide, truncado a
+    // u32 como mode_t en el real.
+    match (modo as u32) & 0o170000 {
+        0 | 0o010000 | 0o020000 | 0o060000 | 0o100000
+        | 0o140000 => 0,
+        0o040000 => (-1i64) as u64, // -EPERM: directorio
+        _ => (-22i64) as u64,       // -EINVAL: tipo malo
+    }
+}
+
+unsafe fn linux_mknod(ruta: u64, modo: u64, _dev: u64) -> u64 {
+    let error = linux_mknod_modo(modo);
+    if error != 0 {
+        return error;
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-17i64) as u64 // -EEXIST: la raiz ya existe
+}
+
+unsafe fn linux_mknodat(
+    dirfd: u64,
+    ruta: u64,
+    modo: u64,
+    _dev: u64,
+) -> u64 {
+    // Modo primero; luego primer byte de
+    // la ruta (vacia -2 y nula -14 antes
+    // que el dirfd) y el dirfd, como el
+    // Linux medido.
+    let error = linux_mknod_modo(modo);
+    if error != 0 {
+        return error;
+    }
+    let (error, primero) = linux_rename_primer_byte(ruta);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd, primero);
+    if error != 0 {
+        return error;
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-17i64) as u64 // -EEXIST: la raiz ya existe
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14700,7 +14807,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 115, 0x000C007F), machine
+//     (etapa 12, revision 116, 0x000C0080), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14763,8 +14870,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.115"),
-        (3, b"#115 ChaseOS ABI 0x000C007F"),
+        (2, b"12.116"),
+        (3, b"#116 ChaseOS ABI 0x000C0080"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16151,6 +16258,17 @@ extern "C" fn chase_linux_syscall_handler(
             // declarada (M-669).
             linux_linkat(arg1, arg2, arg3, arg4, arg5)
         },
+        133 => unsafe {
+            // mknod(ruta, modo, dev): la raiz
+            // declarada ya existe, -EEXIST
+            // (M-671).
+            linux_mknod(arg1, arg2, arg3)
+        },
+        259 => unsafe {
+            // mknodat(dirfd, ruta, modo, dev):
+            // raiz declarada (M-671).
+            linux_mknodat(arg1, arg2, arg3, arg4)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -17357,7 +17475,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007f",
+    "cmp rax, 0x000c0080",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27214,6 +27332,14 @@ unsafe fn report_loader() {
     // 153. Corre el ultimo, tras
     // SIMBOL.ELF, y no mueve estado.
     let duro_elf = loader_run(b"DURO.ELF");
+    // M-671: NODO.ELF (init-directorio/
+    // nodo.c, -pie) verifica mknod y
+    // mknodat desde anillo 3: la raiz
+    // declarada ya existe y da -EEXIST,
+    // errores medidos y salida 154. Corre
+    // el ultimo, tras DURO.ELF, y no
+    // mueve estado.
+    let nodo_elf = loader_run(b"NODO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27951,6 +28077,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_LINK_OK\n");
     } else {
         print("cargador: la verificacion enlace duro raiz Linux no paso, sin OK\n");
+    }
+    // M-671: el marcador nodo especial
+    // raiz solo sale si NODO.ELF salio
+    // 154 y el nucleo sigue vivo en la
+    // version nueva.
+    if nodo_elf == Ok(154) && alive_version == SYSCALL_VERSION {
+        print("cargador: nodo especial raiz Linux verificado, mknod/mknodat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_MKNOD_OK\n");
+    } else {
+        print("cargador: la verificacion nodo especial raiz Linux no paso, sin OK\n");
     }
 }
 
