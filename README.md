@@ -5039,3 +5039,72 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m613-prioridad-2026-12-26.log`.
+
+- **política de planificación estilo Linux** (M-614,
+  marcador `CHASEOS_RUST_LINUX_SCHED_GETSCHEDULER_OK`,
+  versión de la ventanilla `0x000C0066`): trigésima
+  octava pieza de la capa mínima de llamadas Linux que
+  el runtime Go espera, tras prioridad nice de M-613.
+  Son `sched_setparam` (142), `sched_getparam` (143),
+  `sched_setscheduler` (144), `sched_getscheduler`
+  (145), `sched_get_priority_max` (146),
+  `sched_get_priority_min` (147) y
+  `sched_rr_get_interval` (148) sobre la tabla de
+  procesos, verificadas contra el Linux real medido
+  con syscall cruda en procesos frescos: todo proceso
+  nace `SCHED_OTHER` (0) con prioridad 0; max/min son
+  99/1 en FIFO (1) y RR (2), 0/0 en OTHER, BATCH (3),
+  IDLE (5), DEADLINE (6) y EXT (7), y -22 EINVAL en
+  4, 8 o negativos; pid y policy se truncan a int de
+  32 bits; pid negativo da -22 EINVAL y pid
+  inexistente -3 ESRCH; `param` nulo da -22 mandando
+  sobre pid inexistente y dirección mala no nula -14
+  EFAULT, mientras en `sched_rr_get_interval` manda
+  el pid y el destino nulo da -14; `sched_getparam`
+  escribe solo el int de prioridad y deja el resto
+  del buffer intacto; OTHER/BATCH/IDLE/EXT exigen
+  prioridad 0, DEADLINE con `sched_param` pelado da
+  -22, FIFO/RR fuera de 1..99 dan -22 y con prioridad
+  válida -1 EPERM sin privilegio; la bandera
+  `SCHED_RESET_ON_FORK` (0x40000000) se guarda y
+  `sched_getscheduler` la devuelve; desde IDLE salir
+  a otra política da -1 EPERM sin cambio y quedarse
+  vale. La prueba es
+  `init-planificador/planificador.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `SCHED.ELF` de 13864 bytes, clusters 6400 a 6413,
+  código 3278, datos 224, entrada 6188; desde anillo
+  3 verifica todo lo anterior y sale 128 por
+  `exit_group` con 79 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 530 a 537, y con
+  PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+  VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/
+  LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 127/126/125/124/123/122/121/120/119/118/
+  117/116/115/114/113/112/111/110/109/108/107/106/
+  105/104/103/102/101/100/99/98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite: 158
+  marcadores derivados, 157 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  1000 ticks/s. Límites honestos: la política se
+  guarda por hueco y nada se hereda del hueco
+  reciclado, pero todavía no pondera el quantum ni el
+  orden del planificador (eso sigue con la prioridad
+  1..4 de la llamada 10 de la casa, declarado);
+  FIFO/RR/DEADLINE reales no se fingen, dan el error
+  medido sin privilegio o sin parámetros de deadline;
+  solo el proceso corriente puede cambiarse a sí
+  mismo y otro existente da -1 EPERM declarado sin
+  modelo de usuarios todavía;
+  `sched_rr_get_interval` devuelve el quantum real de
+  la casa, 10 ms, no los 2 ms medidos en el Linux de
+  desarrollo, porque aquí el quantum real es ese; sin
+  proceso corriente las de pid dan -3 ESRCH; la arena
+  sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m614-planificador-2026-12-26.log`.

@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0065 (etapa 12, revision 89:
+//   3 version: devuelve 0x000C0066 (etapa 12, revision 90:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0065;
+const SYSCALL_VERSION: u64 = 0x000C_0066;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3554,6 +3554,17 @@ static PROC_SID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SL
 // Todavia no pondera el quantum del planificador
 // (eso sigue con PROC_PRIO 1..4, declarado).
 static PROC_NICE: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(20) }; PROC_SLOTS];
+// Politica de planificacion estilo Linux por proceso
+// (M-614): policy completa con SCHED_RESET_ON_FORK
+// si la trae, y prioridad sched_param. Todo proceso
+// nace SCHED_OTHER (0) prioridad 0 y nada se hereda
+// del hueco reciclado. Todavia no pondera el quantum
+// ni el orden del planificador (eso sigue con
+// PROC_PRIO 1..4, declarado).
+static PROC_SCHED_POLICY: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_SCHED_PRIO: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4122,6 +4133,10 @@ fn proc_register_state(state: u64) -> u64 {
     // desplazado como 20); nada se hereda del hueco
     // reciclado.
     PROC_NICE[slot].store(20, Ordering::Relaxed);
+    // M-614: proceso nuevo nace SCHED_OTHER prioridad
+    // 0; nada se hereda del hueco reciclado.
+    PROC_SCHED_POLICY[slot].store(0, Ordering::Relaxed);
+    PROC_SCHED_PRIO[slot].store(0, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7501,6 +7516,230 @@ fn linux_setpriority(which_arg: u64, who_arg: u64, prio_arg: u64) -> u64 {
             PROC_NICE[slot].store(nuevo, Ordering::Relaxed);
         }
     }
+    0
+}
+
+// ---------------- politica planificacion estilo Linux (M-614) ----------------
+// Trigesima octava pieza de la capa minima de
+// llamadas Linux que el runtime Go espera, tras
+// prioridad nice de M-613: sched_setparam (142),
+// sched_getparam (143), sched_setscheduler (144),
+// sched_getscheduler (145),
+// sched_get_priority_max (146),
+// sched_get_priority_min (147) y
+// sched_rr_get_interval (148) sobre la tabla de
+// procesos (PROC_SCHED_POLICY/PROC_SCHED_PRIO,
+// nace OTHER prioridad 0). Semantica calcada del
+// Linux real medido con syscall cruda en procesos
+// frescos en la maquina de desarrollo:
+//   max/min 99/1 en FIFO (1) y RR (2), 0/0 en
+//     OTHER (0), BATCH (3), IDLE (5), DEADLINE (6)
+//     y EXT (7); 4, 8 o negativo -22 EINVAL.
+//   pid y policy se truncan a int de 32 bits.
+//   pid negativo -22 EINVAL en las cinco de pid;
+//     pid inexistente -3 ESRCH; pid 0 el corriente.
+//   param nulo -22 mandando sobre pid inexistente
+//     (medido en getparam/setparam/setscheduler) y
+//     direccion mala no nula -14 EFAULT.
+//     rr_get_interval al reves: el pid manda
+//     (inexistente con destino nulo -3, medido) y
+//     destino nulo o malo -14.
+//   getparam escribe solo el int de prioridad y
+//     deja el resto del buffer intacto (centinela).
+//   OTHER/BATCH/IDLE/EXT exigen prioridad 0, otra
+//     -22; DEADLINE con sched_param pelado -22;
+//     FIFO/RR fuera de 1..99 -22 y valida -1 EPERM
+//     sin privilegio (medido).
+//   SCHED_RESET_ON_FORK (0x40000000) se guarda y
+//     getscheduler la devuelve (medido); otra
+//     bandera o policy invalida -22.
+//   Desde IDLE salir a otra politica -1 EPERM sin
+//     cambio (medido 5->0 y 5->3); quedarse vale.
+// Limites honestos declarados, sin fingir:
+//   - La politica se guarda por hueco pero todavia
+//     no pondera el quantum ni el orden del
+//     planificador: eso sigue con PROC_PRIO 1..4.
+//   - FIFO/RR/DEADLINE reales no se fingen: dan el
+//     error medido sin privilegio o sin parametros
+//     de deadline, y nadie entra en esas politicas.
+//   - Solo el corriente puede cambiarse a si mismo:
+//     setparam/setscheduler sobre otro existente
+//     -1 EPERM declarado sin modelo de usuarios;
+//     leer a otro existente si vale.
+//   - rr_get_interval devuelve el quantum real de
+//     la casa, 10 ms (SCHED_QUANTUM_TICKS 10 a
+//     1000 Hz), no los 2 ms medidos en el Linux de
+//     desarrollo, porque aqui el quantum real es
+//     ese y no se finge otro.
+//   - Sin proceso corriente las de pid dan -3
+//     ESRCH: el nucleo no es un proceso planificado.
+fn linux_sched_slot(pid: i32) -> Result<usize, u64> {
+    if pid < 0 {
+        return Err((-22i64) as u64); // -EINVAL: pid negativo
+    }
+    if pid == 0 {
+        let corriente = CURRENT_PID.load(Ordering::Relaxed);
+        if corriente == 0 {
+            return Err((-3i64) as u64); // -ESRCH: sin proceso
+        }
+        return Ok(proc_slot(corriente));
+    }
+    match linux_proc_buscar(pid) {
+        Some(slot) => Ok(slot),
+        None => Err((-3i64) as u64), // -ESRCH
+    }
+}
+
+unsafe fn linux_sched_leer_param(param: u64) -> Result<i32, u64> {
+    if param == 0 {
+        return Err((-22i64) as u64); // -EINVAL: param nulo medido
+    }
+    if !user_buffer_ok(param, 4) {
+        return Err((-14i64) as u64); // -EFAULT
+    }
+    let mut bytes = [0u8; 4];
+    for i in 0..4u64 {
+        bytes[i as usize] = ptr::read_volatile((param + i) as *const u8);
+    }
+    Ok(i32::from_le_bytes(bytes))
+}
+
+fn linux_sched_base(policy: i32) -> Option<i32> {
+    // Solo SCHED_RESET_ON_FORK acompana a la base.
+    let base = policy & !0x4000_0000i32;
+    if matches!(base, 0 | 1 | 2 | 3 | 5 | 6 | 7) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn linux_sched_prio_valida(base: i32, prio: i32) -> bool {
+    match base {
+        1 | 2 => (1..=99).contains(&prio),
+        6 => false, // DEADLINE pelado: -EINVAL medido
+        _ => prio == 0,
+    }
+}
+
+unsafe fn linux_sched_setparam(pid_arg: u64, param: u64) -> u64 {
+    // Param nulo manda sobre pid inexistente (medido),
+    // pero la direccion mala se mira tras el pid.
+    if param == 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let slot = match linux_sched_slot(pid_arg as u32 as i32) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let prio = match linux_sched_leer_param(param) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let corriente = CURRENT_PID.load(Ordering::Relaxed);
+    if corriente == 0 || slot != proc_slot(corriente) {
+        return (-1i64) as u64; // -EPERM: otro, declarado
+    }
+    let policy = PROC_SCHED_POLICY[slot].load(Ordering::Relaxed) as u32 as i32;
+    let base = linux_sched_base(policy).unwrap_or(0);
+    if !linux_sched_prio_valida(base, prio) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    PROC_SCHED_PRIO[slot].store(prio as u32 as u64, Ordering::Relaxed);
+    0
+}
+
+unsafe fn linux_sched_getparam(pid_arg: u64, param: u64) -> u64 {
+    if param == 0 {
+        return (-22i64) as u64; // -EINVAL: nulo manda (medido)
+    }
+    let slot = match linux_sched_slot(pid_arg as u32 as i32) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !user_buffer_ok(param, 4) {
+        return (-14i64) as u64; // -EFAULT sin escribir
+    }
+    // Solo el int de prioridad; el resto intacto.
+    let prio = PROC_SCHED_PRIO[slot].load(Ordering::Relaxed) as u32;
+    for i in 0..4u64 {
+        ptr::write_volatile((param + i) as *mut u8, (prio >> (8 * i)) as u8);
+    }
+    0
+}
+
+unsafe fn linux_sched_setscheduler(pid_arg: u64, policy_arg: u64, param: u64) -> u64 {
+    if param == 0 {
+        return (-22i64) as u64; // -EINVAL: nulo manda (medido)
+    }
+    let slot = match linux_sched_slot(pid_arg as u32 as i32) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let prio = match linux_sched_leer_param(param) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let policy = policy_arg as u32 as i32;
+    let base = match linux_sched_base(policy) {
+        Some(v) => v,
+        None => return (-22i64) as u64, // -EINVAL
+    };
+    if !linux_sched_prio_valida(base, prio) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let corriente = CURRENT_PID.load(Ordering::Relaxed);
+    if corriente == 0 || slot != proc_slot(corriente) {
+        return (-1i64) as u64; // -EPERM: otro, declarado
+    }
+    // FIFO/RR validas sin privilegio: -EPERM medido.
+    if matches!(base, 1 | 2) {
+        return (-1i64) as u64; // -EPERM
+    }
+    // Desde IDLE no se sale a otra politica sin
+    // privilegio: -EPERM sin cambio (medido).
+    let actual = PROC_SCHED_POLICY[slot].load(Ordering::Relaxed) as u32 as i32;
+    if linux_sched_base(actual) == Some(5) && base != 5 {
+        return (-1i64) as u64; // -EPERM
+    }
+    PROC_SCHED_POLICY[slot].store(policy as u32 as u64, Ordering::Relaxed);
+    PROC_SCHED_PRIO[slot].store(prio as u32 as u64, Ordering::Relaxed);
+    0
+}
+
+fn linux_sched_getscheduler(pid_arg: u64) -> u64 {
+    match linux_sched_slot(pid_arg as u32 as i32) {
+        Ok(slot) => PROC_SCHED_POLICY[slot].load(Ordering::Relaxed),
+        Err(e) => e,
+    }
+}
+
+fn linux_sched_prioridad_limite(policy_arg: u64, maximo: bool) -> u64 {
+    match policy_arg as u32 as i32 {
+        1 | 2 => {
+            if maximo {
+                99
+            } else {
+                1
+            }
+        }
+        0 | 3 | 5 | 6 | 7 => 0,
+        _ => (-22i64) as u64, // -EINVAL
+    }
+}
+
+unsafe fn linux_sched_rr_get_interval(pid_arg: u64, destino: u64) -> u64 {
+    // El pid manda sobre el destino (medido).
+    if let Err(e) = linux_sched_slot(pid_arg as u32 as i32) {
+        return e;
+    }
+    if !user_buffer_ok(destino, 16) {
+        return (-14i64) as u64; // -EFAULT sin escribir
+    }
+    // Quantum real de la casa: 10 ticks a 1000 Hz =
+    // 10 ms, declarado frente a los 2 ms de Linux.
+    ptr::write_volatile(destino as *mut i64, 0);
+    ptr::write_volatile((destino + 8) as *mut i64, 10_000_000);
     0
 }
 
@@ -11991,8 +12230,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 89,
-//     0x000C0065), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 90,
+//     0x000C0066), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -12024,8 +12263,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.89",
-        b"#89 ChaseOS ABI 0x000C0065",
+        b"12.90",
+        b"#90 ChaseOS ABI 0x000C0066",
         b"x86_64",
         b"(none)",
     ];
@@ -13030,6 +13269,40 @@ extern "C" fn chase_linux_syscall_handler(
             // a -20..19 y bajar el nice sin
             // privilegio -EACCES (M-613).
             linux_setpriority(arg1, arg2, arg3)
+        },
+        142 => unsafe {
+            // sched_setparam(pid, param): prioridad
+            // segun la politica actual (M-614).
+            linux_sched_setparam(arg1, arg2)
+        },
+        143 => unsafe {
+            // sched_getparam(pid, param): escribe solo
+            // el int de prioridad (M-614).
+            linux_sched_getparam(arg1, arg2)
+        },
+        144 => unsafe {
+            // sched_setscheduler(pid, policy, param):
+            // OTHER/BATCH/IDLE/EXT valen, FIFO/RR
+            // -EPERM sin privilegio (M-614).
+            linux_sched_setscheduler(arg1, arg2, arg3)
+        },
+        145 => {
+            // sched_getscheduler(pid): policy guardada
+            // con RESET_ON_FORK si la trae (M-614).
+            linux_sched_getscheduler(arg1)
+        },
+        146 => {
+            // sched_get_priority_max(policy) (M-614).
+            linux_sched_prioridad_limite(arg1, true)
+        },
+        147 => {
+            // sched_get_priority_min(policy) (M-614).
+            linux_sched_prioridad_limite(arg1, false)
+        },
+        148 => unsafe {
+            // sched_rr_get_interval(pid, timespec):
+            // quantum real de la casa, 10 ms (M-614).
+            linux_sched_rr_get_interval(arg1, arg2)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -14277,7 +14550,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0065",
+    "cmp rax, 0x000c0066",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -23930,6 +24203,14 @@ unsafe fn report_loader() {
     // subir por proceso/grupo/usuario y recorte a
     // 19, y sale 127 por exit_group.
     let prio_elf = loader_run(b"PRIO.ELF");
+    // M-614: SCHED.ELF (init-planificador/
+    // planificador.c, -pie) verifica la politica de
+    // planificacion desde anillo 3: nace OTHER
+    // prioridad 0, max/min por politica, errores de
+    // pid/puntero/politica, FIFO/RR -EPERM sin
+    // privilegio, BATCH/EXT/RESET_ON_FORK guardadas
+    // e IDLE sin salida, y sale 128 por exit_group.
+    let sched_elf = loader_run(b"SCHED.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24415,6 +24696,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETPRIORITY_OK\n");
     } else {
         print("cargador: la verificacion prioridad nice Linux no paso, sin OK\n");
+    }
+    // M-614: el marcador planificador solo sale si
+    // SCHED.ELF salio 128 (politica de planificacion
+    // verificada en anillo 3) y el nucleo sigue vivo
+    // en la version nueva.
+    if sched_elf == Ok(128) && alive_version == SYSCALL_VERSION {
+        print("cargador: politica planificacion Linux verificada, nace OTHER, FIFO/RR -EPERM e IDLE sin salida como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_SCHED_GETSCHEDULER_OK\n");
+    } else {
+        print("cargador: la verificacion politica planificacion Linux no paso, sin OK\n");
     }
 }
 
