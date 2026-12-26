@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0053 (etapa 12, revision 77:
-//     M-594 preadv/pwritev estilo Linux sobre el
+//   3 version: devuelve 0x000C0054 (etapa 12, revision 78:
+//     M-595 preadv2/pwritev2 estilo Linux sobre el
+//     memfd con offset -1 usando y avanzando la
+//     posicion y banderas RWF, sobre M-594
+//     preadv/pwritev estilo Linux sobre el
 //     memfd combinando iovec y offset explicito,
 //     sobre M-593 pread64/pwrite64 estilo Linux sobre
 //     el memfd sin mover su posicion, sobre M-592
@@ -3395,7 +3398,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0053;
+const SYSCALL_VERSION: u64 = 0x000C_0054;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9452,8 +9455,8 @@ unsafe fn linux_statx(
 //     actualiza el acceso y pwrite64 que transfiere de
 //     verdad actualiza modificacion y cambio, como
 //     read/write; cuenta 0, EOF y errores no los mueven.
-// Limites honestos: sin preadv2/pwritev2 todavia
-// (llegan con M-594 las formas por vectores), sin
+// Limites honestos: las formas por vectores llegaron
+// con M-594 y preadv2/pwritev2 con M-595, sin
 // archivos de disco ni namespace de archivos todavia
 // (solo el memfd es buscable), capacidad fija declarada
 // de 4096 bytes, sin mmap del memfd todavia; el runtime
@@ -9597,8 +9600,8 @@ unsafe fn linux_pwrite64(
 }
 
 
-// ---------------- preadv/pwritev estilo Linux (M-594) ----------------
-// Vigesima quinta pieza de la capa minima que el runtime
+// ---------------- preadv/pwritev y preadv2/pwritev2 estilo Linux (M-594/M-595) ----------------
+// Vigesima quinta y vigesima sexta piezas de la capa minima que el runtime
 // Go espera, tras la pila de M-548, la entrada syscall de
 // M-549, el TLS de M-552, el mmap de M-555, el futex de
 // M-557, las llamadas chicas de M-562, getrandom de
@@ -9648,8 +9651,29 @@ unsafe fn linux_pwrite64(
 //   tiempos de M-592/M-593: transferencia real mueve
 //     el acceso (lectura) o modificacion y cambio
 //     (escritura); cuenta 0, EOF y errores no.
-// Limites honestos: sin preadv2/pwritev2 todavia (con
-// ellos llegara usar la posicion actual), sin archivos
+// M-595: preadv2 (327) y pwritev2 (328) comparten el
+// mismo camino con banderas RWF en el sexto argumento
+// (en x86_64 el offset va entero en el cuarto y el
+// quinto es la mitad alta que el Linux real ignora),
+// verificado con syscall cruda en el Linux real sobre
+// memfd y tuberia: offset -1 usa la posicion actual y
+// la avanza por lo transferido, tambien sobre no
+// buscables delegando en readv/writev (tuberia,
+// eventfd, consola de salida), offset menor que -1
+// -22 EINVAL tambien con iovcnt 0 y sobre tuberia,
+// offset mayor o igual que 0 sobre no buscable -29
+// ESPIPE; banderas RWF_HIPRI/DSYNC/SYNC/NOAPPEND y el
+// bit 0x100 aceptadas sin efecto declarado sobre el
+// memfd en memoria como en el Linux real,
+// RWF_APPEND escribiendo al final sin importar el
+// offset y moviendo la posicion solo si el offset es
+// -1, APPEND|NOAPPEND juntos -22 EINVAL,
+// RWF_NOWAIT/ATOMIC/DONTCACHE y bits desconocidos
+// -95 EOPNOTSUPP sobre el memfd como en el Linux
+// real; con iovcnt 0 o suma 0 devuelve 0 sin mirar
+// las banderas, como el Linux real, pero el offset
+// menor que -1 sigue dando EINVAL antes.
+// Limites honestos: sin archivos
 // de disco ni namespace de archivos todavia (solo el
 // memfd es buscable), capacidad fija declarada de 4096
 // bytes, IOV_MAX declarado de 64, sin mmap del
@@ -9661,6 +9685,8 @@ unsafe fn linux_preadv(
     iov: u64,
     cuenta: u64,
     desplazamiento: u64,
+    version2: bool,
+    banderas: u64,
 ) -> u64 {
     let pid = CURRENT_PID.load(Ordering::Relaxed);
     if pid == 0 {
@@ -9683,12 +9709,29 @@ unsafe fn linux_preadv(
             {
                 return (-9i64) as u64; // -EBADF: cruzado
             }
+            if version2 && desplazamiento as i64 == -1 {
+                // M-595: preadv2 con offset -1 sobre no
+                // buscable es readv, como el Linux real
+                // sobre tuberia y eventfd; solo el
+                // conflicto APPEND|NOAPPEND se rechaza
+                // antes, el resto de banderas se ignora
+                // declarado en este camino.
+                if banderas & 0x30 == 0x30 {
+                    return (-22i64) as u64; // -EINVAL
+                }
+                return linux_readv(fd, iov, cuenta);
+            }
+            if version2 && (desplazamiento as i64) < -1 {
+                return (-22i64) as u64; // -EINVAL, como tuberia real
+            }
             return (-29i64) as u64; // -ESPIPE
         }
     };
-    if (desplazamiento as i64) < 0 {
-        // -EINVAL: todo offset negativo, incluido -1,
-        // como pread64 y el Linux real (295/296).
+    if (desplazamiento as i64) < if version2 { -1 } else { 0 } {
+        // -EINVAL: en preadv todo offset negativo,
+        // incluido -1, como pread64 y el Linux real
+        // (295/296); en preadv2 solo menor que -1,
+        // porque -1 usa la posicion actual (M-595).
         return (-22i64) as u64;
     }
     let mut bases = [0u64; IOV_MAX_DECLARADO];
@@ -9700,11 +9743,39 @@ unsafe fn linux_preadv(
     };
     let cuenta = cuenta as usize;
     if total == 0 {
-        return 0; // sin mirar segmentos, como readv
+        return 0; // sin mirar segmentos ni banderas, como Linux
+    }
+    if version2 {
+        // Banderas RWF sobre el memfd, como el Linux
+        // real verificado: APPEND|NOAPPEND -EINVAL;
+        // NOWAIT/ATOMIC/DONTCACHE y desconocidas
+        // -EOPNOTSUPP; HIPRI/DSYNC/SYNC/APPEND/
+        // NOAPPEND y el bit 0x100 sin efecto en lectura.
+        // Orden del Linux real verificado: bit
+        // desconocido -EOPNOTSUPP primero, luego el
+        // conflicto APPEND|NOAPPEND -EINVAL, y al
+        // final NOWAIT/ATOMIC/DONTCACHE -EOPNOTSUPP
+        // sobre el memfd.
+        if banderas & 0xffff_ffff & !0x1ff != 0 {
+            return (-95i64) as u64; // -EOPNOTSUPP
+        }
+        if banderas & 0x30 == 0x30 {
+            return (-22i64) as u64; // -EINVAL
+        }
+        if banderas & 0xc8 != 0 {
+            return (-95i64) as u64; // -EOPNOTSUPP
+        }
     }
     // Offset explicito mayor o igual que 0: no mueve la
-    // posicion compartida, como pread64.
-    let pos = desplazamiento;
+    // posicion compartida, como pread64. En preadv2 el
+    // offset -1 usa la posicion actual y la avanza por
+    // lo transferido, como readv (M-595).
+    let avanzar = version2 && desplazamiento as i64 == -1;
+    let pos = if avanzar {
+        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
+    } else {
+        desplazamiento
+    };
     let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
     if pos >= len {
         return 0; // EOF al o pasado el fin, como Linux
@@ -9727,6 +9798,10 @@ unsafe fn linux_preadv(
         }
         hecho += trozo;
     }
+    if avanzar {
+        PROC_MEMFD_POS[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
     // Transferencia real: el acceso se mueve, como
     // read y pread64 de M-592/M-593.
     let ahora = linux_reloj_real_segundos();
@@ -9740,6 +9815,8 @@ unsafe fn linux_pwritev(
     iov: u64,
     cuenta: u64,
     desplazamiento: u64,
+    version2: bool,
+    banderas: u64,
 ) -> u64 {
     let pid = CURRENT_PID.load(Ordering::Relaxed);
     if pid == 0 {
@@ -9762,12 +9839,26 @@ unsafe fn linux_pwritev(
             {
                 return (-9i64) as u64; // -EBADF: cruzado
             }
+            if version2 && desplazamiento as i64 == -1 {
+                // M-595: pwritev2 con offset -1 sobre no
+                // buscable es writev, como el Linux real
+                // sobre tuberia; solo el conflicto
+                // APPEND|NOAPPEND se rechaza antes.
+                if banderas & 0x30 == 0x30 {
+                    return (-22i64) as u64; // -EINVAL
+                }
+                return linux_writev(fd, iov, cuenta);
+            }
+            if version2 && (desplazamiento as i64) < -1 {
+                return (-22i64) as u64; // -EINVAL, como tuberia real
+            }
             return (-29i64) as u64; // -ESPIPE
         }
     };
-    if (desplazamiento as i64) < 0 {
-        // -EINVAL: todo offset negativo, incluido -1,
-        // como pread64 y el Linux real (295/296).
+    if (desplazamiento as i64) < if version2 { -1 } else { 0 } {
+        // -EINVAL: en pwritev todo offset negativo,
+        // incluido -1; en pwritev2 solo menor que -1,
+        // porque -1 usa la posicion actual (M-595).
         return (-22i64) as u64;
     }
     let mut bases = [0u64; IOV_MAX_DECLARADO];
@@ -9779,7 +9870,28 @@ unsafe fn linux_pwritev(
     };
     let cuenta = cuenta as usize;
     if total == 0 {
-        return 0; // sin mirar segmentos ni sello, como writev
+        return 0; // sin mirar segmentos, sello ni banderas
+    }
+    if version2 {
+        // Banderas RWF sobre el memfd, como el Linux
+        // real verificado: APPEND|NOAPPEND -EINVAL;
+        // NOWAIT/ATOMIC/DONTCACHE y desconocidas
+        // -EOPNOTSUPP; el resto aceptadas, con APPEND
+        // escribiendo al final (abajo).
+        // Orden del Linux real verificado: bit
+        // desconocido -EOPNOTSUPP primero, luego el
+        // conflicto APPEND|NOAPPEND -EINVAL, y al
+        // final NOWAIT/ATOMIC/DONTCACHE -EOPNOTSUPP
+        // sobre el memfd.
+        if banderas & 0xffff_ffff & !0x1ff != 0 {
+            return (-95i64) as u64; // -EOPNOTSUPP
+        }
+        if banderas & 0x30 == 0x30 {
+            return (-22i64) as u64; // -EINVAL
+        }
+        if banderas & 0xc8 != 0 {
+            return (-95i64) as u64; // -EOPNOTSUPP
+        }
     }
     let sellos = PROC_MEMFD_SELLOS[slot][instancia]
         .load(Ordering::Relaxed);
@@ -9789,8 +9901,19 @@ unsafe fn linux_pwritev(
         return (-1i64) as u64;
     }
     // Offset explicito mayor o igual que 0: no mueve la
-    // posicion compartida, como pwrite64.
-    let pos = desplazamiento;
+    // posicion compartida, como pwrite64. En pwritev2
+    // el offset -1 usa la posicion actual y la avanza,
+    // y RWF_APPEND escribe al final sin importar el
+    // offset, moviendo la posicion solo si es -1
+    // (M-595, como el Linux real sobre memfd).
+    let avanzar = version2 && desplazamiento as i64 == -1;
+    let pos = if version2 && banderas & 0x10 != 0 {
+        PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed)
+    } else if avanzar {
+        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
+    } else {
+        desplazamiento
+    };
     if pos >= MEMFD_CAP as u64 {
         return (-28i64) as u64; // -ENOSPC declarado
     }
@@ -9823,6 +9946,10 @@ unsafe fn linux_pwritev(
     }
     if pos + n > len {
         PROC_MEMFD_LEN[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
+    if avanzar {
+        PROC_MEMFD_POS[slot][instancia]
             .store(pos + n, Ordering::Relaxed);
     }
     // Transferencia real: modificacion y cambio se
@@ -10197,8 +10324,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 77,
-//     0x000C0053), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 78,
+//     0x000C0054), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10230,8 +10357,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.77",
-        b"#77 ChaseOS ABI 0x000C0053",
+        b"12.78",
+        b"#78 ChaseOS ABI 0x000C0054",
         b"x86_64",
         b"(none)",
     ];
@@ -10995,14 +11122,28 @@ extern "C" fn chase_linux_syscall_handler(
             // iovec en el offset sin mover la posicion;
             // offset negativo -EINVAL, incluido -1
             // (M-594, como el Linux real).
-            linux_preadv(arg1, arg2, arg3, arg4)
+            linux_preadv(arg1, arg2, arg3, arg4, false, 0)
         },
         296 => unsafe {
             // pwritev(fd, iov, iovcnt, offset): vectores
             // iovec en el offset sin mover la posicion;
             // offset negativo -EINVAL, incluido -1,
             // sellos mediante (M-594).
-            linux_pwritev(arg1, arg2, arg3, arg4)
+            linux_pwritev(arg1, arg2, arg3, arg4, false, 0)
+        },
+        327 => unsafe {
+            // preadv2(fd, iov, iovcnt, offset, mitad
+            // alta ignorada en x86_64, banderas RWF):
+            // offset -1 usa y avanza la posicion,
+            // banderas como el Linux real (M-595).
+            linux_preadv(arg1, arg2, arg3, arg4, true, arg6)
+        },
+        328 => unsafe {
+            // pwritev2(fd, iov, iovcnt, offset, mitad
+            // alta ignorada en x86_64, banderas RWF):
+            // offset -1 usa y avanza la posicion,
+            // RWF_APPEND escribe al final (M-595).
+            linux_pwritev(arg1, arg2, arg3, arg4, true, arg6)
         },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
@@ -12316,7 +12457,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0053",
+    "cmp rax, 0x000c0054",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -21857,6 +21998,15 @@ unsafe fn report_loader() {
     // escritura, tiempos y -ESPIPE/-EBADF en el resto,
     // y sale 115 por exit_group.
     let preadv_elf = loader_run(b"PREADV.ELF");
+    // M-595: PREADV2.ELF (init-preadv2/preadv2.c, -pie)
+    // verifica preadv2/pwritev2 desde anillo 3 sobre el
+    // memfd: offset -1 usando y avanzando la posicion,
+    // banderas RWF con APPEND al final y NOWAIT/
+    // ATOMIC/DONTCACHE -EOPNOTSUPP, offset menor que
+    // -1 -EINVAL, no buscables con -1 como readv/
+    // writev y con offset -ESPIPE, sello, capacidad,
+    // cuenta 0 y tiempos, y sale 116 por exit_group.
+    let preadv2_elf = loader_run(b"PREADV2.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22205,7 +22355,7 @@ unsafe fn report_loader() {
     // mover su posicion) y el nucleo sigue vivo en
     // la version nueva.
     if pread_elf == Ok(114) && alive_version == SYSCALL_VERSION {
-        print("cargador: pread Linux pread64/pwrite64 verificados, offset explicito sobre memfd sin mover la posicion y sin preadv2/pwritev2 todavia\n");
+        print("cargador: pread Linux pread64/pwrite64 verificados, offset explicito sobre memfd sin mover la posicion y preadv2/pwritev2 desde M-595\n");
         serial_write("CHASEOS_RUST_LINUX_PREAD_OK\n");
     } else {
         print("cargador: la verificacion pread Linux no paso, sin OK\n");
@@ -22216,10 +22366,21 @@ unsafe fn report_loader() {
     // vectores y offset) y el nucleo sigue vivo en la
     // version nueva.
     if preadv_elf == Ok(115) && alive_version == SYSCALL_VERSION {
-        print("cargador: preadv Linux preadv/pwritev verificados, vectores iovec con offset explicito sobre memfd y sin preadv2/pwritev2 todavia\n");
+        print("cargador: preadv Linux preadv/pwritev verificados, vectores iovec con offset explicito sobre memfd y preadv2/pwritev2 desde M-595\n");
         serial_write("CHASEOS_RUST_LINUX_PREADV_OK\n");
     } else {
         print("cargador: la verificacion preadv Linux no paso, sin OK\n");
+    }
+    // M-595: el marcador preadv2 solo sale si
+    // PREADV2.ELF salio 116 (preadv2/pwritev2
+    // verificados en anillo 3 sobre el memfd con
+    // offset -1 y banderas RWF) y el nucleo sigue
+    // vivo en la version nueva.
+    if preadv2_elf == Ok(116) && alive_version == SYSCALL_VERSION {
+        print("cargador: preadv2 Linux preadv2/pwritev2 verificados, offset -1 usando y avanzando la posicion y banderas RWF sobre memfd\n");
+        serial_write("CHASEOS_RUST_LINUX_PREADV2_OK\n");
+    } else {
+        print("cargador: la verificacion preadv2 Linux no paso, sin OK\n");
     }
 }
 

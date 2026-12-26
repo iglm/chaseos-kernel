@@ -4223,3 +4223,71 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m594-preadv-2026-12-25.log`.
+
+- **preadv2/pwritev2 estilo Linux** (M-595, marcador
+  `CHASEOS_RUST_LINUX_PREADV2_OK`, versión de la
+  ventanilla `0x000C0054`): vigésima sexta pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras preadv/pwritev de M-594. Son `preadv2`
+  (327) y `pwritev2` (328) sobre el memfd de M-591,
+  con las banderas RWF en el sexto argumento (en
+  x86_64 el offset va entero en el cuarto y el quinto
+  es la mitad alta que el Linux real ignora),
+  semántica verificada con syscall cruda en el Linux
+  real sobre memfd y tubería: offset -1 usa la
+  posición actual y la avanza por lo transferido,
+  también sobre no buscables como `readv`/`writev`
+  (tubería y eventfd de verdad); offset mayor o igual
+  que 0 no mueve la posición y sobre no buscable da
+  -29 ESPIPE; offset menor que -1 da -22 EINVAL sin
+  efectos también con iovcnt 0 y sobre tubería.
+  Banderas: `RWF_HIPRI`/`DSYNC`/`SYNC`/`NOAPPEND` y el
+  bit 0x100 aceptadas sin efecto sobre el memfd en
+  memoria como en el Linux real, `RWF_APPEND`
+  escribiendo al final sin importar el offset y
+  moviendo la posición solo si el offset es -1,
+  `APPEND|NOAPPEND` juntos -22 EINVAL,
+  `RWF_NOWAIT`/`ATOMIC`/`DONTCACHE` y bits
+  desconocidos -95 EOPNOTSUPP sobre el memfd, en el
+  orden del Linux real verificado (bit desconocido
+  primero, luego el conflicto, al final las no
+  soportadas por el memfd); con iovcnt 0 o suma 0
+  devuelve 0 sin mirar las banderas, como el Linux
+  real, pero el offset menor que -1 sigue dando
+  EINVAL antes. El resto hereda de M-590/M-593/M-594:
+  iovec validado entero antes de transferir, segmento
+  malo dentro -14 EFAULT sin parcial ni efectos ni
+  avance de posición, EOF 0, parcial legal al fin y a
+  la capacidad declarada de 4096 con -28 ENOSPC si no
+  cabe nada, hueco en cero, sello `F_SEAL_WRITE`
+  frenando con -1 EPERM tras la cuenta 0 y las
+  banderas y antes del puntero, y tiempos de acceso y
+  modificación actualizados solo con transferencia
+  real. La prueba es `init-preadv2/preadv2.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `PREADV2.ELF` de 18376 bytes, clusters 5200 a 5217,
+  código 6199, datos 1568, entrada 8885; desde anillo
+  3 verifica todo lo anterior y sale 116 por
+  `exit_group` con 138 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 418 a 427, y con
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 115/114/113/112/111/110/
+  109/108/107/106/105/104/103/102/101/100/99/98/97/
+  96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 146 marcadores derivados, 145 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 1001 ticks/s. Límites honestos: solo el
+  memfd es buscable porque todavía no hay namespace
+  de archivos ni archivos de disco, capacidad fija
+  declarada de 4096 bytes, IOV_MAX declarado de 64,
+  banderas ignoradas declarado en el camino no
+  buscable salvo el conflicto `APPEND|NOAPPEND`, sin
+  `mmap` del memfd todavía; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m595-preadv2-2026-12-25.log`.
