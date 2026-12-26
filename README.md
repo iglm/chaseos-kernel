@@ -5380,3 +5380,66 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m631-dormir-reloj-2026-12-26.log`.
+
+- **hora de pared estilo Linux**
+  (M-632, marcador `CHASEOS_RUST_LINUX_GETTIMEOFDAY_OK`,
+  versión de la ventanilla `0x000C006C`):
+  cuadragésima cuarta pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras
+  dormir por reloj de M-631. Es `gettimeofday`
+  (96): la hora de pared clásica en `timeval`
+  (sec, usec) más la zona horaria obsoleta
+  (tz_minuteswest, tz_dsttime) de 8 bytes,
+  servida del mismo RTC que alimenta REALTIME en
+  `clock_gettime`, con resolución declarada de
+  1 s. Medido con syscall cruda en el Linux real
+  de desarrollo: tv y tz buenos devuelve 0 y
+  escribe ambos (tz 0,0); tz nulo vale; tv nulo
+  con tz bueno devuelve 0 y no toca tz; ambos
+  nulos devuelve 0; tz malo da -14 EFAULT sin
+  tocar tv, también con tv nulo (la zona se
+  valida antes que todo); tv malo con tz bueno
+  da -14 pero tz ya quedó escrito 0,0 (la zona
+  se escribe antes que tv); ambos malos -14;
+  sec coincide con `clock_gettime` REALTIME y
+  usec queda en 0..999999. Diferencias
+  declaradas de la casa, sin fingir: usec
+  siempre 0 por la resolución real de 1 s del
+  RTC (el Linux medido entrega microsegundos de
+  verdad) y sin RTC que verifique devuelve -5
+  EIO, nunca una fecha inventada (el Linux
+  medido nunca falla así); en ese fallo la zona
+  ya quedó escrita si era buena, como en el
+  orden medido de tv malo. La prueba es
+  `init-hora-pared/hora.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `HORA.ELF` de 14008 bytes, clusters 7000 a
+  7013, código 1833, datos 272, entrada 4775;
+  desde anillo 3 verifica la hora coherente con
+  REALTIME, usec 0 declarado, zona 0,0, nulos y
+  punteros malos en el orden medido y dos
+  lecturas que no decrecen, y sale 134 por
+  `exit_group` con 13 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 578 a
+  584, y con DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+  SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+  MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo
+  133/132/131/130/129/128/127/126/125/124/123/
+  122/121/120/119/118/117/116/115/114/113/112/
+  111/110/109/108/107/106/105/104/103/102/101/
+  100/99/98/97/96/95/94/93/92/91/85/86/90 en la
+  misma corrida. Suite: 164 marcadores
+  derivados, 163 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición 952
+  ticks/s. Límites honestos: resolución gruesa
+  real de 1 s sin microsegundos; la arena sigue
+  acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos
+  de verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m632-hora-pared-2026-12-26.log`.

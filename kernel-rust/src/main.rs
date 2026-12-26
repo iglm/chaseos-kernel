@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006B (etapa 12, revision 95:
+//   3 version: devuelve 0x000C006C (etapa 12, revision 96:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006B;
+const SYSCALL_VERSION: u64 = 0x000C_006C;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -12277,6 +12277,68 @@ unsafe fn linux_clock_nanosleep(
     0
 }
 
+// ---------------- hora de pared Linux (M-632) ----------------
+// gettimeofday (96): la hora de pared clasica
+// en timeval (sec, usec) mas la zona horaria
+// obsoleta (tz_minuteswest, tz_dsttime) de
+// 8 bytes, servida del mismo RTC que alimenta
+// REALTIME en clock_gettime (228), con
+// resolucion declarada de 1 s. Medido con
+// syscall cruda en el Linux real de
+// desarrollo: tv y tz buenos devuelve 0 y
+// escribe ambos (tz 0,0); tz nulo vale; tv
+// nulo con tz bueno devuelve 0 y no toca tz;
+// ambos nulos devuelve 0; tz malo da -14
+// EFAULT sin tocar tv, tambien con tv nulo
+// (la zona se valida antes que todo); tv malo
+// con tz bueno da -14 pero tz ya quedo
+// escrito 0,0 (la zona se escribe antes que
+// tv); ambos malos -14; sec coincide con
+// clock_gettime REALTIME y usec queda en
+// 0..999999. Diferencias declaradas de la
+// casa, sin fingir: usec siempre 0 por la
+// resolucion real de 1 s del RTC (el Linux
+// medido entrega microsegundos de verdad) y
+// sin RTC que verifique devuelve -5 EIO,
+// nunca una fecha inventada (el Linux medido
+// nunca falla asi); en ese fallo la zona ya
+// quedo escrita si era buena, como en el
+// orden medido de tv malo.
+unsafe fn linux_gettimeofday(tv: u64, tz: u64) -> u64 {
+    if tz != 0 && !user_buffer_ok(tz, 8) {
+        return (-14i64) as u64; // -EFAULT: la zona manda
+    }
+    if tv == 0 {
+        return 0; // tv nulo vale y no toca tz
+    }
+    let sec = match rtc_now() {
+        Some((anio, mes, dia, hora, min, seg)) => {
+            dias_desde_civil(anio as i64, mes as i64, dia as i64)
+                * 86_400
+                + hora as i64 * 3600
+                + min as i64 * 60
+                + seg as i64
+        }
+        None => {
+            if tz != 0 {
+                ptr::write_volatile(tz as *mut i32, 0);
+                ptr::write_volatile((tz + 4) as *mut i32, 0);
+            }
+            return (-5i64) as u64; // -EIO: RTC no verifica
+        }
+    };
+    if tz != 0 {
+        ptr::write_volatile(tz as *mut i32, 0);
+        ptr::write_volatile((tz + 4) as *mut i32, 0);
+    }
+    if !user_buffer_ok(tv, 16) {
+        return (-14i64) as u64; // -EFAULT: tz ya escrito
+    }
+    ptr::write_volatile(tv as *mut i64, sec);
+    ptr::write_volatile((tv + 8) as *mut i64, 0);
+    0
+}
+
 unsafe fn linux_nanosleep(plazo: u64, resto: u64) -> u64 {
     if !user_buffer_ok(plazo, 16) {
         return (-14i64) as u64; // -EFAULT
@@ -12464,7 +12526,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 95, 0x000C006B), machine
+//     (etapa 12, revision 96, 0x000C006C), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12527,8 +12589,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.95"),
-        (3, b"#95 ChaseOS ABI 0x000C006B"),
+        (2, b"12.96"),
+        (3, b"#96 ChaseOS ABI 0x000C006C"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13677,6 +13739,12 @@ extern "C" fn chase_linux_syscall_handler(
             // relativo y abstime REALTIME/MONOTONIC/
             // BOOTTIME, RAW -EOPNOTSUPP (M-631).
             linux_clock_nanosleep(arg1, arg2, arg3, arg4)
+        },
+        96 => unsafe {
+            // gettimeofday(tv, tz): hora de pared del
+            // RTC resolucion 1 s, usec 0 declarado,
+            // zona 0,0 y nulos como Linux (M-632).
+            linux_gettimeofday(arg1, arg2)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -14884,7 +14952,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006b",
+    "cmp rax, 0x000c006c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24586,6 +24654,14 @@ unsafe fn report_loader() {
     // flags solo bit 0, truncados a 32 bits y
     // rem en cero, y sale 133 por exit_group.
     let dormir_elf = loader_run(b"DORMIR.ELF");
+    // M-632: HORA.ELF (init-hora-pared/hora.c,
+    // -pie) verifica gettimeofday desde anillo
+    // 3: hora de pared del RTC coherente con
+    // clock_gettime REALTIME, usec 0 declarado,
+    // zona 0,0, nulos y punteros malos en el
+    // orden medido en el Linux real, y sale 134
+    // por exit_group.
+    let hora_elf = loader_run(b"HORA.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25131,6 +25207,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CLOCK_NANOSLEEP_OK\n");
     } else {
         print("cargador: la verificacion dormir reloj Linux no paso, sin OK\n");
+    }
+    // M-632: el marcador hora pared solo sale si
+    // HORA.ELF salio 134 (gettimeofday verificado
+    // en anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if hora_elf == Ok(134) && alive_version == SYSCALL_VERSION {
+        print("cargador: hora pared Linux verificada, RTC resolucion 1 s usec 0 y zona 0,0 como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_GETTIMEOFDAY_OK\n");
+    } else {
+        print("cargador: la verificacion hora pared Linux no paso, sin OK\n");
     }
 }
 
