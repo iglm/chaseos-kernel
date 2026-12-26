@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007E (etapa 12, revision 114:
-//     M-668 symlink/symlinkat estilo Linux,
+//   3 version: devuelve 0x000C007F (etapa 12, revision 115:
+//     M-669 link/linkat estilo Linux,
+//     verificado contra el Linux real tras M-668
+//     symlink/symlinkat estilo Linux,
 //     verificado contra el Linux real tras M-666
 //     rename/renameat/renameat2 estilo Linux,
 //     verificado contra el Linux real tras M-663
@@ -3440,7 +3442,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007E;
+const SYSCALL_VERSION: u64 = 0x000C_007F;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9361,6 +9363,159 @@ unsafe fn linux_symlinkat(
     (-17i64) as u64 // -EEXIST: la raiz ya existe
 }
 
+// ---------------- enlace duro raiz (M-669) ----------------
+// Sexagesima tercera pieza de la capa
+// minima de llamadas Linux, tras el
+// enlace simbolico de M-668: link (86)
+// y linkat (265) sobre la unica raiz
+// "/" declarada, sin namespace montado
+// todavia: la raiz es un directorio y
+// enlazarla duro da -1 EPERM, el
+// destino que ya existe (la raiz) da
+// -17 EEXIST y no hay archivo que
+// enlazar sin fingir. Medido con
+// syscall cruda en el Linux real sobre
+// directorio temporal propio (uid 0):
+// archivo a nombre nuevo si se crea
+// (255 exactos tambien) y a existente
+// -17, enlace simbolico sin seguir se
+// copia como enlace y con
+// AT_SYMLINK_FOLLOW se sigue (aqui sin
+// archivos ni enlaces por ruta, sin
+// exito declarado); directorio a
+// nombre nuevo -1 EPERM por ".", "..",
+// doble barra y barra final ("/" a
+// nombre nuevo dio -18 EXDEV en el
+// real por cruce de montaje, aqui una
+// sola raiz sin otro montaje declarado
+// -1 para todo lo que resuelve a la
+// raiz), destino existente -17
+// mandando sobre el -1, destino
+// ausente con barra final o componente
+// despues -2, vacia o ausente -2
+// ENOENT, nula o mala -14 EFAULT,
+// componente de mas de 255 -36
+// ENAMETOOLONG y argumentos extra
+// ignorados; la ruta vieja se resuelve
+// antes que la nueva (vieja ausente o
+// larga manda sobre nueva vacia, nula
+// o larga). linkat: banderas truncadas
+// a u32, solo 0 y 0x400
+// AT_SYMLINK_FOLLOW valen y otra da
+// -22 EINVAL mandando primero incluso
+// con ruta nula o vacia; dirfd malo
+// relativo -9 EBADF en cualquiera de
+// las dos rutas (tambien con
+// componente largo), ruta vacia -2 y
+// nula -14 antes que su dirfd,
+// absoluto ignora el dirfd, consola
+// relativa -20 ENOTDIR, dirfd de
+// directorio y O_PATH valen y el
+// dirfd se trunca a int. Limites
+// honestos: solo la raiz resuelve y es
+// directorio, sin persistencia entre
+// arranques; sin WiFi real todavia.
+unsafe fn linux_link_nueva_con_barra(ruta: u64) -> bool {
+    // La ruta nueva ya la valido el
+    // resolvedor: cadena cerrada. Si el
+    // primer componente que no es "." ni
+    // ".." lleva una barra detras, el
+    // destino ausente da -2 y no el -1
+    // del directorio, como el real.
+    let mut comp_inicio = 0u64;
+    let mut comp_puntos = 0u64;
+    let mut comp_otro = false;
+    for i in 0..4096u64 {
+        let byte = ptr::read_volatile((ruta + i) as *const u8);
+        if byte == 0 {
+            return false;
+        }
+        if byte == b'/' {
+            if i > comp_inicio && comp_otro {
+                return true;
+            }
+            comp_inicio = i + 1;
+            comp_puntos = 0;
+            comp_otro = false;
+        } else if byte == b'.' && !comp_otro {
+            comp_puntos += 1;
+            if comp_puntos > 2 {
+                comp_otro = true;
+            }
+        } else {
+            comp_otro = true;
+        }
+    }
+    false
+}
+
+unsafe fn linux_link_comun(
+    dirfd_vieja: u64,
+    vieja: u64,
+    dirfd_nueva: u64,
+    nueva: u64,
+) -> u64 {
+    // La vieja primero entera: primer
+    // byte, dirfd y resolucion; si no
+    // resuelve a la raiz manda su error.
+    let (error, primero_vieja) = linux_rename_primer_byte(vieja);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd_vieja, primero_vieja);
+    if error != 0 {
+        return error;
+    }
+    let resuelta_vieja = linux_resolver_raiz(vieja);
+    if resuelta_vieja != 0 {
+        return resuelta_vieja;
+    }
+    let (error, primero_nueva) = linux_rename_primer_byte(nueva);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd_nueva, primero_nueva);
+    if error != 0 {
+        return error;
+    }
+    let resuelta_nueva = linux_resolver_raiz(nueva);
+    if resuelta_nueva == 0 {
+        return (-17i64) as u64; // -EEXIST: ya existe
+    }
+    if resuelta_nueva == (-36i64) as u64 {
+        return resuelta_nueva; // -ENAMETOOLONG
+    }
+    if linux_link_nueva_con_barra(nueva) {
+        return (-2i64) as u64; // -ENOENT: barra tras ausente
+    }
+    (-1i64) as u64 // -EPERM: la raiz es directorio
+}
+
+unsafe fn linux_link(vieja: u64, nueva: u64) -> u64 {
+    linux_link_comun(
+        (-100i64) as u64,
+        vieja,
+        (-100i64) as u64,
+        nueva,
+    )
+}
+
+unsafe fn linux_linkat(
+    dirfd_vieja: u64,
+    vieja: u64,
+    dirfd_nueva: u64,
+    nueva: u64,
+    banderas: u64,
+) -> u64 {
+    // Banderas truncadas a u32 y validadas
+    // primero: solo 0 y 0x400 valen.
+    let banderas = banderas as u32;
+    if !matches!(banderas, 0 | 0x400) {
+        return (-22i64) as u64; // -EINVAL: banderas mandan
+    }
+    linux_link_comun(dirfd_vieja, vieja, dirfd_nueva, nueva)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14545,7 +14700,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 114, 0x000C007E), machine
+//     (etapa 12, revision 115, 0x000C007F), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14608,8 +14763,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.114"),
-        (3, b"#114 ChaseOS ABI 0x000C007E"),
+        (2, b"12.115"),
+        (3, b"#115 ChaseOS ABI 0x000C007F"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15984,6 +16139,18 @@ extern "C" fn chase_linux_syscall_handler(
             // raiz declarada (M-668).
             linux_symlinkat(arg1, arg2, arg3)
         },
+        86 => unsafe {
+            // link(vieja, nueva): la raiz
+            // declarada es directorio, -EPERM
+            // (M-669).
+            linux_link(arg1, arg2)
+        },
+        265 => unsafe {
+            // linkat(dirfd, vieja, dirfd,
+            // nueva, banderas): raiz
+            // declarada (M-669).
+            linux_linkat(arg1, arg2, arg3, arg4, arg5)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -17190,7 +17357,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007e",
+    "cmp rax, 0x000c007f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27039,6 +27206,14 @@ unsafe fn report_loader() {
     // el ultimo, tras RENOMBR.ELF, y no
     // mueve estado.
     let simbol_elf = loader_run(b"SIMBOL.ELF");
+    // M-669: DURO.ELF (init-directorio/
+    // duro.c, -pie) verifica link y
+    // linkat desde anillo 3: la raiz
+    // declarada es directorio y da
+    // -EPERM, errores medidos y salida
+    // 153. Corre el ultimo, tras
+    // SIMBOL.ELF, y no mueve estado.
+    let duro_elf = loader_run(b"DURO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27766,6 +27941,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SYMLINK_OK\n");
     } else {
         print("cargador: la verificacion enlace simbolico raiz Linux no paso, sin OK\n");
+    }
+    // M-669: el marcador enlace duro
+    // raiz solo sale si DURO.ELF salio
+    // 153 y el nucleo sigue vivo en la
+    // version nueva.
+    if duro_elf == Ok(153) && alive_version == SYSCALL_VERSION {
+        print("cargador: enlace duro raiz Linux verificado, link/linkat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_LINK_OK\n");
+    } else {
+        print("cargador: la verificacion enlace duro raiz Linux no paso, sin OK\n");
     }
 }
 

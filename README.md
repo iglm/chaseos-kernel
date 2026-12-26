@@ -6572,3 +6572,59 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m668-simbolico-2026-12-26.log`.
+- **enlace duro de la raíz estilo Linux**
+  (M-669, marcador `CHASEOS_RUST_LINUX_LINK_OK`,
+  versión de la ventanilla `0x000C007F`): sexagésima
+  tercera pieza de la capa mínima de llamadas Linux,
+  tras el enlace simbólico de M-668. `link` (86) y
+  `linkat` (265) sobre la única raíz `/` declarada,
+  sin namespace de archivos montado todavía: la raíz
+  es un directorio y enlazarla duro da -1 EPERM, el
+  destino que ya existe da -17 EEXIST y no hay
+  archivo que enlazar sin fingir. Medido con syscall
+  cruda en el Linux real sobre directorio temporal
+  propio (uid 0): archivo a nombre nuevo sí se crea
+  (255 exactos también) y a existente -17, enlace
+  simbólico sin seguir se copia como enlace y con
+  AT_SYMLINK_FOLLOW se sigue (aquí sin archivos ni
+  enlaces por ruta, sin éxito declarado); directorio
+  a nombre nuevo -1 EPERM por `.`, `..`, doble barra
+  y barra final (`/` a nombre nuevo dio -18 EXDEV en
+  el real por cruce de montaje, aquí una sola raíz
+  sin otro montaje declarado -1 para todo lo que
+  resuelve a la raíz), destino existente -17
+  mandando sobre el -1, destino ausente con barra
+  final o componente después -2, vacía o ausente -2
+  ENOENT, nula o mala -14 EFAULT, componente de más
+  de 255 -36 ENAMETOOLONG y argumentos extra
+  ignorados; la ruta vieja se resuelve antes que la
+  nueva (vieja ausente o larga manda sobre nueva
+  vacía, nula o larga). `linkat`: banderas truncadas
+  a u32, solo 0 y 0x400 AT_SYMLINK_FOLLOW valen y
+  otra da -22 EINVAL mandando primero incluso con
+  ruta nula o vacía; dirfd malo relativo -9 EBADF en
+  cualquiera de las dos rutas (también con
+  componente largo), ruta vacía -2 y nula -14 antes
+  que su dirfd, absoluto ignora el dirfd, consola
+  relativa -20 ENOTDIR, dirfd de directorio y
+  O_PATH valen y el dirfd se trunca a int. La
+  prueba es `init-directorio/duro.c`: `DURO.ELF` de
+  13984 bytes, clusters 8454 a 8467; corre el
+  último, desde anillo 3 verifica todo eso sin mover
+  estado y sale 153 por `exit_group`, códigos de
+  fallo 725 a 731, con
+  SIMBOL/RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo
+  152/151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 183 marcadores
+  derivados, 182 exigibles en QEMU y 1 exento ath9k
+  de hardware real, medición 993 ticks/s. Límites
+  honestos: solo la raíz resuelve y es directorio,
+  así que crear el enlace nunca tiene éxito por ruta
+  todavía, sin persistencia entre arranques, la
+  arena sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m669-duro-2026-12-26.log`.

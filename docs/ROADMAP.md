@@ -5026,3 +5026,76 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    registro de la corrida, y podar la cola
    viva, que sigue por encima del umbral
    de 50 completadas.
+6ds. ✅ M-669 enlace duro de la raíz
+   estilo Linux (link 86 y linkat 265
+   sobre la única raíz declarada sin
+   namespace todavía, la raíz es
+   directorio y enlazarla duro da -1
+   EPERM y el destino que ya existe da
+   -17 EEXIST sin archivo que enlazar
+   sin fingir, medido con syscall cruda
+   en el Linux real sobre directorio
+   temporal propio uid 0: archivo a
+   nombre nuevo sí se crea 255 exactos
+   también y a existente -17 enlace
+   simbólico sin seguir se copia y con
+   AT_SYMLINK_FOLLOW se sigue aquí sin
+   archivos ni enlaces por ruta sin
+   éxito declarado, directorio a nombre
+   nuevo -1 por punto punto-punto doble
+   barra y barra final barra a nombre
+   nuevo -18 EXDEV en el real por cruce
+   de montaje aquí una sola raíz
+   declarado -1, destino existente -17
+   mandando sobre el -1 destino ausente
+   con barra final o componente después
+   -2 vacía/ausente -2 nula/mala -14
+   componente mayor de 255 -36 extra
+   ignorados, la ruta vieja se resuelve
+   antes que la nueva vieja ausente o
+   larga manda sobre nueva vacía nula o
+   larga, linkat banderas truncadas a
+   u32 solo 0 y 0x400 AT_SYMLINK_FOLLOW
+   otra -22 EINVAL mandando primero
+   incluso con ruta nula o vacía, dirfd
+   malo relativo -9 en cualquiera de
+   las dos rutas también con componente
+   largo ruta vacía -2 y nula -14 antes
+   que su dirfd absoluto ignora dirfd
+   consola relativa -20 dirfd
+   directorio y O_PATH valen dirfd
+   truncado a int; DURO.ELF de 13984
+   bytes, clusters 8454 a 8467) verifica
+   todo eso en anillo 3 corriendo el
+   último sin mover estado, códigos de
+   fallo 725 a 731 y sale 153 por
+   exit_group;
+   SIMBOL/RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos
+   152/151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_LINK_OK,
+   versión 0x000C007F. Suite: 183
+   derivados, 182 exigibles, 1 exento
+   ath9k, 993 ticks/s. Límites: solo la
+   raíz resuelve y es directorio, así
+   que crear el enlace nunca tiene
+   éxito por ruta todavía, sin
+   persistencia, arena mmap acotada
+   tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m669-duro-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad
+   o agrandar la ventana/arena para la
+   imagen Go completa, una pieza
+   verificable por corrida; WiFi chip
+   por chip sigue esperando hardware
+   real. Queda anotado revisar por qué
+   la CI de GitHub cierra en fallo en el
+   paso de regresión QEMU desde M-570
+   pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida,
+   y podar la cola viva, que sigue por
+   encima del umbral de 50 completadas.
