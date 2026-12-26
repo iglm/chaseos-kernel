@@ -5230,3 +5230,37 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    corrida, y podar la cola viva, que
    sigue por encima del umbral de 50
    completadas.
+
+6dv. ✅ M-674 stat/lstat de la raíz estilo
+   Linux (stat 4 y lstat 6 sobre la única
+   raíz declarada sin namespace todavía,
+   la raíz no es enlace simbólico y ambas
+   la describen igual directorio 040755
+   ino 1 nlink 2 tamaño 4096 sin fingir,
+   medido con syscall cruda en el Linux
+   real sobre directorio temporal propio
+   uid 0: directorio 0 por barra punto
+   punto-punto doble barra barra final
+   barra-punto y barra-punto-punto
+   idéntico en stat y lstat, archivo real
+   0 con su modo y tamaño enlace stat lo
+   sigue y lstat describe el enlace
+   0120777 colgante stat -2 y lstat 0 aquí
+   sin namespace ni enlaces por ruta
+   ausente sigue -2 en ambas declarado,
+   archivo con barra final o como
+   componente -20 en el real aquí ausente
+   sigue -2 declarado, vacía/ausente -2
+   nula/mala -14 componente mayor de 255
+   -36 255 exactos ausente -2 destino
+   nulo o malo -14 solo tras resolver la
+   ruta ausente vacía o larga con destino
+   malo da su error primero extra
+   ignorados, STATR.ELF en anillo 3
+   saliendo 156 sin mover estado,
+   marcador CHASEOS_RUST_LINUX_STAT_RUTA_OK,
+   versión 0x000C0082) regresión QEMU
+   completa, capa Linux suma stat/lstat
+   pero runtime Go aún pide clone/hilos
+   de verdad y arena mayor, sin WiFi real
+   todavía.

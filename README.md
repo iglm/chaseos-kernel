@@ -6733,3 +6733,36 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m672-creat-2026-12-26.log`.
+
+- **stat/lstat de la raíz estilo Linux**
+  (M-674, marcador `CHASEOS_RUST_LINUX_STAT_RUTA_OK`,
+  versión de la ventanilla `0x000C0082`): sexagésima
+  sexta pieza de la capa mínima de llamadas Linux,
+  tras creat de M-672. `stat` (4) y `lstat` (6) sobre
+  la única raíz `/` declarada, sin namespace de
+  archivos montado todavía: la raíz no es enlace
+  simbólico, así que ambas describen lo mismo, el
+  directorio raíz ya descrito por newfstatat/statx
+  (040755 salvo chmod guardado, ino 1, nlink 2,
+  tamaño 4096). Medido con syscall cruda en el Linux
+  real sobre directorio temporal propio (uid 0):
+  directorio 0 por `/`, `.`, `..`, doble barra,
+  barra final, `/.` y `/..`, idéntico en stat y
+  lstat; archivo real 0 con su modo y tamaño, enlace
+  stat lo sigue y lstat describe el enlace 0120777,
+  colgante stat -2 ENOENT y lstat 0 (aquí sin
+  namespace ni enlaces por ruta, ausente sigue -2 en
+  ambas declarado), archivo con barra final o como
+  componente -20 ENOTDIR en el real (aquí lo ausente
+  sigue -2 declarado), vacía o ausente -2, nula o
+  mala -14 EFAULT, componente de más de 255 -36
+  ENAMETOOLONG, 255 exactos ausente -2, destino nulo
+  o malo -14 pero solo tras resolver la ruta: ruta
+  ausente, vacía o larga con destino malo da su
+  propio error primero, y argumentos extra
+  ignorados. STATR.ELF verifica todo eso desde
+  anillo 3 y sale 156 sin mover estado. Límites
+  honestos: solo la raíz resuelve, sin persistencia
+  entre arranques; el runtime Go todavía no corre
+  encima, le faltan clone/hilos de verdad y una
+  arena mayor; sin WiFi real todavía.

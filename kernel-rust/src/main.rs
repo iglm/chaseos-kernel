@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0081 (etapa 12, revision 117:
-//     M-672 creat estilo Linux, verificado
+//   3 version: devuelve 0x000C0082 (etapa 12, revision 118:
+//     M-674 stat/lstat estilo Linux,
+//     verificado contra el Linux real
+//     tras M-672 creat estilo Linux, verificado
 //     contra el Linux real tras M-671
 //     mknod/mknodat estilo Linux, verificado
 //     contra el Linux real tras M-669
@@ -3446,7 +3448,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0081;
+const SYSCALL_VERSION: u64 = 0x000C_0082;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9677,6 +9679,42 @@ unsafe fn linux_creat(ruta: u64, _modo: u64) -> u64 {
     (-21i64) as u64 // -EISDIR: la raiz es directorio
 }
 
+// ---------------- stat/lstat por ruta (M-674) ----------------
+// Sexagesima sexta pieza de la capa minima de llamadas
+// Linux, tras creat de M-672: stat (4) y lstat (6) sobre
+// la unica raiz "/" declarada, sin namespace de archivos
+// montado todavia. La raiz no es enlace simbolico, asi
+// que ambas describen lo mismo: el directorio raiz ya
+// descrito por newfstatat/statx (040755 salvo chmod
+// guardado, ino 1, nlink 2, tamano 4096). Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio (uid 0): directorio 0 por "/", ".",
+// "..", doble barra, barra final, "/." y "/..",
+// identico en stat y lstat; archivo real 0 con su modo
+// y tamano, enlace stat lo sigue y lstat describe el
+// enlace 0120777, colgante stat -2 ENOENT y lstat 0
+// (aqui sin namespace ni enlaces por ruta, ausente sigue
+// -2 en ambas declarado), archivo con barra final o
+// como componente -20 ENOTDIR en el real (aqui lo
+// ausente sigue -2 declarado), vacia o ausente -2,
+// nula o mala -14 EFAULT, componente de mas de 255 -36
+// ENAMETOOLONG, 255 exactos ausente -2, destino nulo o
+// malo -14 pero solo tras resolver la ruta: ruta
+// ausente, vacia o larga con destino malo da su propio
+// error primero, y argumentos extra ignorados. Limites
+// honestos: solo la raiz resuelve, sin persistencia;
+// sin WiFi real todavia.
+unsafe fn linux_stat_ruta(ruta: u64, destino: u64) -> u64 {
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    let slot = if pid == 0 { 0 } else { proc_slot(pid) };
+    let meta = linux_metadatos_raiz(slot);
+    linux_escribir_stat(destino, &meta)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14861,7 +14899,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 117, 0x000C0081), machine
+//     (etapa 12, revision 118, 0x000C0082), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14924,8 +14962,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.117"),
-        (3, b"#117 ChaseOS ABI 0x000C0081"),
+        (2, b"12.118"),
+        (3, b"#118 ChaseOS ABI 0x000C0082"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16329,6 +16367,13 @@ extern "C" fn chase_linux_syscall_handler(
             // -EISDIR (M-672).
             linux_creat(arg1, arg2)
         },
+        4 | 6 => unsafe {
+            // stat(ruta, destino) y
+            // lstat(ruta, destino): la raiz
+            // declarada no es enlace, ambas
+            // la describen igual (M-674).
+            linux_stat_ruta(arg1, arg2)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -17535,7 +17580,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0081",
+    "cmp rax, 0x000c0082",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27408,6 +27453,15 @@ unsafe fn report_loader() {
     // Corre el ultimo, tras NODO.ELF, y
     // no mueve estado.
     let creat_elf = loader_run(b"CREAT.ELF");
+    // M-674: STATR.ELF (init-directorio/
+    // statruta.c, -pie) verifica stat
+    // y lstat desde anillo 3: la raiz
+    // declarada no es enlace y ambas
+    // la describen igual, errores
+    // medidos y salida 156. Corre el
+    // ultimo, tras CREAT.ELF, y no
+    // mueve estado.
+    let statr_elf = loader_run(b"STATR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -28165,6 +28219,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CREAT_OK\n");
     } else {
         print("cargador: la verificacion creat raiz Linux no paso, sin OK\n");
+    }
+    // M-674: el marcador stat/lstat raiz
+    // solo sale si STATR.ELF salio 156
+    // y el nucleo sigue vivo en la
+    // version nueva.
+    if statr_elf == Ok(156) && alive_version == SYSCALL_VERSION {
+        print("cargador: stat/lstat raiz Linux verificado, stat y lstat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_STAT_RUTA_OK\n");
+    } else {
+        print("cargador: la verificacion stat/lstat raiz Linux no paso, sin OK\n");
     }
 }
 
