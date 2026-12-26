@@ -5611,3 +5611,60 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m635-tiempo-2026-12-26.log`.
+
+- **directorio actual estilo Linux**
+  (M-636, marcador `CHASEOS_RUST_LINUX_GETCWD_OK`,
+  versión de la ventanilla `0x000C0070`):
+  cuadragésima octava pieza de la capa mínima de
+  llamadas Linux, tras tiempo de M-635.
+  `getcwd` (79) devuelve la raíz `/` declarada,
+  porque todavía no hay `chdir` ni namespace de
+  archivos Linux montado; el directorio de
+  trabajo de todo proceso es la raíz, coherente
+  con `newfstatat`/`statx` que ya describen `/`
+  y `.` como esa raíz (M-592). Medido con
+  syscall cruda en el Linux real de desarrollo
+  (cwd `/` y `/tmp`): devuelve la longitud con
+  el NUL incluido (2 para `/`) y escribe la
+  ruta con su NUL; tamaño menor que lo
+  necesario da -34 ERANGE sin tocar el destino
+  y manda sobre el puntero (nulo o malo con
+  tamaño corto da -34, no -14); con tamaño
+  suficiente puntero nulo o malo da -14
+  EFAULT; el tamaño es de 64 bits sin truncar
+  (negativo vale como enorme) y los argumentos
+  extra se ignoran. La prueba es
+  `init-directorio/cwd.c` compilado en cada
+  corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `CWD.ELF` de 13952 bytes,
+  clusters 7400 a 7413, código 1809, datos 240,
+  entrada 4727; desde anillo 3 verifica normal,
+  exacto, corto -34 intacto mandando sobre el
+  puntero, nulo/malo -14, tamaño sin truncar,
+  extra ignorados y desalineado como el Linux
+  real, y sale 138 por `exit_group` con 13
+  llamadas y cs puerta `0x0043`, con códigos de
+  fallo distintos 607 a 613, y con TIEMPO/
+  RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/
+  NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/
+  BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 137/136/135/134/133/132/131/130/129/
+  128/127/126/125/124/123/122/121/120/119/118/
+  117/116/115/114/113/112/111/110/109/108/107/
+  106/105/104/103/102/101/100/99/98/97/96/95/
+  94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 168 marcadores derivados, 167
+  exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 1003
+  ticks/s. Límites honestos: sin `chdir`/
+  `fchdir` todavía la ruta siempre es `/`, la
+  arena sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m636-directorio-2026-12-26.log`.

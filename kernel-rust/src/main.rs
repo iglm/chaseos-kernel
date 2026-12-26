@@ -2924,7 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006F (etapa 12, revision 99:
+//   3 version: devuelve 0x000C0070 (etapa 12, revision 100:
+//     M-636 getcwd estilo Linux, verificado contra el
+//     Linux real tras M-635 time estilo Linux, verificado
+//     contra el Linux real tras
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3419,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006F;
+const SYSCALL_VERSION: u64 = 0x000C_0070;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7665,6 +7668,39 @@ unsafe fn linux_time(destino: u64) -> u64 {
         ptr::write_volatile(destino as *mut i64, sec);
     }
     sec as u64
+}
+
+// ---------------- directorio actual Linux (M-636) ----------------
+// getcwd (79): devuelve la raiz "/" declarada,
+// porque todavia no hay chdir ni namespace de
+// archivos Linux montado; el directorio de
+// trabajo de todo proceso es la raiz, coherente
+// con newfstatat/statx que describen "/" y "."
+// como esa raiz (M-592). Medido con syscall
+// cruda en el Linux real de desarrollo (cwd
+// "/" y "/tmp"): devuelve la longitud con el
+// NUL incluido (2 para "/") y escribe la ruta
+// con su NUL; tamano menor que lo necesario da
+// -34 ERANGE sin tocar el destino y manda
+// sobre el puntero (nulo o malo con tamano
+// corto da -34, no -14); con tamano suficiente
+// puntero nulo o malo da -14 EFAULT; el tamano
+// es de 64 bits sin truncar (negativo vale
+// como enorme) y los argumentos extra se
+// ignoran. Sin chdir/fchdir todavia la ruta
+// siempre es "/", declarado; sin WiFi real
+// todavia.
+unsafe fn linux_getcwd(destino: u64, tamano: u64) -> u64 {
+    // "/" con su NUL: 2 bytes necesarios.
+    if tamano < 2 {
+        return (-34i64) as u64; // -ERANGE: no cabe
+    }
+    if !user_buffer_ok(destino, 2) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    ptr::write_volatile(destino as *mut u8, b'/');
+    ptr::write_volatile((destino + 1) as *mut u8, 0);
+    2
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -12698,7 +12734,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 99, 0x000C006F), machine
+//     (etapa 12, revision 100, 0x000C0070), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12761,8 +12797,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.99"),
-        (3, b"#99 ChaseOS ABI 0x000C006F"),
+        (2, b"12.100"),
+        (3, b"#100 ChaseOS ABI 0x000C0070"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13946,6 +13982,13 @@ extern "C" fn chase_linux_syscall_handler(
             // time(destino): segundos RTC 1 s,
             // nulo vale, malo -EFAULT (M-635).
             linux_time(arg1)
+        },
+        79 => unsafe {
+            // getcwd(destino, tamano): raiz "/"
+            // declarada sin chdir todavia, corto
+            // -ERANGE manda sobre el puntero,
+            // malo -EFAULT (M-636).
+            linux_getcwd(arg1, arg2)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -15153,7 +15196,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006f",
+    "cmp rax, 0x000c0070",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24888,6 +24931,16 @@ unsafe fn report_loader() {
     // desalineado vale como el Linux real, y
     // sale 137 por exit_group.
     let tiempo_elf = loader_run(b"TIEMPO.ELF");
+    // M-636: CWD.ELF
+    // (init-directorio/cwd.c, -pie) verifica
+    // getcwd desde anillo 3: raiz "/" con NUL
+    // devolviendo 2, exacto vale, corto -34
+    // ERANGE sin tocar y mandando sobre el
+    // puntero, nulo/malo con sitio -14 EFAULT,
+    // tamano de 64 bits sin truncar, extra
+    // ignorados y desalineado vale como el
+    // Linux real, y sale 138 por exit_group.
+    let cwd_elf = loader_run(b"CWD.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25475,6 +25528,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_TIME_OK\n");
     } else {
         print("cargador: la verificacion tiempo Linux no paso, sin OK\n");
+    }
+    // M-636: el marcador directorio actual solo
+    // sale si CWD.ELF salio 138 (getcwd
+    // verificado en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if cwd_elf == Ok(138) && alive_version == SYSCALL_VERSION {
+        print("cargador: directorio actual Linux verificado, raiz declarada sin chdir todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_GETCWD_OK\n");
+    } else {
+        print("cargador: la verificacion directorio actual Linux no paso, sin OK\n");
     }
 }
 
