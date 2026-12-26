@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0078 (etapa 12, revision 108:
-//     M-647 chown/fchown/lchown/fchownat estilo Linux,
+//   3 version: devuelve 0x000C0079 (etapa 12, revision 109:
+//     M-653 utimes/futimesat/utimensat estilo Linux,
+//     verificado contra el Linux real tras M-647
+//     chown/fchown/lchown/fchownat estilo Linux,
 //     verificado contra el Linux real tras M-646
 //     chmod/fchmod/fchmodat estilo Linux, verificado
 //     contra el Linux real tras M-645 readlink/readlinkat estilo
@@ -3429,7 +3431,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0078;
+const SYSCALL_VERSION: u64 = 0x000C_0079;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3864,6 +3866,25 @@ static RAIZ_UID: AtomicU64 = AtomicU64::new(0);
 static RAIZ_GID: AtomicU64 = AtomicU64::new(0);
 static CONSOLA_UID: AtomicU64 = AtomicU64::new(0);
 static CONSOLA_GID: AtomicU64 = AtomicU64::new(0);
+// Tiempos vivos de la raiz y la consola
+// declaradas (M-653): utimes/futimesat/
+// utimensat los cambian y stat/statx los
+// describen con sec+nsec. La bandera por
+// lado (bit0 atime, bit1 mtime) separa
+// "nunca fijado" (stat sigue describiendo
+// el nacimiento como hasta ahora) de un
+// sec 0 explicito, que se ve 0.
+static RAIZ_ATIME_SEC: AtomicU64 = AtomicU64::new(0);
+static RAIZ_ATIME_NSEC: AtomicU64 = AtomicU64::new(0);
+static RAIZ_MTIME_SEC: AtomicU64 = AtomicU64::new(0);
+static RAIZ_MTIME_NSEC: AtomicU64 = AtomicU64::new(0);
+static RAIZ_TIEMPOS_FIJADOS: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_ATIME_SEC: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_ATIME_NSEC: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_MTIME_SEC: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_MTIME_NSEC: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_TIEMPOS_FIJADOS: AtomicU64 =
+    AtomicU64::new(0);
 // Tiempos de metadatos estilo Linux (M-592): nacimiento
 // por descripcion (indice descripcion - 1, segundos RTC
 // con resolucion declarada de 1 s; 0 si el RTC no
@@ -8520,6 +8541,290 @@ unsafe fn linux_fchownat(
     linux_aplicar_dueno(uid, gid, false)
 }
 
+// ---------------- tiempos de la raiz (M-653) ----------------
+// Quincuagesima septima pieza de la capa minima de
+// llamadas Linux, tras dueno de M-647: utimes
+// (235), futimesat (261) y utimensat (280) sobre
+// la unica raiz "/" declarada, sin namespace
+// montado todavia: atime/mtime viven en estado
+// del kernel y stat/statx los describen con
+// sec+nsec; la consola declarada guarda los
+// suyos (visible en fstat). Antes de fijarlos
+// stat sigue describiendo el nacimiento como
+// hasta ahora (bandera por lado); fijar sec 0
+// explicito se ve 0 y ctime queda nacimiento,
+// declarado. Medido con syscall cruda en el
+// Linux real sobre directorio temporal propio:
+// utimensat guarda sec+nsec exactos, nsec
+// UTIME_OMIT ((1<<30)-2) no toca ese lado e
+// ignora su sec, UTIME_NOW ((1<<30)-1) y times
+// nulo ponen ahora (aqui segundos RTC con
+// resolucion declarada de 1 s, nsec 0), nsec
+// 1000000000, -1 u OMIT+2 dan -22 EINVAL sin
+// cambio parcial y se validan despues de
+// resolver ruta o dirfd (ausente o vacia con
+// nsec malo -2, dirfd malo -9, consola
+// relativa -20, nula -14), sec negativo se
+// guarda, vacia sin EMPTY_PATH -2 ENOENT
+// incluso con dirfd malo, vacia con 0x1000
+// actua sobre el propio dirfd (AT_FDCWD es la
+// raiz, directorio y O_PATH valen, consola
+// guarda sus tiempos, malo -9), ausente -2,
+// nula o mala -14 EFAULT, puntero de tiempos
+// malo -14 y manda antes que ruta ausente,
+// nula o dirfd malo (se copia primero),
+// banderas solo 0x100 AT_SYMLINK_NOFOLLOW y
+// 0x1000 AT_EMPTY_PATH truncadas a int y otra
+// -22 manda primero incluso con ruta nula o
+// ausente, NOFOLLOW no cambia nada (la raiz no
+// es enlace), dirfd malo relativo -9, consola
+// relativa -20 ENOTDIR, absoluto ignora el
+// dirfd, dirfd truncado a int y extra
+// ignorados; utimes lleva timeval[2] sec+usec
+// y usec se guarda como nsec=usec*1000, nulo
+// es ahora, usec 1000000 o -1 da -22 sin
+// parcial y manda antes que la ruta (vacia,
+// ausente o nula con usec malo dan -22),
+// puntero malo -14 tambien antes, vacia o
+// ausente -2 y nula -14 con tiempos validos;
+// futimesat igual con dirfd pero la vacia
+// siempre da -2 (sin EMPTY_PATH: ni fd de
+// directorio, ni AT_FDCWD, ni consola, ni
+// malo cambian eso), dirfd malo relativo -9
+// pero usec malo -22 manda antes que dirfd y
+// ruta, nulo es ahora, relativo a directorio
+// vale, consola relativa -20 y absoluto
+// ignora el dirfd. Limites honestos: solo la
+// raiz y la consola guardan tiempos; otro
+// descriptor valido (tuberia, memfd, epoll...)
+// da -95 EOPNOTSUPP declarado aunque en el
+// Linux medido la tuberia si acepta vacia con
+// EMPTY_PATH; sin persistencia entre
+// arranques; sin WiFi real todavia.
+fn linux_aplicar_tiempos(
+    consola: bool,
+    acceso: Option<(i64, u64)>,
+    modificacion: Option<(i64, u64)>,
+) {
+    // None es UTIME_OMIT: ese lado no se toca.
+    let (a_sec, a_nsec, m_sec, m_nsec, fijados) = if consola {
+        (
+            &CONSOLA_ATIME_SEC,
+            &CONSOLA_ATIME_NSEC,
+            &CONSOLA_MTIME_SEC,
+            &CONSOLA_MTIME_NSEC,
+            &CONSOLA_TIEMPOS_FIJADOS,
+        )
+    } else {
+        (
+            &RAIZ_ATIME_SEC,
+            &RAIZ_ATIME_NSEC,
+            &RAIZ_MTIME_SEC,
+            &RAIZ_MTIME_NSEC,
+            &RAIZ_TIEMPOS_FIJADOS,
+        )
+    };
+    if let Some((sec, nsec)) = acceso {
+        a_sec.store(sec as u64, Ordering::Relaxed);
+        a_nsec.store(nsec, Ordering::Relaxed);
+        fijados.fetch_or(1, Ordering::Relaxed);
+    }
+    if let Some((sec, nsec)) = modificacion {
+        m_sec.store(sec as u64, Ordering::Relaxed);
+        m_nsec.store(nsec, Ordering::Relaxed);
+        fijados.fetch_or(2, Ordering::Relaxed);
+    }
+}
+
+// Resuelve dirfd/ruta al objetivo de tiempos:
+// Ok(false) raiz, Ok(true) consola, Err(errno).
+// permitir_vacia solo con AT_EMPTY_PATH de
+// utimensat; en futimesat/utimes la vacia
+// siempre es -ENOENT, como el medido.
+unsafe fn linux_resolver_objetivo_tiempos(
+    dirfd: u64,
+    ruta: u64,
+    permitir_vacia: bool,
+) -> Result<bool, u64> {
+    // El dirfd se trunca a int, como el medido.
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if !user_buffer_ok(ruta, 1) {
+        return Err((-14i64) as u64); // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        if !permitir_vacia {
+            // Vacia sin EMPTY_PATH: -ENOENT
+            // incluso con dirfd malo.
+            return Err((-2i64) as u64);
+        }
+        // Vacia con EMPTY_PATH actua sobre el
+        // propio dirfd; AT_FDCWD es la raiz.
+        if dirfd == (-100i64) as u64 {
+            return Ok(false);
+        }
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return Err((-9i64) as u64); // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        let entrada = match fd_entry(slot, dirfd) {
+            Some(v) => v,
+            None => return Err((-9i64) as u64), // -EBADF
+        };
+        let descripcion = entrada & 0xff;
+        if fd_desc_directorio(descripcion).is_some() {
+            // Directorio y O_PATH valen aqui.
+            return Ok(false);
+        }
+        if descripcion <= 3 {
+            return Ok(true);
+        }
+        return Err((-95i64) as u64); // -EOPNOTSUPP declarado
+    }
+    if primero != b'/' && dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return Err((-9i64) as u64); // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() => {}
+            Some(_) => return Err((-20i64) as u64), // -ENOTDIR
+            None => return Err((-9i64) as u64),     // -EBADF
+        }
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return Err(resuelta);
+    }
+    Ok(false)
+}
+
+unsafe fn linux_utimensat(
+    dirfd: u64,
+    ruta: u64,
+    tiempos: u64,
+    banderas: u64,
+) -> u64 {
+    // Las banderas mandan primero, truncadas a
+    // int: solo NOFOLLOW y EMPTY_PATH.
+    let banderas = banderas as u32;
+    if banderas & !0x1100 != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // El puntero de tiempos se copia primero:
+    // malo -EFAULT antes que la ruta.
+    let copiados = if tiempos == 0 {
+        None
+    } else {
+        if !user_buffer_ok(tiempos, 32) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let mut pares = [(0i64, 0i64); 2];
+        for i in 0..2u64 {
+            pares[i as usize] = (
+                ptr::read_volatile(
+                    (tiempos + i * 16) as *const i64,
+                ),
+                ptr::read_volatile(
+                    (tiempos + i * 16 + 8) as *const i64,
+                ),
+            );
+        }
+        Some(pares)
+    };
+    let consola = match linux_resolver_objetivo_tiempos(
+        dirfd,
+        ruta,
+        banderas & 0x1000 != 0,
+    ) {
+        Ok(v) => v,
+        Err(errno) => return errno,
+    };
+    // El nsec se valida despues de resolver,
+    // sin cambio parcial si es invalido.
+    const OMIT: i64 = (1 << 30) - 2;
+    const NOW: i64 = (1 << 30) - 1;
+    let ahora = linux_reloj_real_segundos() as i64;
+    let mut lados = [None, None];
+    match copiados {
+        None => {
+            lados = [Some((ahora, 0)), Some((ahora, 0))];
+        }
+        Some(pares) => {
+            for i in 0..2 {
+                let (sec, nsec) = pares[i];
+                lados[i] = if nsec == OMIT {
+                    None
+                } else if nsec == NOW {
+                    Some((ahora, 0))
+                } else if (0..1_000_000_000).contains(&nsec) {
+                    Some((sec, nsec as u64))
+                } else {
+                    return (-22i64) as u64; // -EINVAL
+                };
+            }
+        }
+    }
+    linux_aplicar_tiempos(consola, lados[0], lados[1]);
+    0
+}
+
+unsafe fn linux_futimesat(
+    dirfd: u64,
+    ruta: u64,
+    tiempos: u64,
+) -> u64 {
+    // timeval[2] se copia y el usec se valida
+    // antes que dirfd y ruta, como el medido.
+    let copiados = if tiempos == 0 {
+        None
+    } else {
+        if !user_buffer_ok(tiempos, 32) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let mut pares = [(0i64, 0i64); 2];
+        for i in 0..2u64 {
+            pares[i as usize] = (
+                ptr::read_volatile(
+                    (tiempos + i * 16) as *const i64,
+                ),
+                ptr::read_volatile(
+                    (tiempos + i * 16 + 8) as *const i64,
+                ),
+            );
+        }
+        for (_, usec) in pares {
+            if !(0..1_000_000).contains(&usec) {
+                return (-22i64) as u64; // -EINVAL
+            }
+        }
+        Some(pares)
+    };
+    let consola = match linux_resolver_objetivo_tiempos(
+        dirfd, ruta, false,
+    ) {
+        Ok(v) => v,
+        Err(errno) => return errno,
+    };
+    let ahora = linux_reloj_real_segundos() as i64;
+    let (acceso, modificacion) = match copiados {
+        None => ((ahora, 0), (ahora, 0)),
+        Some(pares) => (
+            (pares[0].0, pares[0].1 as u64 * 1000),
+            (pares[1].0, pares[1].1 as u64 * 1000),
+        ),
+    };
+    linux_aplicar_tiempos(
+        consola,
+        Some(acceso),
+        Some(modificacion),
+    );
+    0
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -12162,7 +12467,9 @@ struct MetadatosLinux {
     tamano: u64,
     bloques: u64,
     acceso: u64,
+    acceso_nsec: u64,
     modificacion: u64,
+    modificacion_nsec: u64,
     cambio: u64,
     nacimiento: u64,
 }
@@ -12194,7 +12501,9 @@ fn linux_metadatos_descripcion(
         tamano: 0,
         bloques: 0,
         acceso: nacimiento,
+        acceso_nsec: 0,
         modificacion: nacimiento,
+        modificacion_nsec: 0,
         cambio: nacimiento,
         nacimiento,
     };
@@ -12208,6 +12517,10 @@ fn linux_metadatos_descripcion(
         meta.modo = raiz.modo;
         meta.uid = raiz.uid;
         meta.gid = raiz.gid;
+        meta.acceso = raiz.acceso;
+        meta.acceso_nsec = raiz.acceso_nsec;
+        meta.modificacion = raiz.modificacion;
+        meta.modificacion_nsec = raiz.modificacion_nsec;
         meta.tamano = raiz.tamano;
         meta.bloques = raiz.bloques;
     } else if descripcion <= 3 {
@@ -12215,6 +12528,22 @@ fn linux_metadatos_descripcion(
         meta.modo = 0o020000 | CONSOLA_MODO.load(Ordering::Relaxed) as u32;
         meta.uid = CONSOLA_UID.load(Ordering::Relaxed) as u32;
         meta.gid = CONSOLA_GID.load(Ordering::Relaxed) as u32;
+        // M-653: tiempos fijados de la consola;
+        // el lado nunca fijado sigue nacimiento.
+        let fijados =
+            CONSOLA_TIEMPOS_FIJADOS.load(Ordering::Relaxed);
+        if fijados & 1 != 0 {
+            meta.acceso =
+                CONSOLA_ATIME_SEC.load(Ordering::Relaxed);
+            meta.acceso_nsec =
+                CONSOLA_ATIME_NSEC.load(Ordering::Relaxed);
+        }
+        if fijados & 2 != 0 {
+            meta.modificacion =
+                CONSOLA_MTIME_SEC.load(Ordering::Relaxed);
+            meta.modificacion_nsec =
+                CONSOLA_MTIME_NSEC.load(Ordering::Relaxed);
+        }
         meta.rdev = (5 << 8) | 1;
     } else if fd_desc_tuberia(descripcion).is_some() {
         meta.dev = 16;
@@ -12240,6 +12569,25 @@ fn linux_metadatos_descripcion(
 fn linux_metadatos_raiz(slot: usize) -> MetadatosLinux {
     let nacimiento = PROC_DESC_NACIMIENTO_SEC[slot][0]
         .load(Ordering::Relaxed);
+    // M-653: tiempos fijados de la raiz; el
+    // lado nunca fijado sigue nacimiento.
+    let fijados = RAIZ_TIEMPOS_FIJADOS.load(Ordering::Relaxed);
+    let (acceso, acceso_nsec) = if fijados & 1 != 0 {
+        (
+            RAIZ_ATIME_SEC.load(Ordering::Relaxed),
+            RAIZ_ATIME_NSEC.load(Ordering::Relaxed),
+        )
+    } else {
+        (nacimiento, 0)
+    };
+    let (modificacion, modificacion_nsec) = if fijados & 2 != 0 {
+        (
+            RAIZ_MTIME_SEC.load(Ordering::Relaxed),
+            RAIZ_MTIME_NSEC.load(Ordering::Relaxed),
+        )
+    } else {
+        (nacimiento, 0)
+    };
     MetadatosLinux {
         dev: (0x43 << 8) | 1,
         ino: 1,
@@ -12250,8 +12598,10 @@ fn linux_metadatos_raiz(slot: usize) -> MetadatosLinux {
         rdev: 0,
         tamano: 4096,
         bloques: 8,
-        acceso: nacimiento,
-        modificacion: nacimiento,
+        acceso,
+        acceso_nsec,
+        modificacion,
+        modificacion_nsec,
         cambio: nacimiento,
         nacimiento,
     }
@@ -12280,9 +12630,19 @@ unsafe fn linux_escribir_stat(
     ptr::write_volatile((destino + 56) as *mut u64, 4096);
     ptr::write_volatile((destino + 64) as *mut u64, meta.bloques);
     ptr::write_volatile((destino + 72) as *mut u64, meta.acceso);
+    // nsec de acceso en 80 y de modificacion
+    // en 96: raiz y consola desde M-653.
+    ptr::write_volatile(
+        (destino + 80) as *mut u64,
+        meta.acceso_nsec,
+    );
     ptr::write_volatile(
         (destino + 88) as *mut u64,
         meta.modificacion,
+    );
+    ptr::write_volatile(
+        (destino + 96) as *mut u64,
+        meta.modificacion_nsec,
     );
     ptr::write_volatile((destino + 104) as *mut u64, meta.cambio);
     0
@@ -12326,6 +12686,11 @@ unsafe fn linux_escribir_statx(
     ptr::write_volatile((destino + 40) as *mut u64, meta.tamano);
     ptr::write_volatile((destino + 48) as *mut u64, meta.bloques);
     ptr::write_volatile((destino + 64) as *mut u64, meta.acceso);
+    // nsec de acceso en 72 (u32) desde M-653.
+    ptr::write_volatile(
+        (destino + 72) as *mut u32,
+        meta.acceso_nsec as u32,
+    );
     ptr::write_volatile(
         (destino + 80) as *mut u64,
         meta.nacimiento,
@@ -12334,6 +12699,11 @@ unsafe fn linux_escribir_statx(
     ptr::write_volatile(
         (destino + 112) as *mut u64,
         meta.modificacion,
+    );
+    // nsec de modificacion en 120 (u32).
+    ptr::write_volatile(
+        (destino + 120) as *mut u32,
+        meta.modificacion_nsec as u32,
     );
     ptr::write_volatile(
         (destino + 128) as *mut u32,
@@ -13639,7 +14009,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 108, 0x000C0078), machine
+//     (etapa 12, revision 109, 0x000C0079), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13702,8 +14072,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.108"),
-        (3, b"#108 ChaseOS ABI 0x000C0078"),
+        (2, b"12.109"),
+        (3, b"#109 ChaseOS ABI 0x000C0079"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14999,6 +15369,23 @@ extern "C" fn chase_linux_syscall_handler(
             // raiz declarada (M-647).
             linux_fchownat(arg1, arg2, arg3, arg4, arg5)
         },
+        235 => unsafe {
+            // utimes(ruta, timeval[2]): tiempos
+            // de la raiz declarada (M-653).
+            linux_futimesat((-100i64) as u64, arg1, arg2)
+        },
+        261 => unsafe {
+            // futimesat(dirfd, ruta, timeval[2]):
+            // raiz declarada, vacia siempre
+            // -ENOENT (M-653).
+            linux_futimesat(arg1, arg2, arg3)
+        },
+        280 => unsafe {
+            // utimensat(dirfd, ruta, timespec[2],
+            // banderas NOFOLLOW/EMPTY_PATH):
+            // raiz declarada (M-653).
+            linux_utimensat(arg1, arg2, arg3, arg4)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -16205,7 +16592,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0078",
+    "cmp rax, 0x000c0079",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26001,6 +26388,16 @@ unsafe fn report_loader() {
     // ultimo: ningun programa anterior ve otro
     // dueno que el 0/0 de nacimiento.
     let chown_elf = loader_run(b"CHOWN.ELF");
+    // M-653: TIEMPOS.ELF (init-directorio/
+    // tiempos.c, -pie) verifica utimes/
+    // futimesat/utimensat desde anillo 3:
+    // tiempos vivos de la raiz declarada
+    // coherentes con stat/statx, errores
+    // medidos, restaura 0/0 fijo y salida
+    // 147. Corre el ultimo: ningun programa
+    // anterior ve otros tiempos que los de
+    // nacimiento.
+    let tiempos_elf = loader_run(b"TIEMPOS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26671,6 +27068,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CHOWN_OK\n");
     } else {
         print("cargador: la verificacion dueno raiz Linux no paso, sin OK\n");
+    }
+    // M-653: el marcador tiempos raiz solo
+    // sale si TIEMPOS.ELF salio 147 y el
+    // nucleo sigue vivo en la version nueva.
+    if tiempos_elf == Ok(147) && alive_version == SYSCALL_VERSION {
+        print("cargador: tiempos raiz Linux verificado, utimes/futimesat/utimensat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_UTIMENS_OK\n");
+    } else {
+        print("cargador: la verificacion tiempos raiz Linux no paso, sin OK\n");
     }
 }
 

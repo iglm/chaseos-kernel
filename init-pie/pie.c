@@ -58,7 +58,7 @@ void _start(void)
                 (long)sizeof(mensaje) - 1)
         != (long)sizeof(mensaje) - 1)
         salir(92);
-    if (llamada(3, 0, 0) != 0x000C0078)
+    if (llamada(3, 0, 0) != 0x000C0079)
         salir(93);
     if (llamada(13, (long)argumentos, (long)sizeof(argumentos)) != 10)
         salir(94);

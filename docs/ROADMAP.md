@@ -4500,3 +4500,93 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dm. ✅ M-653 tiempos de la raíz estilo
+   Linux (utimes 235, futimesat 261 y
+   utimensat 280 sobre la única raíz "/"
+   declarada sin namespace todavía,
+   atime/mtime viven en estado del kernel
+   y stat/statx los describen con
+   sec+nsec y la consola guarda los suyos,
+   antes de fijarlos stat describe
+   nacimiento como hasta ahora y fijar
+   sec 0 explícito se ve 0, ctime queda
+   nacimiento declarado; medido con
+   syscall cruda en el Linux real sobre
+   directorio temporal propio: utimensat
+   guarda sec+nsec exactos, UTIME_OMIT no
+   toca ese lado e ignora su sec,
+   UTIME_NOW y times nulo ponen ahora
+   (aquí segundos RTC resolución 1 s,
+   nsec 0 declarado), nsec 1000000000, -1
+   u OMIT+2 dan -22 EINVAL sin parcial y
+   se validan después de resolver
+   ruta/dirfd, sec negativo se guarda,
+   vacía sin EMPTY_PATH -2 incluso con
+   dirfd malo, vacía con 0x1000 actúa
+   sobre el dirfd AT_FDCWD raíz
+   directorio y O_PATH valen consola
+   guarda sus tiempos malo -9, ausente
+   -2, nula/mala -14, puntero de tiempos
+   malo -14 manda antes que ruta
+   ausente/nula/dirfd malo, banderas solo
+   0x100 NOFOLLOW y 0x1000 EMPTY_PATH
+   truncadas a int otra -22 manda primero
+   incluso con ruta nula/ausente, dirfd
+   malo relativo -9 consola relativa -20
+   absoluto ignora dirfd dirfd truncado a
+   int extra ignorados otro descriptor
+   -95 declarado; utimes timeval usec
+   como nsec=usec*1000, nulo ahora, usec
+   1000000 o -1 -22 sin parcial y manda
+   antes que la ruta, puntero malo -14
+   también antes, vacía/ausente -2 nula
+   -14 con tiempos válidos; futimesat
+   como utimes con dirfd, vacía siempre
+   -2 sin EMPTY_PATH, usec malo -22 manda
+   antes que dirfd/ruta, nulo ahora,
+   relativo a directorio ok, consola
+   relativa -20, absoluto ignora dirfd;
+   TIEMPOS.ELF de 18120 bytes, clusters
+   8214 a 8231) verifica todo eso en
+   anillo 3 corriendo el último, restaura
+   raíz y consola a 0/0 fijo, códigos de
+   fallo 678 a 687 y sale 147 por
+   exit_group; CHOWN/CHMOD/ENLACE/STATFS/
+   ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/
+   RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/
+   UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/
+   MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+   FALLOC/FTRUNC/PREADV2/PREADV/PREAD/
+   STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 146/145/144/143/142/141/140/
+   139/138/137/136/135/134/133/132/131/
+   130/129/128/127/126/125/124/123/122/
+   121/120/119/118/117/116/115/114/113/
+   112/111/110/109/108/107/106/105/104/
+   103/102/101/100/99/98/97/96/95/94/93/
+   92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_UTIMENS_OK, versión
+   0x000C0079. Suite: 177 derivados, 176
+   exigibles, 1 exento ath9k, 992
+   ticks/s. Límites: solo la raíz y la
+   consola guardan tiempos, ahora con
+   resolución RTC de 1 s y nsec 0, ctime
+   nacimiento, sin persistencia, arena
+   mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi
+   real todavía. Evidencia
+   evidencia/prueba-qemu-m653-tiempos-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

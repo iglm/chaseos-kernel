@@ -6145,3 +6145,87 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m647-chown-2026-12-26.log`.
+
+- **tiempos de la raíz estilo Linux**
+  (M-653, marcador `CHASEOS_RUST_LINUX_UTIMENS_OK`,
+  versión de la ventanilla `0x000C0079`):
+  quincuagésima séptima pieza de la capa mínima
+  de llamadas Linux, tras dueño de M-647.
+  `utimes` (235), `futimesat` (261) y
+  `utimensat` (280) sobre la única raíz `/`
+  declarada, sin namespace de archivos montado
+  todavía: atime/mtime viven en estado del
+  kernel, `stat`/`statx` los describen con
+  sec+nsec y la consola declarada guarda los
+  suyos (visible en `fstat`); antes de fijarlos
+  `stat` sigue describiendo el nacimiento como
+  hasta ahora, fijar sec 0 explícito se ve 0 y
+  ctime queda nacimiento, declarado. Medido con
+  syscall cruda en el Linux real sobre
+  directorio temporal propio: `utimensat`
+  guarda sec+nsec exactos, UTIME_OMIT no toca
+  ese lado e ignora su sec, UTIME_NOW y times
+  nulo ponen ahora (aquí segundos RTC con
+  resolución declarada de 1 s, nsec 0), nsec
+  1000000000, -1 u OMIT+2 dan -22 EINVAL sin
+  cambio parcial y se validan después de
+  resolver ruta o dirfd, sec negativo se
+  guarda, vacía sin EMPTY_PATH -2 ENOENT
+  incluso con dirfd malo, vacía con 0x1000
+  actúa sobre el propio dirfd (AT_FDCWD es la
+  raíz, directorio y O_PATH valen, consola
+  guarda sus tiempos, malo -9), ausente -2,
+  nula o mala -14 EFAULT, puntero de tiempos
+  malo -14 y manda antes que ruta ausente,
+  nula o dirfd malo, banderas solo 0x100
+  AT_SYMLINK_NOFOLLOW y 0x1000 AT_EMPTY_PATH
+  truncadas a int y otra -22 manda primero
+  incluso con ruta nula o ausente, dirfd malo
+  relativo -9, consola relativa -20 ENOTDIR,
+  absoluto ignora el dirfd, dirfd truncado a
+  int y argumentos extra ignorados, otro
+  descriptor válido -95 EOPNOTSUPP declarado;
+  `utimes` lleva timeval[2] y usec se guarda
+  como nsec=usec*1000, nulo es ahora, usec
+  1000000 o -1 da -22 sin parcial y manda antes
+  que la ruta, puntero malo -14 también antes,
+  vacía o ausente -2 y nula -14 con tiempos
+  válidos; `futimesat` igual con dirfd pero la
+  vacía siempre da -2 sin EMPTY_PATH, usec
+  malo -22 manda antes que dirfd y ruta, nulo
+  es ahora, relativo a directorio vale,
+  consola relativa -20 y absoluto ignora el
+  dirfd. La prueba es
+  `init-directorio/tiempos.c`: `TIEMPOS.ELF` de
+  18120 bytes, clusters 8214 a 8231; corre el
+  último, desde anillo 3 verifica todo eso,
+  restaura raíz y consola a 0/0 fijo y sale 147
+  por `exit_group`, códigos de fallo 678 a
+  687, con CHOWN/CHMOD/ENLACE/STATFS/ACCESO/
+  LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/
+  HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/
+  PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+  ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/
+  PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+  AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 146/145/144/143/142/141/140/139/
+  138/137/136/135/134/133/132/131/130/129/
+  128/127/126/125/124/123/122/121/120/119/
+  118/117/116/115/114/113/112/111/110/109/
+  108/107/106/105/104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 177 marcadores derivados,
+  176 exigibles en QEMU y 1 exento ath9k de
+  hardware real, medición 992 ticks/s.
+  Límites honestos: solo la raíz y la consola
+  guardan tiempos, ahora con resolución RTC de
+  1 s y nsec 0, ctime nacimiento, sin
+  persistencia entre arranques, la arena sigue
+  acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m653-tiempos-2026-12-26.log`.
