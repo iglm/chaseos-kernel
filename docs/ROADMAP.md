@@ -4590,3 +4590,81 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dn. ✅ M-659 truncar por ruta estilo
+   Linux (truncate 76 por ruta,
+   complemento de ftruncate 77 ya
+   existente sobre el memfd, sobre la
+   única raíz "/" declarada sin namespace
+   todavía; la raíz es directorio y no
+   hay éxito que fingir: todo lo que
+   resuelve a la raíz da -21 EISDIR como
+   el Linux real, medido con syscall
+   cruda en el Linux real sobre
+   directorio temporal propio uid 0:
+   directorio con longitud 0, 5 o enorme
+   2^62 -21 EISDIR también ".", "..",
+   enlace a directorio y barra final,
+   archivo regular de contraste acepta
+   5, 0, 100, 2^62 y 2^63-1 con tamaño
+   exacto aquí sin archivo regular por
+   ruta declarado, longitud negativa -22
+   EINVAL manda primero antes de
+   resolver ruta directorio/vacía/
+   ausente/nula/mala/no-directorio con
+   -1 dan -22, vacía/ausente -2 ENOENT
+   nula/mala -14 EFAULT fifo y /dev/null
+   -22 componente mayor de 255 -36
+   ENAMETOOLONG archivo con barra final
+   o como componente -20 ENOTDIR aquí
+   ausente sigue -2 declarado extra
+   ignorados; TRUNCAR.ELF de 13984
+   bytes, clusters 8254 a 8267) verifica
+   todo eso en anillo 3 corriendo el
+   último sin mover estado, códigos de
+   fallo 688 a 694 y sale 148 por
+   exit_group; TIEMPOS/CHOWN/CHMOD/
+   ENLACE/STATFS/ACCESO/LISTA/ABRIR/
+   CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/
+   DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+   SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+   MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/
+   FTRUNC/PREADV2/PREADV/PREAD/STAT/
+   MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+   TLS/SYSCALL/AUXV/INITELF/INITPIE/
+   GOPIE intactos 147/146/145/144/143/
+   142/141/140/139/138/137/136/135/134/
+   133/132/131/130/129/128/127/126/125/
+   124/123/122/121/120/119/118/117/116/
+   115/114/113/112/111/110/109/108/107/
+   106/105/104/103/102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_TRUNCATE_OK,
+   versión 0x000C007A. Suite: 178
+   derivados, 177 exigibles, 1 exento
+   ath9k, 997 ticks/s. Límites: solo
+   la raíz resuelve y es directorio, así
+   que truncate nunca tiene éxito por
+   ruta todavía; el único archivo
+   regular sigue siendo el memfd por
+   ftruncate, sin persistencia, arena
+   mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi
+   real todavía. Evidencia
+   evidencia/prueba-qemu-m659-truncar-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida,
+   podar la cola viva, que sigue por encima
+   del umbral de 50 completadas, y retirar
+   ~/workspace/.qemu-root-m608 cuando el
+   sistema vuelva a tener QEMU instalado.

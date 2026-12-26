@@ -6229,3 +6229,70 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m653-tiempos-2026-12-26.log`.
+
+- **truncar por ruta estilo Linux**
+  (M-659, marcador `CHASEOS_RUST_LINUX_TRUNCATE_OK`,
+  versión de la ventanilla `0x000C007A`):
+  quincuagésima octava pieza de la capa mínima
+  de llamadas Linux, tras tiempos de M-653.
+  `truncate` (76) por ruta, complemento de
+  `ftruncate` (77) ya existente sobre el
+  memfd, sobre la única raíz `/` declarada,
+  sin namespace de archivos montado todavía.
+  La raíz es un directorio, así que no hay
+  éxito que fingir: todo lo que resuelve a la
+  raíz da -21 EISDIR, como el Linux real.
+  Medido con syscall cruda en el Linux real
+  sobre directorio temporal propio (uid 0):
+  directorio con longitud 0, 5 o enorme
+  (2^62) da -21 EISDIR, también `.`, `..`,
+  enlace a directorio y directorio con barra
+  final; archivo regular de contraste acepta
+  5, 0, 100, 2^62 y 2^63-1 con éxito y tamaño
+  exacto (aquí no hay archivo regular por
+  ruta todavía, declarado); longitud negativa
+  da -22 EINVAL y manda primero, antes de
+  resolver la ruta (directorio, vacía,
+  ausente, nula, mala y no-directorio con -1
+  dan todos -22); vacía o ausente -2 ENOENT,
+  nula o mala -14 EFAULT, fifo y /dev/null
+  -22, componente de más de 255 -36
+  ENAMETOOLONG, archivo con barra final o
+  como componente -20 ENOTDIR (aquí sin
+  archivo por ruta, lo ausente sigue -2
+  declarado) y argumentos extra ignorados.
+  La prueba es `init-directorio/truncar.c`:
+  `TRUNCAR.ELF` de 13984 bytes, clusters 8254
+  a 8267; corre el último, desde anillo 3
+  verifica todo eso sin mover estado y sale
+  148 por `exit_group`, códigos de fallo 688
+  a 694, con TIEMPOS/CHOWN/CHMOD/ENLACE/
+  STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/
+  RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/
+  NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+  MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+  SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/
+  LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+  TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 147/146/145/144/143/142/
+  141/140/139/138/137/136/135/134/133/132/
+  131/130/129/128/127/126/125/124/123/122/
+  121/120/119/118/117/116/115/114/113/112/
+  111/110/109/108/107/106/105/104/103/102/
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 178 marcadores
+  derivados, 177 exigibles en QEMU y 1 exento
+  ath9k de hardware real, medición 997
+  ticks/s. Límites honestos: solo la raíz
+  resuelve y es directorio, así que
+  `truncate` nunca tiene éxito por ruta
+  todavía; el único archivo regular sigue
+  siendo el memfd por `ftruncate`, sin
+  persistencia entre arranques, la arena
+  sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m659-truncar-2026-12-26.log`.

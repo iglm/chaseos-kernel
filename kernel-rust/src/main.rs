@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0079 (etapa 12, revision 109:
-//     M-653 utimes/futimesat/utimensat estilo Linux,
+//   3 version: devuelve 0x000C007A (etapa 12, revision 110:
+//     M-659 truncate estilo Linux por ruta,
+//     verificado contra el Linux real tras M-653
+//     utimes/futimesat/utimensat estilo Linux,
 //     verificado contra el Linux real tras M-647
 //     chown/fchown/lchown/fchownat estilo Linux,
 //     verificado contra el Linux real tras M-646
@@ -3431,7 +3433,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0079;
+const SYSCALL_VERSION: u64 = 0x000C_007A;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8825,6 +8827,52 @@ unsafe fn linux_futimesat(
     0
 }
 
+// ---------------- truncar por ruta (M-659) ----------------
+// Quincuagesima octava pieza de la capa minima de
+// llamadas Linux, tras tiempos de M-653: truncate
+// (76) por ruta, complemento de ftruncate (77) ya
+// existente sobre el memfd, sobre la unica raiz
+// "/" declarada, sin namespace montado todavia.
+// La raiz es un directorio, asi que no hay exito
+// que fingir: todo lo que resuelve a la raiz da
+// -21 EISDIR, como el Linux real. Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio (uid 0): directorio con
+// longitud 0, 5 o enorme (2^62) da -21 EISDIR,
+// tambien ".", "..", enlace a directorio y
+// directorio con barra final; archivo regular de
+// contraste acepta 5, 0, 100, 2^62 y 2^63-1 con
+// exito y tamano exacto (aqui no hay archivo
+// regular por ruta todavia, declarado); longitud
+// negativa da -22 EINVAL y manda primero, antes
+// de resolver la ruta (directorio, vacia,
+// ausente, nula, mala y no-directorio con -1 dan
+// todos -22); vacia o ausente -2 ENOENT, nula o
+// mala -14 EFAULT, fifo y /dev/null -22,
+// componente de mas de 255 -36 ENAMETOOLONG,
+// archivo con barra final o como componente -20
+// ENOTDIR (aqui sin archivo por ruta, lo ausente
+// sigue -2 declarado) y argumentos extra
+// ignorados. Limites honestos: solo la raiz
+// resuelve y es directorio, asi que truncate
+// nunca tiene exito por ruta todavia; el unico
+// archivo regular sigue siendo el memfd por
+// ftruncate; sin persistencia entre arranques;
+// sin WiFi real todavia.
+unsafe fn linux_truncate(ruta: u64, longitud: u64) -> u64 {
+    // La longitud negativa manda primero, antes
+    // de resolver la ruta, como el Linux medido.
+    if (longitud as i64) < 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    // La unica raiz declarada es un directorio.
+    (-21i64) as u64 // -EISDIR
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14009,7 +14057,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 109, 0x000C0079), machine
+//     (etapa 12, revision 110, 0x000C007A), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14072,8 +14120,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.109"),
-        (3, b"#109 ChaseOS ABI 0x000C0079"),
+        (2, b"12.110"),
+        (3, b"#110 ChaseOS ABI 0x000C007A"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15386,6 +15434,12 @@ extern "C" fn chase_linux_syscall_handler(
             // raiz declarada (M-653).
             linux_utimensat(arg1, arg2, arg3, arg4)
         },
+        76 => unsafe {
+            // truncate(ruta, longitud): por ruta
+            // sobre la raiz declarada, directorio
+            // -EISDIR (M-659).
+            linux_truncate(arg1, arg2)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -16592,7 +16646,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0079",
+    "cmp rax, 0x000c007a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26398,6 +26452,15 @@ unsafe fn report_loader() {
     // anterior ve otros tiempos que los de
     // nacimiento.
     let tiempos_elf = loader_run(b"TIEMPOS.ELF");
+    // M-659: TRUNCAR.ELF (init-directorio/
+    // truncar.c, -pie) verifica truncate
+    // desde anillo 3: la raiz declarada es
+    // directorio y da -EISDIR, longitud
+    // negativa -EINVAL mandando primero,
+    // errores medidos y salida 148. Corre
+    // el ultimo, tras TIEMPOS.ELF, y no
+    // mueve estado alguno.
+    let truncar_elf = loader_run(b"TRUNCAR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27077,6 +27140,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_UTIMENS_OK\n");
     } else {
         print("cargador: la verificacion tiempos raiz Linux no paso, sin OK\n");
+    }
+    // M-659: el marcador truncar raiz solo
+    // sale si TRUNCAR.ELF salio 148 y el
+    // nucleo sigue vivo en la version nueva.
+    if truncar_elf == Ok(148) && alive_version == SYSCALL_VERSION {
+        print("cargador: truncar raiz Linux verificado, truncate de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_TRUNCATE_OK\n");
+    } else {
+        print("cargador: la verificacion truncar raiz Linux no paso, sin OK\n");
     }
 }
 
