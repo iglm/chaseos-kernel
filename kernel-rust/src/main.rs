@@ -2924,8 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0059 (etapa 12, revision 83:
-//     M-604 msync/mincore estilo Linux, verificado
+//   3 version: devuelve 0x000C0060 (etapa 12, revision 84:
+//     M-606 brk estilo Linux, verificado contra el
+//     Linux real tras M-604 msync/mincore estilo Linux, verificado
 //     contra el Linux real tras M-601 sync_file_range/readahead/fadvise64 estilo
 //     Linux, verificado contra el Linux real tras
 //     M-599 fsync/fdatasync/sync/syncfs estilo Linux,
@@ -3407,7 +3408,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0059;
+const SYSCALL_VERSION: u64 = 0x000C_0060;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5789,6 +5790,12 @@ static MMAP_ARENA_PAGES: AtomicU64 = AtomicU64::new(0);
 // Nibble por pagina de arena: 511 paginas en 32 u64.
 static MMAP_PAGE_STATE: [AtomicU64; 32] =
     [const { AtomicU64::new(0) }; 32];
+// M-606: monton brk sobre la misma arena: nace al
+// final de la imagen (base de la arena) y sus
+// paginas llevan el bit 0x4 en el nibble de estado
+// junto a asignada (0x8) y proteccion RW (0x3).
+static BRK_START: AtomicU64 = AtomicU64::new(0);
+static BRK_CUR: AtomicU64 = AtomicU64::new(0);
 
 fn mmap_page_state(index: usize) -> u64 {
     let word = MMAP_PAGE_STATE[index / 16].load(Ordering::Relaxed);
@@ -5812,6 +5819,11 @@ fn mmap_set_page_state(index: usize, state: u64) {
 fn mmap_reset(base: u64, pages: u64) {
     MMAP_ARENA_BASE.store(base, Ordering::Relaxed);
     MMAP_ARENA_PAGES.store(pages, Ordering::Relaxed);
+    // M-606: el monton brk nace vacio al final de la
+    // imagen, donde empieza la arena; con
+    // planificador (base 0) no hay monton declarado.
+    BRK_START.store(base, Ordering::Relaxed);
+    BRK_CUR.store(base, Ordering::Relaxed);
     for slot in MMAP_PAGE_STATE.iter() {
         slot.store(0, Ordering::Relaxed);
     }
@@ -6019,8 +6031,11 @@ unsafe fn linux_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
         return (-12i64) as u64; // -ENOMEM: rango no asignado
     }
     let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
-    let state = 0x8 | prot;
     for i in first..first + count {
+        // M-606: mprotect sobre una pagina del monton
+        // le cambia la proteccion sin perder la marca
+        // de monton, para que brk siga reconociendola.
+        let state = 0x8 | prot | (mmap_page_state(i) & 0x4);
         mmap_set_page_state(i, state);
         if !mmap_set_leaf(base + (i as u64) * 4096, state) {
             return (-12i64) as u64;
@@ -6300,6 +6315,138 @@ unsafe fn linux_mincore(addr: u64, len: u64, vec: u64) -> u64 {
         ptr::write_volatile((vec + i as u64) as *mut u8, residente[i]);
     }
     0
+}
+
+
+// ---------------- brk estilo Linux (M-606) ----------------
+// Trigesima segunda pieza de la capa minima que el
+// runtime Go espera, tras msync/mincore de M-604, y
+// la que un malloc C (musl/glibc) usa junto a mmap:
+// brk (12) sobre la arena anonima de M-555. El
+// monton nace al final de la imagen, donde empieza
+// la arena, y crece sobre paginas reales de esa
+// arena marcadas con el bit 0x4 del nibble de
+// estado, sin fingir memoria que no exista; la
+// capacidad declarada es la arena entera tras la
+// imagen, compartida con mmap. Semantica calcada
+// del Linux real medida con syscall cruda:
+// brk(0) devuelve el break actual, que nace
+// alineado a pagina; crecer y encoger aceptan
+// direcciones exactas al byte; las paginas nuevas
+// nacen en cero y escribibles (RW+NX, W^X como
+// toda la arena); encoger libera las paginas
+// enteras sobrantes, que al recrecer vuelven en
+// cero, y la cola de la pagina parcial se
+// conserva, como el Linux real; pedir por debajo
+// del inicio del monton, una direccion enorme,
+// negativa o que no cabe en la arena no mueve
+// nada y devuelve el break actual, nunca un
+// errno, como Linux. Crecer hasta tocar un mapeo
+// mmap pegado tambien falla devolviendo el break
+// actual, incluida la pagina de guarda que el
+// Linux real exige entre el fin de pagina del
+// monton y el mapeo siguiente (medido: crecer
+// hasta el inicio del obstaculo o hasta una
+// pagina antes de el en direccion exacta falla, y
+// hasta el borde de pagina anterior si vale; el
+// fin exacto de la arena si vale, porque tras el
+// no hay mapeo, solo la vecina de supervisor).
+// Como monton y mmap comparten arena y mmap es
+// first-fit, un mmap pegado al monton frena su
+// crecimiento hasta liberarlo, declarado: en el
+// Linux real mmap cae lejos del monton. Las
+// paginas del monton son paginas de la arena:
+// mincore cuenta su residencia por toque, msync
+// vale sobre ellas, MADV_DONTNEED las vuelve a
+// cero, mprotect les cambia la proteccion sin
+// perder la marca y munmap puede abrir un hueco
+// en el monton como en Linux; encoger sobre el
+// hueco y recrecer lo entrega en cero. Limites
+// honestos: sin RLIMIT_DATA aplicado como freno
+// (la capacidad es la arena), sin monton por hilo
+// ni por proceso todavia porque la arena es una
+// sola como el mmap de M-555, con planificador no
+// hay arena y brk devuelve 0 declarado, la arena
+// sigue acotada tras la imagen y el runtime Go
+// todavia no corre encima: le falta clone/hilos
+// de verdad y una arena mayor; sin WiFi real
+// todavia.
+unsafe fn linux_brk(addr: u64) -> u64 {
+    let start = BRK_START.load(Ordering::Relaxed);
+    let cur = BRK_CUR.load(Ordering::Relaxed);
+    if start == 0 {
+        return 0; // con planificador no hay arena
+    }
+    if addr < start || addr == cur {
+        // Por debajo del inicio (brk(0) incluido) o
+        // sin cambio: el break actual, como Linux.
+        return cur;
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed);
+    if addr < cur {
+        // Encoger: liberar las paginas enteras tras
+        // el nuevo break; la cola de la pagina
+        // parcial se conserva, como el Linux real.
+        let keep = ((addr - base).div_ceil(4096)) as usize;
+        let old = ((cur - base).div_ceil(4096)) as usize;
+        for i in keep..old {
+            if mmap_page_state(i) & 0x8 != 0 {
+                mmap_set_page_state(i, 0);
+                mmap_set_leaf(base + (i as u64) * 4096, 0);
+                mmap_clear_accessed(base + (i as u64) * 4096);
+            }
+        }
+        BRK_CUR.store(addr, Ordering::Relaxed);
+        return addr;
+    }
+    // Crecer: debe caber en la arena entera.
+    if addr > base + pages * 4096 {
+        return cur;
+    }
+    let first_new = ((cur - base).div_ceil(4096)) as usize;
+    let last_excl = ((addr - base).div_ceil(4096)) as usize;
+    // Obstaculo mmap en las paginas nuevas o pegado
+    // al fin de pagina del monton (pagina de guarda
+    // del Linux real): no se mueve nada.
+    for i in first_new..last_excl {
+        let state = mmap_page_state(i);
+        if state & 0x8 != 0 && state & 0x4 == 0 {
+            return cur;
+        }
+    }
+    if (last_excl as u64) < pages {
+        let state = mmap_page_state(last_excl);
+        if state & 0x8 != 0 && state & 0x4 == 0 {
+            return cur;
+        }
+    }
+    // Reclamar en cero antes de entregar, tambien
+    // al reusar una liberada, como mmap.
+    for i in first_new..last_excl {
+        let page = base + (i as u64) * 4096;
+        if mmap_page_state(i) & 0x4 == 0 {
+            for j in 0..4096usize {
+                ptr::write_volatile((page as *mut u8).add(j), 0);
+            }
+        }
+        let state = 0x8 | 0x4 | 0x3;
+        mmap_set_page_state(i, state);
+        if !mmap_set_leaf(page, state) {
+            // Hoja no verificada: deshacer y declarar
+            // devolviendo el break actual.
+            for k in first_new..last_excl {
+                mmap_set_page_state(k, 0);
+                mmap_set_leaf(base + (k as u64) * 4096, 0);
+            }
+            return cur;
+        }
+        // Nace no residente para mincore: el cero del
+        // nucleo no es un toque del usuario.
+        mmap_clear_accessed(page);
+    }
+    BRK_CUR.store(addr, Ordering::Relaxed);
+    addr
 }
 
 // ---------------- descriptores de consola (M-575) ----------------
@@ -10900,8 +11047,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 83,
-//     0x000C0059), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 84,
+//     0x000C0060), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10933,8 +11080,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.83",
-        b"#83 ChaseOS ABI 0x000C0059",
+        b"12.84",
+        b"#84 ChaseOS ABI 0x000C0060",
         b"x86_64",
         b"(none)",
     ];
@@ -11846,6 +11993,13 @@ extern "C" fn chase_linux_syscall_handler(
             // residencia real por el bit de acceso del
             // CPU en la hoja (M-604).
             linux_mincore(arg1, arg2, arg3)
+        },
+        12 => unsafe {
+            // brk(addr): monton al final de la imagen
+            // sobre la arena, semantica Linux medida;
+            // lo invalido devuelve el break actual
+            // (M-606).
+            linux_brk(arg1)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -13093,7 +13247,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0059",
+    "cmp rax, 0x000c0060",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22691,6 +22845,16 @@ unsafe fn report_loader() {
     // mprotect preservando y DONTNEED volviendo a no
     // residente, y sale 121 por exit_group.
     let msync_elf = loader_run(b"MSYNC.ELF");
+    // M-606: BRK.ELF (init-brk/brk.c, -pie) verifica
+    // brk desde anillo 3 sobre la arena: crecer y
+    // encoger al byte exacto, paginas nuevas en
+    // cero, cola parcial conservada, invalido
+    // devolviendo el break actual, obstaculo mmap
+    // con su pagina de guarda, interop con
+    // mincore/msync/madvise/mprotect/munmap y patron
+    // de malloc de 64 KiB, y sale 122 por
+    // exit_group.
+    let brk_elf = loader_run(b"BRK.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -23117,6 +23281,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MSYNC_OK\n");
     } else {
         print("cargador: la verificacion msync Linux no paso, sin OK\n");
+    }
+    // M-606: el marcador brk solo sale si BRK.ELF
+    // salio 122 (monton brk verificado en anillo 3)
+    // y el nucleo sigue vivo en la version nueva.
+    if brk_elf == Ok(122) && alive_version == SYSCALL_VERSION {
+        print("cargador: brk Linux monton verificado, crecer y encoger al byte sobre la arena con obstaculo mmap y guarda como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_BRK_OK\n");
+    } else {
+        print("cargador: la verificacion brk Linux no paso, sin OK\n");
     }
 }
 

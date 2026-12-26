@@ -3223,6 +3223,74 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6cn. ✅ M-606 brk estilo Linux
+   (2026-12-26): trigésima segunda pieza de la capa
+   mínima Linux para el runtime Go, tras
+   msync/mincore de M-604, y la que un malloc C
+   (musl/glibc) usa junto a mmap: brk (12) sobre la
+   arena anónima de M-555, verificado contra la
+   semántica del Linux real medida con syscall
+   cruda. El montón nace al final de la imagen,
+   donde empieza la arena, y crece sobre páginas
+   reales de esa arena marcadas como del montón,
+   sin fingir memoria que no exista; la capacidad
+   declarada es la arena entera tras la imagen,
+   compartida con mmap. brk(0) devuelve el break
+   actual, que nace alineado a página; crecer y
+   encoger aceptan direcciones exactas al byte;
+   las páginas nuevas nacen en cero y escribibles;
+   encoger libera las páginas enteras sobrantes,
+   que al recrecer vuelven en cero, y la cola de
+   la página parcial se conserva, como el Linux
+   real; pedir por debajo del inicio, enorme,
+   negativo o más que la arena no mueve nada y
+   devuelve el break actual, nunca un errno, como
+   Linux; crecer hasta tocar un mapeo mmap pegado
+   falla también con la página de guarda que el
+   Linux real exige entre el fin de página del
+   montón y el mapeo siguiente (medido: hasta el
+   inicio del obstáculo o una página antes en
+   dirección exacta falla, hasta el borde de
+   página anterior sí vale). Como montón y mmap
+   comparten arena first-fit, un mapeo pegado
+   frena el crecimiento hasta liberarlo,
+   declarado. mincore/msync/MADV_DONTNEED/
+   mprotect/munmap valen sobre las páginas del
+   montón como páginas de la arena, con hueco
+   munmap que encoger y recrecer entrega en cero.
+   BRK.ELF (init-brk/brk.c, -pie, 13984 bytes,
+   clusters 5800 a 5813, código 2801, datos 240,
+   entrada 5699) verifica todo eso en anillo 3,
+   incluido patrón de malloc de 64 KiB por suma,
+   códigos de fallo 478 a 486 y sale 122 por
+   exit_group, 54 llamadas, cs puerta 0x0043;
+   MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/
+   PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
+   AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 121/120/119/118/117/116/
+   115/114/113/112/111/110/109/108/107/106/105/
+   104/103/102/101/100/99/98/97/96/95/94/93/92/
+   91/85/86/90. Marcador CHASEOS_RUST_LINUX_BRK_OK,
+   versión 0x000C0060. Suite: 152 derivados, 151
+   exigibles, 1 exento ath9k, 990 ticks/s.
+   Límites: sin RLIMIT_DATA aplicado (la capacidad
+   es la arena), sin montón por proceso todavía,
+   con planificador brk devuelve 0 declarado,
+   arena mmap acotada tras la imagen, el runtime
+   Go todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m606-brk-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

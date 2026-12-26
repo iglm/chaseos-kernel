@@ -4652,3 +4652,76 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m604-msync-2026-12-26.log`.
+
+- **brk estilo Linux** (M-606, marcador
+  `CHASEOS_RUST_LINUX_BRK_OK`, versión de la
+  ventanilla `0x000C0060`): trigésima segunda pieza
+  de la capa mínima de llamadas Linux que el runtime
+  Go espera, tras msync/mincore de M-604, y la que
+  un malloc C (musl/glibc) usa junto a `mmap`. Es
+  `brk` (12) sobre la arena anónima de M-555: el
+  montón nace al final de la imagen, donde empieza
+  la arena, y crece sobre páginas reales de esa
+  arena marcadas como del montón, sin fingir
+  memoria que no exista; la capacidad declarada es
+  la arena entera tras la imagen, compartida con
+  `mmap`. Semántica verificada contra el Linux real
+  medida con syscall cruda: `brk(0)` devuelve el
+  break actual, que nace alineado a página; crecer
+  y encoger aceptan direcciones exactas al byte, no
+  solo páginas; las páginas nuevas nacen en cero y
+  escribibles; encoger libera las páginas enteras
+  sobrantes (al recrecer vuelven en cero) y la cola
+  de la página parcial se conserva, como el Linux
+  real; pedir por debajo del inicio del montón,
+  una dirección enorme, negativa o que no cabe en
+  la arena no mueve nada y devuelve el break
+  actual, nunca un errno, como Linux; crecer hasta
+  tocar un mapeo `mmap` pegado también falla
+  devolviendo el break actual, incluida la página
+  de guarda que el Linux real exige entre el fin de
+  página del montón y el mapeo siguiente (medido:
+  crecer hasta el inicio del obstáculo o hasta una
+  página antes de él en dirección exacta falla, y
+  hasta el borde de página anterior sí vale). Como
+  el montón y `mmap` comparten arena y `mmap` es
+  first-fit, un mapeo pegado al montón frena su
+  crecimiento hasta liberarlo, declarado: en el
+  Linux real `mmap` cae lejos del montón. Las
+  páginas del montón son páginas de la arena:
+  `mincore` cuenta su residencia por toque, `msync`
+  vale sobre ellas, MADV_DONTNEED las vuelve a cero
+  y a no residente, `mprotect` les cambia la
+  protección sin perder el montón y `munmap` puede
+  abrir un hueco en el montón como en Linux;
+  encoger sobre el hueco y recrecer lo entrega en
+  cero. La prueba es `init-brk/brk.c` compilado en
+  cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `BRK.ELF` de 13984 bytes,
+  clusters 5800 a 5813, código 2801, datos 240,
+  entrada 5699; desde anillo 3 verifica todo lo
+  anterior, incluido un patrón de malloc de 64 KiB
+  llenado y verificado por suma, y sale 122 por
+  `exit_group` con 54 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 478 a
+  486, y con MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 121/120/
+  119/118/117/116/115/114/113/112/111/110/109/108/
+  107/106/105/104/103/102/101/100/99/98/97/96/95/
+  94/93/92/91/85/86/90 en la misma corrida. Suite:
+  152 marcadores derivados, 151 exigibles en QEMU y
+  1 exento ath9k de hardware real, segunda medición
+  990 ticks/s. Límites honestos: sin RLIMIT_DATA
+  aplicado como freno (la capacidad es la arena),
+  sin montón por hilo ni por proceso todavía porque
+  la arena es una sola como el `mmap` de M-555, con
+  planificador no hay arena y `brk` devuelve 0
+  declarado, la arena sigue acotada tras la imagen
+  y el runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m606-brk-2026-12-26.log`.
