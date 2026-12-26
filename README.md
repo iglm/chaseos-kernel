@@ -5254,3 +5254,60 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m629-padre-2026-12-26.log`.
+
+- **resolución de reloj estilo Linux**
+  (M-630, marcador `CHASEOS_RUST_LINUX_CLOCK_GETRES_OK`,
+  versión de la ventanilla `0x000C006A`):
+  cuadragésima segunda pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras el
+  padre del proceso de M-629. Es `clock_getres`
+  (229) para los relojes que `clock_gettime`
+  (228) ofrece desde M-562: REALTIME (0),
+  MONOTONIC (1), MONOTONIC_RAW (4) y BOOTTIME
+  (7). La resolución declarada es la real de la
+  casa, no la de 1 ns del Linux de la máquina de
+  desarrollo medida con syscall cruda: REALTIME
+  sale del RTC en segundos (1 s, 0 ns) y la
+  familia monotónica de los ticks APIC a 1000 Hz
+  (0 s, 1000000 ns), coherente con lo que
+  `clock_gettime` entrega. Como el Linux real
+  medido: puntero nulo es válido y devuelve 0 sin
+  escribir, reloj inválido devuelve -22 EINVAL
+  mandando sobre el puntero (nulo o malo),
+  puntero malo con reloj bueno devuelve -14
+  EFAULT sin tocar el destino, y el id de reloj
+  se trunca a int de 32 bits. Relojes de CPU
+  (2, 3, 5, 6) no se ofrecen todavía y dan -22
+  declarado, igual que en `clock_gettime`. La
+  prueba es `init-resolucion/resol.c` compilado
+  en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `RESOL.ELF` de 13984 bytes, clusters 6800 a
+  6813, código 1909, datos 256, entrada 4851;
+  desde anillo 3 verifica todo eso y la
+  coherencia con `clock_gettime`, y sale 132 por
+  `exit_group` con 20 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 562 a
+  569, y con PADRE/UMASK/NOMBRE/SCHED/PRIO/
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+  FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 131/130/129/128/127/
+  126/125/124/123/122/121/120/119/118/117/116/
+  115/114/113/112/111/110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/
+  91/85/86/90 en la misma corrida. Suite: 162
+  marcadores derivados, 161 exigibles en QEMU y
+  1 exento ath9k de hardware real, segunda
+  medición 969 ticks/s. Límites honestos:
+  resolución gruesa real (1 s pared, 1 ms
+  monotónico) sin relojes de CPU ni
+  `clock_nanosleep` todavía; la arena sigue
+  acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos
+  de verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m630-resolucion-2026-12-26.log`.

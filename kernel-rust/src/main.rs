@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0069 (etapa 12, revision 93:
+//   3 version: devuelve 0x000C006A (etapa 12, revision 94:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0069;
+const SYSCALL_VERSION: u64 = 0x000C_006A;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -12118,6 +12118,42 @@ unsafe fn linux_clock_gettime(reloj: u64, destino: u64) -> u64 {
     0
 }
 
+// ---------------- resolucion reloj Linux (M-630) ----------------
+// clock_getres (229): resolucion real de la
+// casa para los relojes que clock_gettime
+// (228) ofrece desde M-562: REALTIME (0) sale
+// del RTC en segundos (1 s, 0 ns) y la
+// familia monotonica (1, 4, 7) de los ticks
+// APIC a 1000 Hz (0 s, 1000000 ns), coherente
+// con lo que clock_gettime entrega; no se
+// finge el 1 ns del Linux de desarrollo
+// medido con syscall cruda. Como ese Linux:
+// puntero nulo valido devuelve 0 sin
+// escribir, reloj invalido -22 EINVAL
+// mandando sobre el puntero, puntero malo
+// con reloj bueno -14 EFAULT sin tocar el
+// destino, y el id se trunca a int de 32
+// bits. Relojes de CPU (2, 3, 5, 6) no se
+// ofrecen todavia: -22 declarado, igual que
+// en clock_gettime.
+unsafe fn linux_clock_getres(reloj: u64, destino: u64) -> u64 {
+    let reloj = reloj as u32 as i32;
+    let (sec, nsec): (i64, i64) = match reloj {
+        0 => (1, 0),
+        1 | 4 | 7 => (0, 1_000_000),
+        _ => return (-22i64) as u64, // -EINVAL: reloj no ofrecido
+    };
+    if destino == 0 {
+        return 0;
+    }
+    if !user_buffer_ok(destino, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    ptr::write_volatile(destino as *mut i64, sec);
+    ptr::write_volatile((destino + 8) as *mut i64, nsec);
+    0
+}
+
 unsafe fn linux_nanosleep(plazo: u64, resto: u64) -> u64 {
     if !user_buffer_ok(plazo, 16) {
         return (-14i64) as u64; // -EFAULT
@@ -12305,7 +12341,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 93, 0x000C0069), machine
+//     (etapa 12, revision 94, 0x000C006A), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12368,8 +12404,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.93"),
-        (3, b"#93 ChaseOS ABI 0x000C0069"),
+        (2, b"12.94"),
+        (3, b"#94 ChaseOS ABI 0x000C006A"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13506,6 +13542,12 @@ extern "C" fn chase_linux_syscall_handler(
             // clock_gettime(reloj, destino): REALTIME del
             // RTC y MONOTONIC de los ticks APIC (M-562).
             linux_clock_gettime(arg1, arg2)
+        },
+        229 => unsafe {
+            // clock_getres(reloj, destino): resolucion
+            // real de la casa, 1 s RTC y 1 ms APIC,
+            // nulo valido e invalido -EINVAL (M-630).
+            linux_clock_getres(arg1, arg2)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -14713,7 +14755,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0069",
+    "cmp rax, 0x000c006a",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24395,6 +24437,16 @@ unsafe fn report_loader() {
     // sesion coinciden, argumentos ignorados y
     // estabilidad, y sale 131 por exit_group.
     let padre_elf = loader_run(b"PADRE.ELF");
+    // M-630: RESOL.ELF (init-resolucion/resol.c,
+    // -pie) verifica clock_getres desde anillo
+    // 3: REALTIME 1 s del RTC, familia
+    // monotonica 1 ms APIC, nulo valido,
+    // invalido -EINVAL mandando sobre el
+    // puntero, puntero malo -EFAULT, relojes
+    // de CPU no ofrecidos, id truncado a 32
+    // bits y coherencia con clock_gettime, y
+    // sale 132 por exit_group.
+    let resol_elf = loader_run(b"RESOL.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24920,6 +24972,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETPPID_OK\n");
     } else {
         print("cargador: la verificacion padre Linux no paso, sin OK\n");
+    }
+    // M-630: el marcador resolucion solo sale si
+    // RESOL.ELF salio 132 (clock_getres
+    // verificado en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if resol_elf == Ok(132) && alive_version == SYSCALL_VERSION {
+        print("cargador: resolucion reloj Linux verificada, REALTIME 1 s RTC y monotonico 1 ms APIC como lo que clock_gettime entrega\n");
+        serial_write("CHASEOS_RUST_LINUX_CLOCK_GETRES_OK\n");
+    } else {
+        print("cargador: la verificacion resolucion reloj Linux no paso, sin OK\n");
     }
 }
 

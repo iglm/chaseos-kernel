@@ -3742,3 +3742,50 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    QEMU desde M-570 pese a que la regresión local
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+
+6cx. ✅ M-630 resolución de reloj estilo Linux
+   (clock_getres 229 con resolución real de la
+   casa: REALTIME 1 s del RTC y familia
+   monotónica 1 ms APIC coherente con
+   clock_gettime sin fingir el 1 ns del Linux
+   de desarrollo medido con syscall cruda,
+   puntero nulo válido, reloj inválido -22
+   EINVAL mandando sobre el puntero, puntero
+   malo -14 EFAULT sin tocar el destino,
+   relojes de CPU no ofrecidos -22 declarado e
+   id truncado a int de 32 bits; RESOL.ELF de
+   13984 bytes, clusters 6800 a 6813, código
+   1909, datos 256, entrada 4851) verifica todo
+   eso y la coherencia con clock_gettime en
+   anillo 3, códigos de fallo 562 a 569 y sale
+   132 por exit_group, 20 llamadas, cs puerta
+   0x0043; PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+   RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+   FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+   MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+   FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+   FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+   GOPIE intactos 131/130/129/128/127/126/125/
+   124/123/122/121/120/119/118/117/116/115/114/
+   113/112/111/110/109/108/107/106/105/104/103/
+   102/101/100/99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador
+   CHASEOS_RUST_LINUX_CLOCK_GETRES_OK, versión
+   0x000C006A. Suite: 162 derivados, 161
+   exigibles, 1 exento ath9k, 969 ticks/s.
+   Límites: resolución gruesa real (1 s pared,
+   1 ms monotónico) sin relojes de CPU ni
+   clock_nanosleep todavía, arena mmap acotada
+   tras la imagen, el runtime Go todavía no
+   corre por clone/hilos y arena mayor; sin
+   WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m630-resolucion-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
