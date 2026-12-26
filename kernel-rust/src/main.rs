@@ -2924,8 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0058 (etapa 12, revision 82:
-//     M-601 sync_file_range/readahead/fadvise64 estilo
+//   3 version: devuelve 0x000C0059 (etapa 12, revision 83:
+//     M-604 msync/mincore estilo Linux, verificado
+//     contra el Linux real tras M-601 sync_file_range/readahead/fadvise64 estilo
 //     Linux, verificado contra el Linux real tras
 //     M-599 fsync/fdatasync/sync/syncfs estilo Linux,
 //     verificado contra el Linux real tras M-598
@@ -3406,7 +3407,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0058;
+const SYSCALL_VERSION: u64 = 0x000C_0059;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -5831,7 +5832,14 @@ unsafe fn mmap_set_leaf(addr: u64, state: u64) -> bool {
     let cache_flags =
         ptr::read_volatile(pte(pt, index)) & (PTE_PCD | PTE_PWT);
     let prot = state & 0x7;
-    let flags = if state & 0x8 == 0 || prot == 0 {
+    // M-604: el bit de acceso que pone el CPU se
+    // preserva al reescribir la hoja (mprotect no
+    // desaloja la pagina, como Linux); quien asigna,
+    // libera o descarta lo limpia aparte con
+    // mmap_clear_accessed para que mincore no mienta.
+    let accessed =
+        ptr::read_volatile(pte(pt, index)) & PTE_ACCESSED_DIRTY;
+    let flags = accessed | if state & 0x8 == 0 || prot == 0 {
         PTE_PRESENT | PTE_WRITABLE | PTE_NX | cache_flags
     } else if prot & 2 != 0 {
         PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX | cache_flags
@@ -5845,6 +5853,33 @@ unsafe fn mmap_set_leaf(addr: u64, state: u64) -> bool {
         && leaf
             & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
             == flags & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX)
+}
+
+// Hoja cruda de una pagina de la arena (M-604): la
+// lee mincore para el bit de acceso real que puso el
+// CPU al tocar la pagina desde anillo 3.
+unsafe fn mmap_leaf(addr: u64) -> u64 {
+    let window = user_window_base();
+    let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((window >> 12) & 0x1FF) as usize;
+    let index = code_index + ((addr - window) / 4096) as usize;
+    ptr::read_volatile(pte(pt, index))
+}
+
+// Limpia acceso/sucia de una pagina de la arena y
+// invalida su entrada TLB (M-604): al asignar (el
+// nucleo la puso en cero y eso no cuenta como toque
+// del usuario), al liberar y al descartar con
+// MADV_DONTNEED/FREE, la pagina vuelve a contar como
+// no residente para mincore, como el Linux real.
+unsafe fn mmap_clear_accessed(addr: u64) {
+    let window = user_window_base();
+    let pt = ptr::addr_of_mut!(USER_PT);
+    let code_index = ((window >> 12) & 0x1FF) as usize;
+    let index = code_index + ((addr - window) / 4096) as usize;
+    let leaf = ptr::read_volatile(pte(pt, index));
+    ptr::write_volatile(pte(pt, index), leaf & !PTE_ACCESSED_DIRTY);
+    asm!("invlpg [{}]", in(reg) addr, options(nostack));
 }
 
 // Bufer entero dentro de la arena con cada pagina tocada
@@ -5962,6 +5997,11 @@ unsafe fn linux_mmap(
             return (-12i64) as u64;
         }
     }
+    // M-604: nace no residente para mincore: el cero
+    // del nucleo no es un toque del usuario.
+    for i in first..first + count {
+        mmap_clear_accessed(base + (i as u64) * 4096);
+    }
     base + (first as u64) * 4096
 }
 
@@ -6005,6 +6045,8 @@ unsafe fn linux_munmap(addr: u64, len: u64) -> u64 {
         if !mmap_set_leaf(base + (i as u64) * 4096, 0) {
             return (-22i64) as u64;
         }
+        // M-604: liberada, su acceso viejo no cuenta.
+        mmap_clear_accessed(base + (i as u64) * 4096);
     }
     0
 }
@@ -6103,10 +6145,160 @@ unsafe fn linux_madvise(addr: u64, len: u64, advice: u64) -> u64 {
             if !mmap_set_leaf(page, state) {
                 return (-12i64) as u64;
             }
+            // M-604: descartada vuelve a no residente
+            // para mincore hasta el proximo toque.
+            mmap_clear_accessed(page);
         }
     }
     // Consejos de patron 0..3: aceptados sin efecto
     // declarado, contenido intacto, sin fingir.
+    0
+}
+
+
+// ---------------- msync/mincore estilo Linux (M-604) ----------------
+// Trigesima primera pieza de la capa minima que el
+// runtime Go espera, tras el consejo de E/S de
+// M-601: msync (26) y mincore (27) sobre la arena
+// mmap anonima de M-555, verificadas contra la
+// semantica del Linux real medida con syscall cruda
+// sobre mapeos anonimos. msync: direccion no
+// alineada a pagina -22 EINVAL primero; banderas
+// fuera de MS_ASYNC(1)|MS_INVALIDATE(2)|MS_SYNC(4)
+// o MS_ASYNC|MS_SYNC juntos -22, mandando sobre la
+// longitud 0 y sobre el rango no mapeado, como
+// Linux; longitud 0 con banderas validas devuelve 0
+// tambien sobre direccion no mapeada; la longitud
+// se redondea hacia arriba a paginas y el rango
+// entero debe estar asignado en la arena o da -12
+// ENOMEM (nulo, no mapeado, cruzando a liberado o
+// enorme), mas estricto que Linux cruzando a otro
+// mapeo y declarado. Sin efecto sobre contenido,
+// proteccion ni residencia, sin fingir: el mapeo es
+// anonimo en memoria, no hay archivo ni disco detras
+// que sincronizar, igual que el anonimo real.
+// mincore: direccion no alineada -22 primero, tambien
+// con longitud 0; longitud 0 devuelve 0 sin mirar el
+// vector; vector malo -14 EFAULT mandando sobre el
+// rango no mapeado; rango entero asignado en la
+// arena o -12 ENOMEM (nulo, no mapeado o enorme).
+// Escribe un byte por pagina: 1 si el CPU marco el
+// bit de acceso de la hoja desde que la pagina nacio,
+// se libero o se descarto con MADV_DONTNEED/FREE, 0
+// si nadie la toco todavia, como la residencia del
+// anonimo real sin tocar, tras tocar y tras
+// descartar; mprotect preserva el bit, como Linux
+// preserva la residencia. El vector entero se valida
+// antes de escribir un byte (sin parcial, mas
+// estricto que Linux y declarado): en la imagen vale
+// user_buffer_ok y en la arena exige paginas
+// asignadas y escribibles, PROT_NONE o solo lectura
+// da -14. Limites honestos: sin mapeo de archivo ni
+// de memfd todavia, sin swap ni desalojo (una pagina
+// tocada nunca sale de RAM), la arena sigue acotada
+// tras la imagen y el runtime Go todavia no corre:
+// le falta clone/hilos de verdad y una arena mayor;
+// sin WiFi real todavia.
+unsafe fn linux_msync(addr: u64, len: u64, flags: u64) -> u64 {
+    if addr % 4096 != 0 {
+        return (-22i64) as u64; // -EINVAL: no alineada
+    }
+    if flags & !0x7 != 0 || flags & 0x5 == 0x5 {
+        // Bits fuera de ASYNC|INVALIDATE|SYNC, o
+        // ASYNC y SYNC juntos: -EINVAL como Linux.
+        return (-22i64) as u64;
+    }
+    let rounded = match len.checked_add(4095) {
+        Some(v) => v & !4095,
+        None => return (-22i64) as u64, // -EINVAL: desborda
+    };
+    if rounded == 0 {
+        return 0; // longitud 0, tambien sin mapear
+    }
+    let (first, count) = match mmap_range(addr, rounded) {
+        Some(v) => v,
+        None => return (-12i64) as u64, // -ENOMEM: fuera
+    };
+    if (first..first + count)
+        .any(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        return (-12i64) as u64; // -ENOMEM: no asignado
+    }
+    // Anonimo en memoria: nada que vaciar a disco,
+    // declarado sin fingir sincronizacion.
+    0
+}
+
+// Vector de mincore escribible entero o -EFAULT: si
+// toca la arena debe caber en ella con paginas
+// asignadas y escribibles; fuera de la arena manda
+// user_buffer_ok (la imagen). Sin parcial declarado.
+fn mincore_vec_ok(vec: u64, count: u64) -> bool {
+    let end = match vec.checked_add(count) {
+        Some(v) => v,
+        None => return false,
+    };
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed);
+    if base != 0 && pages != 0 && vec < base + pages * 4096
+        && end > base
+    {
+        if vec < base || end > base + pages * 4096 {
+            return false;
+        }
+        let first = ((vec - base) / 4096) as usize;
+        let last = ((end - 1 - base) / 4096) as usize;
+        return (first..=last).all(|i| {
+            let state = mmap_page_state(i);
+            state & 0x8 != 0 && state & 0x2 != 0
+        });
+    }
+    user_buffer_ok(vec, count)
+}
+
+unsafe fn linux_mincore(addr: u64, len: u64, vec: u64) -> u64 {
+    if addr % 4096 != 0 {
+        return (-22i64) as u64; // -EINVAL: no alineada
+    }
+    let rounded = match len.checked_add(4095) {
+        Some(v) => v & !4095,
+        None => return (-22i64) as u64, // -EINVAL: desborda
+    };
+    if rounded == 0 {
+        return 0; // longitud 0 sin mirar el vector
+    }
+    let count = rounded / 4096;
+    if count > 511 {
+        // Mas paginas que la ventana entera: nunca
+        // cabe asignado; vector malo manda -EFAULT.
+        if !mincore_vec_ok(vec, 1) {
+            return (-14i64) as u64;
+        }
+        return (-12i64) as u64; // -ENOMEM: enorme
+    }
+    if !mincore_vec_ok(vec, count) {
+        return (-14i64) as u64; // -EFAULT: vector malo
+    }
+    let (first, n) = match mmap_range(addr, rounded) {
+        Some(v) => v,
+        None => return (-12i64) as u64, // -ENOMEM: fuera
+    };
+    if (first..first + n).any(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        return (-12i64) as u64; // -ENOMEM: no asignado
+    }
+    // Residencia leida entera antes de escribir el
+    // vector, para que escribirlo no se cuente a si
+    // mismo si el vector vive en la arena.
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let mut residente = [0u8; 511];
+    for i in 0..n {
+        let leaf = mmap_leaf(base + ((first + i) as u64) * 4096);
+        residente[i] = if leaf & (1 << 5) != 0 { 1 } else { 0 };
+    }
+    for i in 0..n {
+        ptr::write_volatile((vec + i as u64) as *mut u8, residente[i]);
+    }
     0
 }
 
@@ -10708,8 +10900,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 82,
-//     0x000C0058), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 83,
+//     0x000C0059), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10741,8 +10933,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.82",
-        b"#82 ChaseOS ABI 0x000C0058",
+        b"12.83",
+        b"#83 ChaseOS ABI 0x000C0059",
         b"x86_64",
         b"(none)",
     ];
@@ -11642,6 +11834,18 @@ extern "C" fn chase_linux_syscall_handler(
             // DONTNEED/FREE vuelven a cero de verdad y
             // los de patron sin efecto declarado (M-574).
             linux_madvise(arg1, arg2, arg3)
+        },
+        26 => unsafe {
+            // msync(addr, len, banderas) sobre la arena:
+            // anonimo en memoria, sin disco que vaciar
+            // declarado (M-604).
+            linux_msync(arg1, arg2, arg3)
+        },
+        27 => unsafe {
+            // mincore(addr, len, vec) sobre la arena:
+            // residencia real por el bit de acceso del
+            // CPU en la hoja (M-604).
+            linux_mincore(arg1, arg2, arg3)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -12889,7 +13093,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0058",
+    "cmp rax, 0x000c0059",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22480,6 +22684,13 @@ unsafe fn report_loader() {
     // sin descartar contenido y tiempos intactos, y
     // sale 120 por exit_group.
     let aconse_elf = loader_run(b"ACONSE.ELF");
+    // M-604: MSYNC.ELF (init-msync/msync.c, -pie)
+    // verifica msync/mincore desde anillo 3 sobre la
+    // arena mmap: banderas y orden de validacion,
+    // residencia por toque real, PROT_NONE sin tocar,
+    // mprotect preservando y DONTNEED volviendo a no
+    // residente, y sale 121 por exit_group.
+    let msync_elf = loader_run(b"MSYNC.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22896,6 +23107,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_ACONSEJAR_OK\n");
     } else {
         print("cargador: la verificacion aconsejar Linux no paso, sin OK\n");
+    }
+    // M-604: el marcador msync solo sale si
+    // MSYNC.ELF salio 121 (msync/mincore verificados
+    // en anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if msync_elf == Ok(121) && alive_version == SYSCALL_VERSION {
+        print("cargador: msync Linux msync/mincore verificados, residencia por toque real y DONTNEED vuelve a no residente sobre la arena\n");
+        serial_write("CHASEOS_RUST_LINUX_MSYNC_OK\n");
+    } else {
+        print("cargador: la verificacion msync Linux no paso, sin OK\n");
     }
 }
 

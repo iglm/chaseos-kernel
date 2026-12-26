@@ -4585,3 +4585,70 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   WiFi real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m601-aconsejar-2026-12-25.log`.
+
+- **msync/mincore estilo Linux** (M-604, marcador
+  `CHASEOS_RUST_LINUX_MSYNC_OK`, versión de la
+  ventanilla `0x000C0059`): trigésima primera pieza
+  de la capa mínima de llamadas Linux que el runtime
+  Go espera, tras el consejo de E/S de M-601. Son
+  `msync` (26) y `mincore` (27) sobre la arena
+  `mmap` anónima de M-555, verificadas contra la
+  semántica del Linux real medida con syscall cruda
+  sobre mapeos anónimos. `msync` devuelve 0 sobre
+  páginas asignadas con banderas 0, MS_ASYNC (1),
+  MS_INVALIDATE (2), MS_ASYNC|MS_INVALIDATE (3),
+  MS_SYNC (4) y MS_SYNC|MS_INVALIDATE (6), con la
+  longitud redondeada hacia arriba a páginas y sin
+  tocar contenido, protección ni residencia, porque
+  el mapeo anónimo ya vive en memoria y no hay
+  archivo ni disco detrás que sincronizar, sin
+  fingir; banderas con bits fuera de 0x7 o
+  MS_ASYNC|MS_SYNC juntos dan -22 EINVAL mandando
+  sobre la longitud 0 y sobre el rango no mapeado,
+  la dirección no alineada da -22 primero y la
+  longitud 0 con banderas válidas devuelve 0
+  también sobre dirección no mapeada, como el Linux
+  real; rango nulo, no mapeado, cruzando a página
+  liberada o enorme da -12 ENOMEM. `mincore`
+  escribe un byte por página: 0 si nadie tocó la
+  página desde que nació, se liberó o se descartó
+  con MADV_DONTNEED, 1 tras escribirla o leerla,
+  como la residencia del anónimo real, leída del
+  bit de acceso que el CPU pone en la hoja;
+  `mprotect` preserva la residencia y una reserva
+  PROT_NONE sin tocar cuenta 0 también tras
+  comprometerla con `mprotect` hasta el primer
+  toque. Dirección no alineada da -22 también con
+  longitud 0, la longitud 0 devuelve 0 sin mirar el
+  vector, el vector malo da -14 EFAULT mandando
+  sobre el rango no mapeado y el rango malo da -12;
+  el vector entero se valida antes de escribir un
+  byte, sin parcial, más estricto que Linux y
+  declarado, y en la arena exige páginas asignadas
+  y escribibles. La prueba es
+  `init-msync/msync.c` compilado en cada corrida
+  con `cc -nostdlib -pie --hash-style=sysv`:
+  `MSYNC.ELF` de 14024 bytes, clusters 5700 a 5713,
+  código 3780, datos 240, entrada 6570; desde anillo
+  3 verifica todo lo anterior y sale 121 por
+  `exit_group` con 87 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 468 a
+  477, y con ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
+  AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 120/119/118/117/
+  116/115/114/113/112/111/110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/91/
+  85/86/90 en la misma corrida. Suite: 151
+  marcadores derivados, 150 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  917 ticks/s. Límites honestos: sin mapeo de
+  archivo ni de memfd todavía, sin swap ni desalojo
+  (una página tocada nunca sale de RAM), la arena
+  `mmap` sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m604-msync-2026-12-26.log`.

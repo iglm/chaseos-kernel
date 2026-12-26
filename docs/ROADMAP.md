@@ -3160,6 +3160,69 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6cm. ✅ M-604 msync/mincore estilo Linux
+   (2026-12-26): trigésima primera pieza de la capa
+   mínima Linux para el runtime Go, tras el consejo
+   de E/S de M-601: msync (26) y mincore (27) sobre
+   la arena mmap anónima de M-555, verificadas
+   contra la semántica del Linux real medida con
+   syscall cruda sobre mapeos anónimos. msync
+   devuelve 0 sobre páginas asignadas con banderas
+   0, MS_ASYNC, MS_INVALIDATE,
+   MS_ASYNC|MS_INVALIDATE, MS_SYNC y
+   MS_SYNC|MS_INVALIDATE, longitud redondeada a
+   páginas y sin tocar contenido, protección ni
+   residencia, porque el anónimo ya vive en memoria
+   y no hay archivo ni disco detrás que sincronizar,
+   sin fingir; banderas con bits fuera de 0x7 o
+   MS_ASYNC|MS_SYNC juntos -22 EINVAL mandando sobre
+   longitud 0 y rango no mapeado, dirección no
+   alineada -22 primero, longitud 0 válida devuelve
+   0 también sin mapear y rango nulo, no mapeado,
+   cruzando a liberado o enorme -12 ENOMEM. mincore
+   escribe un byte por página: 0 sin tocar desde que
+   nació, se liberó o se descartó con MADV_DONTNEED
+   y 1 tras escribir o leer, residencia real leída
+   del bit de acceso que el CPU pone en la hoja;
+   mprotect preserva la residencia y la reserva
+   PROT_NONE sin tocar cuenta 0 también tras
+   comprometerla hasta el primer toque; dirección
+   no alineada -22 también con longitud 0, longitud
+   0 sin mirar el vector, vector malo -14 EFAULT
+   mandando sobre rango no mapeado validando el
+   vector entero sin parcial declarado y en la arena
+   exigiendo páginas asignadas y escribibles, rango
+   malo -12. MSYNC.ELF (init-msync/msync.c, -pie,
+   14024 bytes, clusters 5700 a 5713, código 3780,
+   datos 240, entrada 6570) verifica todo eso en
+   anillo 3, códigos de fallo 468 a 477 y sale 121
+   por exit_group, 87 llamadas, cs puerta 0x0043;
+   ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/
+   STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+   FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+   MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 120/119/118/117/116/115/114/113/112/111/
+   110/109/108/107/106/105/104/103/102/101/100/99/
+   98/97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_MSYNC_OK, versión
+   0x000C0059. Suite: 151 derivados, 150
+   exigibles, 1 exento ath9k, 917 ticks/s.
+   Límites: sin mapeo de archivo ni de memfd
+   todavía, sin swap ni desalojo, arena mmap acotada
+   tras la imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m604-msync-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
