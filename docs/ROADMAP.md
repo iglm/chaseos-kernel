@@ -4668,3 +4668,97 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    del umbral de 50 completadas, y retirar
    ~/workspace/.qemu-root-m608 cuando el
    sistema vuelva a tener QEMU instalado.
+6do. ✅ M-662 borrado de la raíz estilo
+   Linux (rmdir 84, unlink 87 y
+   unlinkat 263 sobre la única raíz
+   "/" declarada sin namespace
+   todavía; la raíz es el único
+   directorio y nada se borra sin
+   fingir, medido con syscall cruda
+   en el Linux real sobre directorio
+   temporal propio uid 0: unlink de
+   directorio -21 EISDIR por "/",
+   ".", "..", "//", "/./", "/../" y
+   barra final, enlace a directorio
+   sí se borra aquí sin enlaces
+   declarado; rmdir distingue la
+   forma del último componente, solo
+   barras -16 EBUSY, "." al final
+   -22 EINVAL y ".." al final -39
+   ENOTEMPTY también con dirfd en
+   unlinkat AT_REMOVEDIR; directorio
+   vacío y archivo regular reales sí
+   se borran, aquí ninguno por ruta
+   declarado; vacía/ausente -2
+   ENOENT, nula/mala -14 EFAULT,
+   componente mayor de 255 -36
+   ENAMETOOLONG, archivo como
+   componente -20 ENOTDIR aquí
+   ausente sigue -2 declarado, extra
+   ignorados; unlinkat banderas
+   truncadas a int, solo 0x200
+   AT_REMOVEDIR y otra -22 manda
+   primero incluso con ruta nula o
+   ausente, dirfd malo relativo -9
+   EBADF pero vacía -2 antes,
+   absoluto ignora dirfd, nula -14
+   antes, consola relativa -20
+   ENOTDIR, dirfd directorio y
+   O_PATH valen, dirfd truncado a
+   int; BORRAR.ELF de 13984 bytes,
+   clusters 8294 a 8307) verifica
+   todo eso en anillo 3 corriendo el
+   último sin mover estado, códigos
+   de fallo 695 a 703 y sale 149 por
+   exit_group; TRUNCAR/TIEMPOS/
+   CHOWN/CHMOD/ENLACE/STATFS/ACCESO/
+   LISTA/ABRIR/CHDIR/CWD/TIEMPO/
+   RESID/GRUPOS/HORA/DORMIR/RESOL/
+   PADRE/UMASK/NOMBRE/SCHED/PRIO/
+   GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+   MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+   PREADV2/PREADV/PREAD/STAT/MEMFD/
+   VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+   IDENT/HILOS/AZAR/RELOJ/FUTEX/
+   MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 148/147/
+   146/145/144/143/142/141/140/139/
+   138/137/136/135/134/133/132/131/
+   130/129/128/127/126/125/124/123/
+   122/121/120/119/118/117/116/115/
+   114/113/112/111/110/109/108/107/
+   106/105/104/103/102/101/100/99/
+   98/97/96/95/94/93/92/91/85/86/90.
+   Marcador
+   CHASEOS_RUST_LINUX_UNLINK_OK,
+   versión 0x000C007B. Suite: 179
+   derivados, 178 exigibles, 1
+   exento ath9k, 995 ticks/s.
+   Límites: solo la raíz resuelve y
+   es directorio, así que el borrado
+   nunca tiene éxito por ruta
+   todavía, sin persistencia, arena
+   mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin
+   WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m662-borrar-2026-12-26.log.
+   Siguiente paso: clone/hilos de
+   verdad o agrandar la ventana/
+   arena para la imagen Go completa,
+   una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda
+   anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso
+   de regresión QEMU desde M-570
+   pese a que la regresión local
+   pasa completa, cuando se pueda
+   leer el artefacto de registro de
+   la corrida, podar la cola viva,
+   que sigue por encima del umbral
+   de 50 completadas, y retirar
+   ~/workspace/.qemu-root-m608
+   cuando el sistema vuelva a tener
+   QEMU instalado.

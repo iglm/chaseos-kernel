@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007A (etapa 12, revision 110:
+//   3 version: devuelve 0x000C007B (etapa 12, revision 111:
 //     M-659 truncate estilo Linux por ruta,
 //     verificado contra el Linux real tras M-653
 //     utimes/futimesat/utimensat estilo Linux,
@@ -3433,7 +3433,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007A;
+const SYSCALL_VERSION: u64 = 0x000C_007B;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8873,6 +8873,151 @@ unsafe fn linux_truncate(ruta: u64, longitud: u64) -> u64 {
     (-21i64) as u64 // -EISDIR
 }
 
+// ---------------- borrado de la raiz (M-662) ----------------
+// Quincuagesima novena pieza de la capa minima de
+// llamadas Linux, tras truncar de M-659: rmdir
+// (84), unlink (87) y unlinkat (263) sobre la
+// unica raiz "/" declarada, sin namespace montado
+// todavia: la raiz es el unico directorio y no
+// hay nada que borrar sin fingir, asi que ninguna
+// de las tres tiene exito todavia. Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio (uid 0): unlink de directorio
+// da -21 EISDIR por "/", ".", "..", "//", "/./",
+// "/../" y barra final, y un enlace a directorio
+// si se borra (aqui no hay enlaces todavia,
+// declarado); rmdir distingue la forma del ultimo
+// componente: solo barras ("/", "//") da -16
+// EBUSY, "." al final (".", "/.", "./", "./.")
+// da -22 EINVAL y ".." al final ("..", "/..",
+// "../", "./..") da -39 ENOTEMPTY, tambien con
+// dirfd de directorio en unlinkat con
+// AT_REMOVEDIR; directorio vacio real si se borra
+// y archivo regular si se borra con unlink (aqui
+// no hay ninguno por ruta, declarado); vacia o
+// ausente -2 ENOENT, nula o mala -14 EFAULT,
+// componente de mas de 255 -36 ENAMETOOLONG,
+// archivo como componente o con barra final -20
+// ENOTDIR (aqui lo ausente sigue -2 declarado) y
+// argumentos extra ignorados. unlinkat: banderas
+// truncadas a int, solo 0x200 AT_REMOVEDIR vale y
+// otra da -22 mandando primero incluso con ruta
+// nula o ausente; dirfd malo relativo -9 EBADF
+// pero vacia -2 antes que el dirfd, absoluto
+// ignora el dirfd, nula -14 antes que el dirfd,
+// consola relativa -20 ENOTDIR, dirfd de
+// directorio y O_PATH valen y el dirfd se trunca
+// a int. Limites honestos: solo la raiz resuelve
+// y es directorio, sin persistencia entre
+// arranques; sin WiFi real todavia.
+unsafe fn linux_forma_ultimo_componente(ruta: u64) -> u64 {
+    // La ruta ya resolvio a la raiz: se relee para
+    // clasificar su ultimo componente no vacio.
+    // 0 = solo barras, 1 = ".", 2 = "..".
+    let mut forma = 0u64;
+    let mut puntos = 0u64;
+    let mut otro = false;
+    let mut en_componente = false;
+    for i in 0..4096u64 {
+        let byte = ptr::read_volatile((ruta + i) as *const u8);
+        if byte == 0 || byte == b'/' {
+            if en_componente {
+                forma = if !otro && puntos == 1 {
+                    1
+                } else if !otro && puntos == 2 {
+                    2
+                } else {
+                    0
+                };
+                en_componente = false;
+                puntos = 0;
+                otro = false;
+            }
+            if byte == 0 {
+                break;
+            }
+        } else {
+            en_componente = true;
+            if byte == b'.' && !otro {
+                puntos += 1;
+                if puntos > 2 {
+                    otro = true;
+                }
+            } else {
+                otro = true;
+            }
+        }
+    }
+    forma
+}
+
+unsafe fn linux_borrar_resuelta(ruta: u64, como_directorio: bool) -> u64 {
+    if !como_directorio {
+        // unlink: la unica raiz es directorio.
+        return (-21i64) as u64; // -EISDIR
+    }
+    // rmdir distingue la forma, como el medido.
+    match linux_forma_ultimo_componente(ruta) {
+        1 => (-22i64) as u64, // -EINVAL: "." al final
+        2 => (-39i64) as u64, // -ENOTEMPTY: ".." al final
+        _ => (-16i64) as u64, // -EBUSY: solo barras
+    }
+}
+
+unsafe fn linux_unlink(ruta: u64) -> u64 {
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    linux_borrar_resuelta(ruta, false)
+}
+
+unsafe fn linux_rmdir(ruta: u64) -> u64 {
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    linux_borrar_resuelta(ruta, true)
+}
+
+unsafe fn linux_unlinkat(dirfd: u64, ruta: u64, banderas: u64) -> u64 {
+    // Las banderas mandan primero, truncadas a
+    // int: solo AT_REMOVEDIR, como el medido.
+    let banderas = banderas as u32;
+    if banderas & !0x200 != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // Primer byte: malo -EFAULT manda; vacia
+    // -ENOENT antes que el dirfd y absoluto lo
+    // ignora, como el Linux medido.
+    if !user_buffer_ok(ruta, 1) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        return (-2i64) as u64; // -ENOENT: cadena vacia
+    }
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if primero != b'/' && dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() => {}
+            Some(_) => return (-20i64) as u64, // -ENOTDIR
+            None => return (-9i64) as u64,     // -EBADF
+        }
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    linux_borrar_resuelta(ruta, banderas & 0x200 != 0)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14057,7 +14202,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 110, 0x000C007A), machine
+//     (etapa 12, revision 111, 0x000C007B), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14120,8 +14265,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.110"),
-        (3, b"#110 ChaseOS ABI 0x000C007A"),
+        (2, b"12.111"),
+        (3, b"#111 ChaseOS ABI 0x000C007B"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15440,6 +15585,23 @@ extern "C" fn chase_linux_syscall_handler(
             // -EISDIR (M-659).
             linux_truncate(arg1, arg2)
         },
+        84 => unsafe {
+            // rmdir(ruta): borrado de la raiz
+            // declarada, forma del ultimo
+            // componente (M-662).
+            linux_rmdir(arg1)
+        },
+        87 => unsafe {
+            // unlink(ruta): la raiz declarada
+            // es directorio, -EISDIR (M-662).
+            linux_unlink(arg1)
+        },
+        263 => unsafe {
+            // unlinkat(dirfd, ruta, banderas
+            // AT_REMOVEDIR): raiz declarada
+            // (M-662).
+            linux_unlinkat(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -16646,7 +16808,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007a",
+    "cmp rax, 0x000c007b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26461,6 +26623,15 @@ unsafe fn report_loader() {
     // el ultimo, tras TIEMPOS.ELF, y no
     // mueve estado alguno.
     let truncar_elf = loader_run(b"TRUNCAR.ELF");
+    // M-662: BORRAR.ELF (init-directorio/
+    // borrar.c, -pie) verifica rmdir,
+    // unlink y unlinkat desde anillo 3:
+    // la raiz declarada es el unico
+    // directorio y nada se borra sin
+    // fingir, errores medidos y salida
+    // 149. Corre el ultimo, tras
+    // TRUNCAR.ELF, y no mueve estado.
+    let borrar_elf = loader_run(b"BORRAR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27149,6 +27320,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_TRUNCATE_OK\n");
     } else {
         print("cargador: la verificacion truncar raiz Linux no paso, sin OK\n");
+    }
+    // M-662: el marcador borrado raiz solo
+    // sale si BORRAR.ELF salio 149 y el
+    // nucleo sigue vivo en la version nueva.
+    if borrar_elf == Ok(149) && alive_version == SYSCALL_VERSION {
+        print("cargador: borrado raiz Linux verificado, rmdir/unlink/unlinkat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_UNLINK_OK\n");
+    } else {
+        print("cargador: la verificacion borrado raiz Linux no paso, sin OK\n");
     }
 }
 

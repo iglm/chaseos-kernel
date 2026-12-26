@@ -6296,3 +6296,77 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m659-truncar-2026-12-26.log`.
+
+- **borrado de la raíz estilo Linux**
+  (M-662, marcador `CHASEOS_RUST_LINUX_UNLINK_OK`,
+  versión de la ventanilla `0x000C007B`):
+  quincuagésima novena pieza de la capa mínima
+  de llamadas Linux, tras truncar de M-659.
+  `rmdir` (84), `unlink` (87) y `unlinkat`
+  (263) sobre la única raíz `/` declarada,
+  sin namespace de archivos montado todavía:
+  la raíz es el único directorio y no hay
+  nada que borrar sin fingir, así que ninguna
+  de las tres tiene éxito todavía. Medido con
+  syscall cruda en el Linux real sobre
+  directorio temporal propio (uid 0): `unlink`
+  de directorio da -21 EISDIR por `/`, `.`,
+  `..`, `//`, `/./`, `/../` y barra final, y
+  un enlace a directorio sí se borra (aquí no
+  hay enlaces todavía, declarado); `rmdir`
+  distingue la forma del último componente:
+  solo barras (`/`, `//`) da -16 EBUSY, `.`
+  al final (`.`, `/.`, `./`, `./.`) da -22
+  EINVAL y `..` al final (`..`, `/..`, `../`,
+  `./..`) da -39 ENOTEMPTY, también con dirfd
+  de directorio en `unlinkat` con
+  AT_REMOVEDIR; directorio vacío real sí se
+  borra y archivo regular sí se borra con
+  `unlink` (aquí no hay ninguno por ruta,
+  declarado); vacía o ausente -2 ENOENT, nula
+  o mala -14 EFAULT, componente de más de 255
+  -36 ENAMETOOLONG, archivo como componente o
+  con barra final -20 ENOTDIR (aquí lo ausente
+  sigue -2 declarado) y argumentos extra
+  ignorados. `unlinkat`: banderas truncadas a
+  int, solo 0x200 AT_REMOVEDIR vale y otra da
+  -22 mandando primero incluso con ruta nula
+  o ausente; dirfd malo relativo -9 EBADF
+  pero vacía -2 antes que el dirfd, absoluto
+  ignora el dirfd, nula -14 antes que el
+  dirfd, consola relativa -20 ENOTDIR, dirfd
+  de directorio y O_PATH valen y el dirfd se
+  trunca a int. La prueba es
+  `init-directorio/borrar.c`: `BORRAR.ELF` de
+  13984 bytes, clusters 8294 a 8307; corre el
+  último, desde anillo 3 verifica todo eso sin
+  mover estado y sale 149 por `exit_group`,
+  códigos de fallo 695 a 703, con TRUNCAR/
+  TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/
+  LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/
+  HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/
+  PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+  ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/
+  PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+  AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 148/147/146/145/144/143/142/141/
+  140/139/138/137/136/135/134/133/132/131/
+  130/129/128/127/126/125/124/123/122/121/
+  120/119/118/117/116/115/114/113/112/111/
+  110/109/108/107/106/105/104/103/102/101/
+  100/99/98/97/96/95/94/93/92/91/85/86/90 en
+  la misma corrida. Suite: 179 marcadores
+  derivados, 178 exigibles en QEMU y 1 exento
+  ath9k de hardware real, medición 995
+  ticks/s. Límites honestos: solo la raíz
+  resuelve y es directorio, así que el
+  borrado nunca tiene éxito por ruta todavía,
+  sin persistencia entre arranques, la arena
+  sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m662-borrar-2026-12-26.log`.
