@@ -5264,3 +5264,36 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    pero runtime Go aún pide clone/hilos
    de verdad y arena mayor, sin WiFi real
    todavía.
+6dw. ✅ M-675 utime clásico de la raíz estilo
+   Linux (utime 132 sobre la única raíz
+   declarada sin namespace todavía,
+   complemento clásico de
+   utimes/futimesat/utimensat M-653 con
+   el mismo estado de tiempos, medido
+   con syscall cruda en el Linux real
+   sobre directorio temporal propio uid
+   0: utimbuf dos time_t segundos
+   exactos nsec 0 nulo ahora en ambos
+   negativo se guarda 0 por barra punto
+   punto-punto doble barra barra final
+   barra-punto y barra-punto-punto
+   archivo real 0 enlace se sigue y
+   cambia destino colgante -2 aquí sin
+   namespace ni enlaces por ruta ausente
+   sigue -2 declarado, archivo con barra
+   final o como componente -20 en el
+   real aquí ausente sigue -2 declarado,
+   vacía/ausente -2 nula/mala -14
+   componente mayor de 255 -36 255
+   exactos ausente -2 búfer malo -14
+   manda antes que la ruta ausente vacía
+   nula o larga con búfer malo dan -14
+   primero extra ignorados error no
+   mueve tiempos, UTIME.ELF en anillo 3
+   saliendo 157 y restaurando raíz 0/0,
+   marcador CHASEOS_RUST_LINUX_UTIME_OK,
+   versión 0x000C0083) regresión QEMU
+   completa, capa Linux suma utime pero
+   runtime Go aún pide clone/hilos de
+   verdad y arena mayor, sin WiFi real
+   todavía.

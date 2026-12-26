@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0082 (etapa 12, revision 118:
+//   3 version: devuelve 0x000C0083 (etapa 12, revision 119:
 //     M-674 stat/lstat estilo Linux,
 //     verificado contra el Linux real
 //     tras M-672 creat estilo Linux, verificado
@@ -3448,7 +3448,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0082;
+const SYSCALL_VERSION: u64 = 0x000C_0083;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8836,6 +8836,70 @@ unsafe fn linux_futimesat(
     };
     linux_aplicar_tiempos(
         consola,
+        Some(acceso),
+        Some(modificacion),
+    );
+    0
+}
+
+
+// ---------------- utime clasico de la raiz (M-675) ----------------
+// Sexagesima septima pieza de la capa minima de
+// llamadas Linux, tras stat/lstat de M-674: utime
+// (132) sobre la unica raiz "/" declarada, sin
+// namespace montado todavia, complemento clasico
+// de utimes/futimesat/utimensat de M-653 con el
+// mismo estado de tiempos de la raiz. Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio (uid 0): struct utimbuf de dos
+// time_t (actime, modtime) en segundos exactos
+// con nsec 0, puntero nulo pone ahora en ambos
+// (aqui segundos RTC resolucion 1 s, nsec 0
+// declarado), sec negativo se guarda, 0 por
+// "/", ".", "..", doble barra, barra final, "/."
+// y "/..", archivo real 0, enlace se sigue y
+// cambia el destino, colgante -2 ENOENT (aqui
+// sin namespace ni enlaces por ruta, ausente
+// sigue -2 declarado), archivo con barra final
+// o como componente -20 ENOTDIR en el real
+// (aqui lo ausente sigue -2 declarado), vacia o
+// ausente -2, nula o mala -14 EFAULT, componente
+// de mas de 255 -36 ENAMETOOLONG, 255 exactos
+// ausente -2, bufer malo -14 y manda antes que
+// la ruta (ausente, vacia, nula o larga con
+// bufer malo dan -14 primero: se copia primero
+// como utimes), extra ignorados y un error no
+// mueve los tiempos. Limites honestos: solo la
+// raiz guarda tiempos por esta via, ctime queda
+// nacimiento, sin persistencia; sin WiFi real
+// todavia.
+unsafe fn linux_utime(ruta: u64, tiempos: u64) -> u64 {
+    // utimbuf[2] se copia antes que la ruta,
+    // como el medido y utimes de M-653.
+    let copiados = if tiempos == 0 {
+        None
+    } else {
+        if !user_buffer_ok(tiempos, 16) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        Some((
+            ptr::read_volatile(tiempos as *const i64),
+            ptr::read_volatile((tiempos + 8) as *const i64),
+        ))
+    };
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    let ahora = linux_reloj_real_segundos() as i64;
+    let (acceso, modificacion) = match copiados {
+        None => ((ahora, 0), (ahora, 0)),
+        Some((actime, modtime)) => {
+            ((actime, 0), (modtime, 0))
+        }
+    };
+    linux_aplicar_tiempos(
+        false,
         Some(acceso),
         Some(modificacion),
     );
@@ -14899,7 +14963,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 118, 0x000C0082), machine
+//     (etapa 12, revision 119, 0x000C0083), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14962,8 +15026,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.118"),
-        (3, b"#118 ChaseOS ABI 0x000C0082"),
+        (2, b"12.119"),
+        (3, b"#119 ChaseOS ABI 0x000C0083"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16258,6 +16322,11 @@ extern "C" fn chase_linux_syscall_handler(
             // banderas NOFOLLOW/EMPTY_PATH):
             // raiz declarada (M-647).
             linux_fchownat(arg1, arg2, arg3, arg4, arg5)
+        },
+        132 => unsafe {
+            // utime(ruta, utimbuf[2]): tiempos
+            // clasicos de la raiz (M-675).
+            linux_utime(arg1, arg2)
         },
         235 => unsafe {
             // utimes(ruta, timeval[2]): tiempos
@@ -17580,7 +17649,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0082",
+    "cmp rax, 0x000c0083",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27462,6 +27531,14 @@ unsafe fn report_loader() {
     // ultimo, tras CREAT.ELF, y no
     // mueve estado.
     let statr_elf = loader_run(b"STATR.ELF");
+    // M-675: UTIME.ELF (init-directorio/
+    // utime.c, -pie) verifica utime desde
+    // anillo 3: tiempos clasicos de la
+    // raiz declarada, errores medidos y
+    // salida 157. Corre el ultimo, tras
+    // STATR.ELF, y restaura la raiz a
+    // 0/0 fijo conocido.
+    let utime_elf = loader_run(b"UTIME.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -28229,6 +28306,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_STAT_RUTA_OK\n");
     } else {
         print("cargador: la verificacion stat/lstat raiz Linux no paso, sin OK\n");
+    }
+    // M-675: el marcador utime raiz solo
+    // sale si UTIME.ELF salio 157 y el
+    // nucleo sigue vivo en la version
+    // nueva.
+    if utime_elf == Ok(157) && alive_version == SYSCALL_VERSION {
+        print("cargador: utime raiz Linux verificado, utime clasico de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_UTIME_OK\n");
+    } else {
+        print("cargador: la verificacion utime raiz Linux no paso, sin OK\n");
     }
 }
 

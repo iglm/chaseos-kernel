@@ -6766,3 +6766,36 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   entre arranques; el runtime Go todavía no corre
   encima, le faltan clone/hilos de verdad y una
   arena mayor; sin WiFi real todavía.
+
+- **utime clásico de la raíz estilo Linux**
+  (M-675, marcador `CHASEOS_RUST_LINUX_UTIME_OK`,
+  versión de la ventanilla `0x000C0083`): sexagésima
+  séptima pieza de la capa mínima de llamadas Linux,
+  tras stat/lstat de M-674. `utime` (132) sobre la
+  única raíz `/` declarada, sin namespace de archivos
+  montado todavía, complemento clásico de
+  utimes/futimesat/utimensat de M-653 con el mismo
+  estado de tiempos de la raíz. Medido con syscall
+  cruda en el Linux real sobre directorio temporal
+  propio (uid 0): struct utimbuf de dos time_t
+  (actime, modtime) en segundos exactos con nsec 0,
+  puntero nulo pone ahora en ambos, sec negativo se
+  guarda, 0 por `/`, `.`, `..`, doble barra, barra
+  final, `/.` y `/..`, archivo real 0, enlace se
+  sigue y cambia el destino, colgante -2 ENOENT
+  (aquí sin namespace ni enlaces por ruta, ausente
+  sigue -2 declarado), archivo con barra final o
+  como componente -20 ENOTDIR en el real (aquí lo
+  ausente sigue -2 declarado), vacía o ausente -2,
+  nula o mala -14 EFAULT, componente de más de 255
+  -36 ENAMETOOLONG, 255 exactos ausente -2, búfer
+  malo -14 y manda antes que la ruta (ausente, vacía,
+  nula o larga con búfer malo dan -14 primero, se
+  copia primero como utimes), extra ignorados y un
+  error no mueve los tiempos. UTIME.ELF verifica todo
+  eso desde anillo 3, sale 157 y restaura la raíz a
+  0/0 fijo conocido. Límites honestos: solo la raíz
+  guarda tiempos por esta vía, ctime queda nacimiento,
+  sin persistencia entre arranques; el runtime Go
+  todavía no corre encima, le faltan clone/hilos de
+  verdad y una arena mayor; sin WiFi real todavía.
