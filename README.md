@@ -5311,3 +5311,72 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m630-resolucion-2026-12-26.log`.
+
+- **dormir por reloj estilo Linux**
+  (M-631, marcador `CHASEOS_RUST_LINUX_CLOCK_NANOSLEEP_OK`,
+  versión de la ventanilla `0x000C006B`):
+  cuadragésima tercera pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras la
+  resolución de reloj de M-630. Es
+  `clock_nanosleep` (230): duerme de verdad
+  relativo o hasta un instante absoluto
+  (`TIMER_ABSTIME=1`) en REALTIME (0, del RTC con
+  resolución declarada de 1 s), MONOTONIC (1) y
+  BOOTTIME (7), estos de los ticks APIC a 1000 Hz
+  con resolución declarada de 1 ms, coherente con
+  `clock_gettime` y `clock_getres`. Medido con
+  syscall cruda en el Linux real de desarrollo:
+  solo importa el bit 0 de flags (bits
+  desconocidos se ignoran: flags=2 duerme relativo
+  y flags=3 o -1 vale como absoluto), reloj y
+  flags se truncan a int de 32 bits, el reloj
+  manda sobre el puntero (desconocido -22 EINVAL y
+  MONOTONIC_RAW (4) -95 EOPNOTSUPP porque ese
+  Linux no duerme en RAW), req nulo o malo -14
+  EFAULT, sec negativo o nsec fuera de 0..1e9
+  -22, abstime pasado vuelve ya y el relativo
+  corto duerme de verdad. Diferencias declaradas
+  de la casa, sin fingir: relojes de CPU (2, 3, 5,
+  6) no se ofrecen todavía y dan -22 igual que en
+  `clock_gettime`/`clock_getres` (el Linux medido
+  ofrece el 2 y da -95 en 3, 5 y 6); tope de 60 s
+  por llamada como `nanosleep` (más, relativo o
+  abstime lejano, -22 sin dormir); rem no nulo se
+  valida antes (-14 si malo) y queda en cero al
+  completar como el `nanosleep` de la casa (el
+  Linux medido no lo toca al completar ni valida
+  un rem malo en éxito); sin señales que
+  interrumpan nunca devuelve -4. La prueba es
+  `init-dormir-reloj/dormir.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `DORMIR.ELF` de 14080 bytes, clusters 6900 a
+  6913, código 2930, datos 288, entrada 5820;
+  desde anillo 3 verifica relativo monotónico,
+  REALTIME y BOOTTIME durmiendo de verdad medidos
+  con `clock_gettime`, abstime pasado volviendo ya
+  y futuro corto durmiendo, errores en el orden
+  medido, tope, flags y truncados, y sale 133 por
+  `exit_group` con 43 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 570 a
+  577, y con RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/
+  MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+  MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 132/131/130/129/128/127/126/
+  125/124/123/122/121/120/119/118/117/116/115/
+  114/113/112/111/110/109/108/107/106/105/104/
+  103/102/101/100/99/98/97/96/95/94/93/92/91/85/
+  86/90 en la misma corrida. Suite: 163
+  marcadores derivados, 162 exigibles en QEMU y
+  1 exento ath9k de hardware real, segunda
+  medición 993 ticks/s. Límites honestos:
+  resolución gruesa real (1 s pared, 1 ms
+  monotónico) sin relojes de CPU; la arena sigue
+  acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos
+  de verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m631-dormir-reloj-2026-12-26.log`.

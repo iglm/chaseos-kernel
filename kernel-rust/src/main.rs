@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006A (etapa 12, revision 94:
+//   3 version: devuelve 0x000C006B (etapa 12, revision 95:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006A;
+const SYSCALL_VERSION: u64 = 0x000C_006B;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -12154,6 +12154,129 @@ unsafe fn linux_clock_getres(reloj: u64, destino: u64) -> u64 {
     0
 }
 
+// ---------------- dormir por reloj Linux (M-631) ----------------
+// clock_nanosleep (230): duerme de verdad
+// relativo o hasta un instante absoluto
+// (TIMER_ABSTIME=1) en REALTIME (0, del RTC
+// con resolucion declarada de 1 s), MONOTONIC
+// (1) y BOOTTIME (7), estos de los ticks APIC
+// a 1000 Hz con resolucion declarada de 1 ms,
+// coherente con clock_gettime (228) y
+// clock_getres (229). Medido con syscall cruda
+// en el Linux real de desarrollo: solo importa
+// el bit 0 de flags (bits desconocidos se
+// ignoran: flags=2 duerme relativo, flags=3 o
+// -1 vale como absoluto), reloj y flags se
+// truncan a int de 32 bits, el reloj manda
+// sobre el puntero (desconocido -22 EINVAL y
+// MONOTONIC_RAW 4 -95 EOPNOTSUPP porque ese
+// Linux no duerme en RAW), req nulo o malo
+// -14 EFAULT, sec negativo o nsec fuera de
+// 0..1e9 -22, abstime pasado vuelve ya y el
+// relativo corto duerme de verdad.
+// Diferencias declaradas de la casa, sin
+// fingir: relojes de CPU (2, 3, 5, 6) no se
+// ofrecen todavia y dan -22 igual que en
+// clock_gettime/getres (el Linux medido
+// ofrece el 2 y da -95 en 3, 5 y 6); tope de
+// 60 s por llamada como nanosleep (mas,
+// relativo o abstime lejano, -22 sin dormir);
+// rem no nulo se valida antes (-14 si malo) y
+// queda en cero al completar como el
+// nanosleep de la casa (el Linux medido no lo
+// toca al completar ni valida un rem malo en
+// exito); sin senales que interrumpan nunca
+// devuelve -4. Sin temporizador APIC un sueno
+// vivo devuelve -38, no un sueno fingido, y
+// sin RTC que verifique el abstime REALTIME
+// devuelve -5 EIO, nunca una fecha inventada.
+unsafe fn linux_clock_nanosleep(
+    reloj: u64,
+    flags: u64,
+    req: u64,
+    rem: u64,
+) -> u64 {
+    let reloj = reloj as u32 as i32;
+    let abstime = flags as u32 as i32 & 1 != 0;
+    match reloj {
+        0 | 1 | 7 => {}
+        4 => return (-95i64) as u64, // -EOPNOTSUPP: RAW no duerme
+        _ => return (-22i64) as u64, // -EINVAL: reloj no ofrecido
+    }
+    if !user_buffer_ok(req, 16) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if rem != 0 && !user_buffer_ok(rem, 16) {
+        return (-14i64) as u64; // -EFAULT: rem validado antes
+    }
+    let sec = ptr::read_volatile(req as *const i64);
+    let nsec = ptr::read_volatile((req + 8) as *const i64);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let req_ms_extra = (nsec as u64).div_ceil(1_000_000);
+    let ms: u64 = if !abstime {
+        if sec > 60 {
+            return (-22i64) as u64; // -EINVAL (tope 60 s)
+        }
+        sec as u64 * 1000 + req_ms_extra
+    } else if reloj == 0 {
+        let ahora = match rtc_now() {
+            Some((anio, mes, dia, hora, min, seg)) => {
+                dias_desde_civil(anio as i64, mes as i64, dia as i64)
+                    * 86_400
+                    + hora as i64 * 3600
+                    + min as i64 * 60
+                    + seg as i64
+            }
+            None => return (-5i64) as u64, // -EIO: RTC no verifica
+        };
+        let delta = sec - ahora;
+        if delta < 0 {
+            0 // abstime pasado: vuelve ya
+        } else if delta > 60 {
+            return (-22i64) as u64; // -EINVAL (tope 60 s)
+        } else {
+            delta as u64 * 1000 + req_ms_extra
+        }
+    } else {
+        if !APIC_OK.load(Ordering::Relaxed) {
+            return (-38i64) as u64; // sin temporizador, no se finge
+        }
+        let ahora_ms = APIC_TICKS.load(Ordering::Relaxed);
+        if sec > (ahora_ms / 1000) as i64 + 61 {
+            return (-22i64) as u64; // -EINVAL (tope 60 s)
+        }
+        let destino_ms = sec as u64 * 1000 + req_ms_extra;
+        if destino_ms <= ahora_ms {
+            0 // abstime pasado: vuelve ya
+        } else if destino_ms - ahora_ms > 60_000 {
+            return (-22i64) as u64; // -EINVAL (tope 60 s)
+        } else {
+            destino_ms - ahora_ms
+        }
+    };
+    if ms > 60_000 {
+        return (-22i64) as u64; // -EINVAL (tope 60 s)
+    }
+    if ms > 0 {
+        if !APIC_OK.load(Ordering::Relaxed) {
+            return (-38i64) as u64; // sin temporizador, no se finge
+        }
+        let target = APIC_TICKS.load(Ordering::Relaxed) + ms;
+        asm!("sti", options(nomem, nostack));
+        while APIC_TICKS.load(Ordering::Relaxed) < target {
+            asm!("hlt", options(nomem, nostack));
+        }
+        asm!("cli", options(nomem, nostack));
+    }
+    if rem != 0 {
+        ptr::write_volatile(rem as *mut i64, 0);
+        ptr::write_volatile((rem + 8) as *mut i64, 0);
+    }
+    0
+}
+
 unsafe fn linux_nanosleep(plazo: u64, resto: u64) -> u64 {
     if !user_buffer_ok(plazo, 16) {
         return (-14i64) as u64; // -EFAULT
@@ -12341,7 +12464,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 94, 0x000C006A), machine
+//     (etapa 12, revision 95, 0x000C006B), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12404,8 +12527,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.94"),
-        (3, b"#94 ChaseOS ABI 0x000C006A"),
+        (2, b"12.95"),
+        (3, b"#95 ChaseOS ABI 0x000C006B"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13548,6 +13671,12 @@ extern "C" fn chase_linux_syscall_handler(
             // real de la casa, 1 s RTC y 1 ms APIC,
             // nulo valido e invalido -EINVAL (M-630).
             linux_clock_getres(arg1, arg2)
+        },
+        230 => unsafe {
+            // clock_nanosleep(reloj, flags, req, rem):
+            // relativo y abstime REALTIME/MONOTONIC/
+            // BOOTTIME, RAW -EOPNOTSUPP (M-631).
+            linux_clock_nanosleep(arg1, arg2, arg3, arg4)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -14755,7 +14884,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006a",
+    "cmp rax, 0x000c006b",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24447,6 +24576,16 @@ unsafe fn report_loader() {
     // bits y coherencia con clock_gettime, y
     // sale 132 por exit_group.
     let resol_elf = loader_run(b"RESOL.ELF");
+    // M-631: DORMIR.ELF (init-dormir-reloj/
+    // dormir.c, -pie) verifica clock_nanosleep
+    // desde anillo 3: relativo monotonico,
+    // REALTIME y BOOTTIME duermen de verdad,
+    // abstime pasado vuelve ya y futuro corto
+    // duerme, RAW -EOPNOTSUPP, CPU no ofrecidos,
+    // punteros/tiempos invalidos, tope 60 s,
+    // flags solo bit 0, truncados a 32 bits y
+    // rem en cero, y sale 133 por exit_group.
+    let dormir_elf = loader_run(b"DORMIR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24982,6 +25121,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CLOCK_GETRES_OK\n");
     } else {
         print("cargador: la verificacion resolucion reloj Linux no paso, sin OK\n");
+    }
+    // M-631: el marcador dormir reloj solo sale
+    // si DORMIR.ELF salio 133 (clock_nanosleep
+    // verificado en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if dormir_elf == Ok(133) && alive_version == SYSCALL_VERSION {
+        print("cargador: dormir reloj Linux verificado, relativo y abstime REALTIME/MONOTONIC/BOOTTIME duermen de verdad\n");
+        serial_write("CHASEOS_RUST_LINUX_CLOCK_NANOSLEEP_OK\n");
+    } else {
+        print("cargador: la verificacion dormir reloj Linux no paso, sin OK\n");
     }
 }
 
