@@ -2924,10 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004B (etapa 12, revision 69:
-//     M-581 eventfd estilo Linux eventfd2 con contador
-//     de 64 bits y modo semaforo sobre descriptores,
-//     tuberias y epoll, sobre M-578 epoll estilo Linux
+//   3 version: devuelve 0x000C004C (etapa 12, revision 70:
+//     M-583 poll/ppoll estilo Linux sobre descriptores,
+//     tuberias, epoll y eventfd, sobre M-581 eventfd
+//     estilo Linux eventfd2 con contador de 64 bits y
+//     modo semaforo sobre descriptores, tuberias y
+//     epoll, sobre M-578 epoll estilo Linux
 //     epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
 //     sobre descriptores y tuberias, sobre M-576
 //     tuberias estilo Linux
@@ -3376,7 +3378,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004B;
+const SYSCALL_VERSION: u64 = 0x000C_004C;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7165,6 +7167,163 @@ unsafe fn linux_write_eventfd(
     Some(8)
 }
 
+// ---------------- poll/ppoll estilo Linux (M-583) ----------------
+// Decimoctava pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall
+// de M-549, el TLS de M-552, el mmap de M-555, el
+// futex de M-557, las llamadas chicas de M-562,
+// getrandom de M-567, la preparacion de hilos de
+// M-568, la identidad de M-570, la afinidad de M-571,
+// los limites de M-572, las senales de M-573,
+// madvise de M-574, los descriptores de M-575, las
+// tuberias de M-576, el epoll de M-578 y el eventfd
+// de M-581: poll (7) y ppoll (271), la espera clasica
+// por descriptores que glibc y programas de red usan
+// cuando no hay epoll. Reutiliza la readiness real de
+// epoll_listos (consola, tuberias y eventfd) y suma la
+// del propio fd epoll. Semantica de Linux declarada,
+// sin fingir:
+//   Cada entrada pollfd es int fd, short events, short
+//     revents (8 bytes); revents se sobrescribe entero
+//     en cada entrada y el retorno cuenta las entradas
+//     con revents distinto de 0, duplicados incluidos.
+//   fd negativo se ignora con revents 0; fd invalido o
+//     cerrado da POLLNVAL (0x20) y cuenta como listo.
+//   Solo se reporta lo pedido mas POLLERR (0x8) y
+//     POLLHUP (0x10), que Linux reporta siempre:
+//     consola de entrada sin datos nunca lista (read
+//     sigue -38 declarado), consola de salida POLLOUT,
+//     tuberia de lectura con datos POLLIN, vacia sin
+//     escritores POLLHUP y POLLRDHUP si se pidio,
+//     tuberia de escritura con espacio POLLOUT y sin
+//     lectores POLLERR sin POLLOUT, eventfd POLLIN con
+//     contador mayor que 0 y POLLOUT fuera del tope, y
+//     un fd epoll POLLIN solo si alguna de sus
+//     vigilancias esta lista (POLLOUT nunca).
+//   nfds 0 devuelve 0 con puntero nulo aceptado; mas
+//     de 64 entradas declaradas da -22 EINVAL; puntero
+//     malo con nfds mayor que 0 da -14 EFAULT sin
+//     escribir parcial (el bufer entero se valida
+//     antes de tocar una entrada).
+//   ppoll valida el plazo si viene (16 bytes en rango
+//     o -14; sec >= 0 y 0 <= nsec < 1e9 o -22) y la
+//     mascara si viene (sigsetsize 8 exacto o -22,
+//     puntero malo -14) y la ignora declarado, porque
+//     las senales se guardan sin entregarse todavia
+//     (M-573); el resto es poll.
+// Limites honestos: sin bloqueo real en poll/ppoll
+// (sin listos devuelve 0 con cualquier timeout,
+// tambien -1, porque corre un solo programa y nadie
+// produciria el evento mientras espera), capacidad
+// fija declarada de 64 entradas por llamada, sin
+// archivos ni sockets todavia y el runtime Go aun no
+// corre: le faltan clone/hilos de verdad y una arena
+// mayor; sin WiFi real todavia.
+fn poll_listos(slot: usize, descripcion: u64) -> u32 {
+    if let Some(instancia) = fd_desc_epoll(descripcion) {
+        // Un fd epoll es legible solo si alguna de sus
+        // vigilancias esta lista, como Linux.
+        for vigilancia in 0..EPOLL_WATCH_SLOTS {
+            let vigilada = PROC_EPOLL_DESC[slot][instancia]
+                [vigilancia]
+                .load(Ordering::Relaxed);
+            if vigilada == 0 {
+                continue;
+            }
+            let pedidos = PROC_EPOLL_EVENTS[slot][instancia]
+                [vigilancia]
+                .load(Ordering::Relaxed) as u32;
+            let reales = epoll_listos(slot, vigilada);
+            if reales & (pedidos | 0x8 | 0x10) != 0 {
+                return 0x1; // POLLIN
+            }
+        }
+        return 0;
+    }
+    epoll_listos(slot, descripcion)
+}
+
+unsafe fn linux_poll(fds: u64, nfds: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    if nfds > 64 {
+        return (-22i64) as u64; // -EINVAL: tope declarado
+    }
+    if nfds == 0 {
+        return 0;
+    }
+    // El bufer entero se valida antes de escribir un
+    // byte: puntero malo -14 sin parcial.
+    if !user_buffer_ok(fds, nfds * 8) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let mut listos: u64 = 0;
+    for i in 0..nfds {
+        let base = fds + i * 8;
+        let fd = ptr::read_volatile(base as *const i32);
+        let pedidos =
+            ptr::read_volatile((base + 4) as *const i16) as u16
+                as u32;
+        let reportados = if fd < 0 {
+            0 // negativo: ignorado, como Linux
+        } else {
+            match fd_entry(slot, fd as u64) {
+                None => 0x20, // POLLNVAL: invalido/cerrado
+                Some(entrada) => {
+                    poll_listos(slot, entrada & 0xff)
+                        & (pedidos | 0x8 | 0x10)
+                }
+            }
+        };
+        ptr::write_volatile(
+            (base + 6) as *mut i16,
+            reportados as i16,
+        );
+        if reportados != 0 {
+            listos += 1;
+        }
+    }
+    listos
+}
+
+unsafe fn linux_ppoll(
+    fds: u64,
+    nfds: u64,
+    plazo: u64,
+    mascara: u64,
+    tamano_mascara: u64,
+) -> u64 {
+    // El plazo se valida si viene; no se espera de
+    // verdad todavia, declarado como el timeout de
+    // poll y de epoll_wait.
+    if plazo != 0 {
+        if !user_buffer_ok(plazo, 16) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let sec = ptr::read_volatile(plazo as *const i64);
+        let nsec =
+            ptr::read_volatile((plazo + 8) as *const i64);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return (-22i64) as u64; // -EINVAL: plazo fuera
+        }
+    }
+    // La mascara se valida si viene y se ignora
+    // declarado: las senales se guardan sin entregarse
+    // todavia (M-573).
+    if mascara != 0 {
+        if tamano_mascara != 8 {
+            return (-22i64) as u64; // -EINVAL: sigsetsize
+        }
+        if !user_buffer_ok(mascara, 8) {
+            return (-14i64) as u64; // -EFAULT
+        }
+    }
+    linux_poll(fds, nfds)
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -7527,8 +7686,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 69,
-//     0x000C004B), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 70,
+//     0x000C004C), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -7560,8 +7719,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.69",
-        b"#69 ChaseOS ABI 0x000C004B",
+        b"12.70",
+        b"#70 ChaseOS ABI 0x000C004C",
         b"x86_64",
         b"(none)",
     ];
@@ -8213,6 +8372,18 @@ extern "C" fn chase_linux_syscall_handler(
             // bits con modo semaforo en la tabla (M-581).
             linux_eventfd2(arg1, arg2)
         }
+        7 => unsafe {
+            // poll(fds, nfds, timeout): listos reales de
+            // consola, tuberias, epoll y eventfd, sin
+            // bloqueo real todavia declarado (M-583).
+            linux_poll(arg1, arg2)
+        },
+        271 => unsafe {
+            // ppoll(fds, nfds, plazo, mascara,
+            // sigsetsize): plazo y mascara validados e
+            // ignorados declarados (M-583).
+            linux_ppoll(arg1, arg2, arg3, arg4, arg5)
+        },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
@@ -9516,7 +9687,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004b",
+    "cmp rax, 0x000c004c",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -18983,6 +19154,16 @@ unsafe fn report_loader() {
     // tabla llena declaradas, y sale 107 por
     // exit_group.
     let evfd_elf = loader_run(b"EVFD.ELF");
+    // M-583: POLL.ELF (init-poll/poll.c, -pie) verifica
+    // poll/ppoll desde anillo 3: consola, tuberias,
+    // eventfd y fd epoll con listos reales, HUP/ERR
+    // siempre reportados y RDHUP pedido, fd negativo
+    // ignorado, invalido POLLNVAL contando, nfds 0 con
+    // nulo, tope de 64 y puntero malo exactos, plazo y
+    // mascara de ppoll validados e ignorados, timeout
+    // sin bloqueo real declarado, conteo exacto con
+    // duplicados, y sale 108 por exit_group.
+    let poll_elf = loader_run(b"POLL.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -19260,6 +19441,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_EVENTFD_OK\n");
     } else {
         print("cargador: la verificacion eventfd Linux no paso, sin OK\n");
+    }
+    // M-583: el marcador poll solo sale si POLL.ELF
+    // salio 108 (poll/ppoll verificados en anillo 3
+    // sobre consola, tuberias, epoll y eventfd) y el
+    // nucleo sigue vivo en la version nueva.
+    if poll_elf == Ok(108) && alive_version == SYSCALL_VERSION {
+        print("cargador: poll Linux poll/ppoll verificadas, listos reales sin bloqueo real todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_POLL_OK\n");
+    } else {
+        print("cargador: la verificacion poll Linux no paso, sin OK\n");
     }
 }
 

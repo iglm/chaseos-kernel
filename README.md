@@ -3693,3 +3693,69 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m581-eventfd-2026-12-25.log`.
+
+- **poll/ppoll estilo Linux** (M-583, marcador
+  `CHASEOS_RUST_LINUX_POLL_OK`, versión de la
+  ventanilla `0x000C004C`): decimoctava pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574, los descriptores de M-575, las
+  tuberías de M-576, el epoll de M-578 y el eventfd
+  de M-581. Son `poll` (7) y `ppoll` (271) sobre la
+  tabla de 16 fds, reutilizando la readiness real de
+  epoll: consola de entrada sin datos nunca lista
+  (`read` sigue -38 declarado), consola de salida
+  `POLLOUT`, tubería de lectura con datos `POLLIN`,
+  vacía sin escritores `POLLHUP` siempre reportado
+  como Linux y `POLLRDHUP` si se pidió, tubería de
+  escritura con espacio `POLLOUT` y sin lectores
+  `POLLERR` siempre reportado sin `POLLOUT`, eventfd
+  `POLLIN` con contador mayor que 0 y `POLLOUT` fuera
+  del tope, y un fd epoll `POLLIN` solo si alguna de
+  sus vigilancias está lista. Semántica de Linux
+  declarada, sin fingir: fd negativo se ignora con
+  `revents` 0, fd inválido o cerrado da `POLLNVAL` y
+  cuenta como listo, solo se reporta lo pedido más
+  `POLLERR`/`POLLHUP`, `revents` se sobrescribe
+  entero en cada entrada y el retorno cuenta las
+  entradas listas con duplicados incluidos. `nfds` 0
+  devuelve 0 con puntero nulo aceptado, más de 64
+  entradas declaradas da -22 EINVAL y puntero malo
+  con `nfds` mayor que 0 da -14 EFAULT sin escribir
+  parcial. `ppoll` valida el plazo si viene (sec >= 0
+  y 0 <= nsec < 1e9, fuera -22; puntero malo -14) y
+  la máscara si viene (`sigsetsize` 8 exacto o -22,
+  puntero malo -14) y la ignora declarado, porque las
+  señales se guardan sin entregarse todavía. Sin
+  listos devuelve 0 con cualquier timeout, también
+  -1: no hay bloqueo real todavía, declarado igual
+  que tuberías, epoll y eventfd. La prueba es
+  `init-poll/poll.c` compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `POLL.ELF`
+  de 14048 bytes, clusters 4400 a 4413, código 3891,
+  datos 384, entrada 6741; desde anillo 3 verifica
+  todo lo anterior y sale 108 por `exit_group` con
+  53 llamadas y cs puerta `0x0043`, con códigos de
+  fallo distintos 332 a 343, y con
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
+  AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 107/106/105/104/
+  103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 138 marcadores
+  derivados, 137 exigibles en QEMU y 1 exento ath9k
+  de hardware real, segunda medición 997 ticks/s.
+  Límites honestos: sin bloqueo real en
+  `poll`/`ppoll` (0 declarado sin listos), capacidad
+  fija declarada de 64 entradas por llamada, sin
+  archivos ni sockets todavía; la arena `mmap` sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m583-poll-2026-12-25.log`.

@@ -2302,6 +2302,63 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6bz. ✅ M-583 poll/ppoll estilo Linux (2026-12-25):
+   decimoctava pieza de la capa mínima Linux para el
+   runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de
+   M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574, los descriptores de M-575, las
+   tuberías de M-576, el epoll de M-578 y el eventfd
+   de M-581. poll (7) y ppoll (271) sobre la tabla de
+   16 fds reutilizando la readiness real de epoll:
+   consola de entrada nunca lista, consola de salida
+   POLLOUT, tubería con datos POLLIN, vacía sin
+   escritores POLLHUP siempre y POLLRDHUP pedido,
+   escritura con espacio POLLOUT y sin lectores
+   POLLERR siempre sin POLLOUT, eventfd POLLIN con
+   contador mayor que 0 y POLLOUT fuera del tope, fd
+   epoll POLLIN solo con alguna vigilancia lista. fd
+   negativo ignorado con revents 0, inválido POLLNVAL
+   contando como listo, solo lo pedido más ERR/HUP,
+   revents sobrescrito entero y conteo con duplicados
+   incluidos. nfds 0 con nulo devuelve 0, más de 64
+   declaradas -22, puntero malo -14 sin parcial.
+   ppoll valida plazo (sec/nsec o -22, puntero -14) y
+   máscara (sigsetsize 8 o -22, puntero -14) y la
+   ignora declarado sin entrega de señales todavía.
+   Sin listos devuelve 0 con cualquier timeout, sin
+   bloqueo real todavía declarado. POLL.ELF
+   (init-poll/poll.c, -pie, 14048 bytes, clusters 4400
+   a 4413, código 3891, datos 384, entrada 6741)
+   verifica todo eso en anillo 3, códigos de fallo
+   332 a 343 y sale 108 por exit_group, 53 llamadas,
+   cs puerta 0x0043; EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+   AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+   AUXV/INITELF/INITPIE/GOPIE intactos 107/106/105/
+   104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador CHASEOS_RUST_LINUX_POLL_OK, versión
+   0x000C004C. Suite: 138 derivados, 137 exigibles, 1
+   exento ath9k, 997 ticks/s.
+   Límites: sin bloqueo real en poll/ppoll (0
+   declarado sin listos), capacidad fija declarada de
+   64 entradas por llamada, sin archivos/sockets
+   todavía; sin clone ni hilos de verdad todavía;
+   arena mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena mayor;
+   sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m583-poll-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
