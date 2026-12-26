@@ -5847,3 +5847,52 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m640-listar-2026-12-26.log`.
+
+- **acceso a la raíz estilo Linux**
+  (M-642, marcador `CHASEOS_RUST_LINUX_ACCESS_OK`,
+  versión de la ventanilla `0x000C0074`):
+  quincuagésima segunda pieza de la capa mínima
+  de llamadas Linux, tras listar directorio de
+  M-640. `access` (21) y `faccessat` (269)
+  sobre la única raíz `/` declarada, sin
+  namespace de archivos montado todavía y sin
+  fingir archivos: la raíz existe con modo
+  040755 y dueño 0, así que F_OK, R_OK, W_OK y
+  X_OK dan 0. Medido con syscall cruda en el
+  Linux real: modo con bits fuera de 7 (8, -1)
+  -22 EINVAL antes de mirar la ruta o el
+  dirfd, truncado a int de 32 bits; ruta vacía
+  o ausente -2 ENOENT, nula o mala -14 EFAULT;
+  `faccessat` relativo con dirfd malo -9
+  EBADF, con consola -20 ENOTDIR, absoluto
+  ignora el dirfd, vacía da -2 antes que el
+  dirfd y las banderas se ignoran (0x100,
+  0x200, 0x400 y -1 dan 0 sobre la raíz). La
+  prueba es `init-directorio/acceso.c`:
+  `ACCESO.ELF` de 13856 bytes, clusters 7800 a
+  7813; desde anillo 3 verifica todo eso y
+  sale 142 por `exit_group`, códigos de fallo
+  637 a 644, con LISTA/ABRIR/CHDIR/CWD/TIEMPO/
+  RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/
+  NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/
+  BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 141/140/139/138/137/136/135/134/
+  133/132/131/130/129/128/127/126/125/124/123/
+  122/121/120/119/118/117/116/115/114/113/112/
+  111/110/109/108/107/106/105/104/103/102/101/
+  100/99/98/97/96/95/94/93/92/91/85/86/90 en
+  la misma corrida. Suite: 172 marcadores
+  derivados, 171 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición
+  977 ticks/s. Límites honestos: solo la raíz
+  resuelve, sin permisos ni usuarios todavía,
+  la arena sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m642-acceso-2026-12-26.log`.

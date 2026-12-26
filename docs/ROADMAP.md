@@ -4233,3 +4233,47 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dh. ✅ M-642 acceso a la raíz estilo Linux
+   (access 21 y faccessat 269 sobre la única
+   raíz "/" declarada sin namespace todavía,
+   F_OK/R_OK/W_OK/X_OK 0 con modo 040755 dueño
+   0; medido con syscall cruda en el Linux
+   real: modo con bits fuera de 7 -22 antes
+   que ruta y dirfd, truncado a int, vacía o
+   ausente -2, nula -14, dirfd malo relativo
+   -9, consola -20, absoluto ignora dirfd,
+   banderas ignoradas; ACCESO.ELF de 13856
+   bytes, clusters 7800 a 7813) verifica todo
+   eso en anillo 3, códigos de fallo 637 a 644
+   y sale 142 por exit_group; LISTA/ABRIR/
+   CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+   RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/
+   RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+   FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+   MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+   FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+   FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+   GOPIE intactos 141/140/139/138/137/136/135/
+   134/133/132/131/130/129/128/127/126/125/124/
+   123/122/121/120/119/118/117/116/115/114/113/
+   112/111/110/109/108/107/106/105/104/103/102/
+   101/100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_ACCESS_OK,
+   versión 0x000C0074. Suite: 172 derivados,
+   171 exigibles, 1 exento ath9k, 977 ticks/s.
+   Límites: solo la raíz resuelve, sin
+   permisos ni usuarios, arena mmap acotada
+   tras la imagen, el runtime Go todavía no
+   corre por clone/hilos y arena mayor; sin
+   WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m642-acceso-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0073 (etapa 12, revision 103:
+//   3 version: devuelve 0x000C0074 (etapa 12, revision 104:
 //     M-637 chdir estilo Linux, verificado contra el
 //     Linux real tras M-636 getcwd estilo Linux, verificado
 //     contra el Linux real tras M-635 time estilo Linux, verificado
@@ -3420,7 +3420,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0073;
+const SYSCALL_VERSION: u64 = 0x000C_0074;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8026,6 +8026,62 @@ unsafe fn linux_getdents64(fd: u64, bufer: u64, cuenta: u64) -> u64 {
     };
     PROC_DIR_POS[slot][instancia].store(nueva, Ordering::Relaxed);
     bytes
+}
+
+// ---------------- acceso a la raiz (M-642) ----------------
+// Quincuagesima segunda pieza de la capa minima de
+// llamadas Linux, tras listar directorio de M-640:
+// access (21) y faccessat (269) sobre la unica raiz
+// "/" declarada, sin namespace montado todavia y sin
+// fingir archivos: la raiz existe con modo 040755 y
+// dueno 0, asi que F_OK/R_OK/W_OK/X_OK dan 0.
+// Medido con syscall cruda en el Linux real: modo
+// con bits fuera de 7 (8, -1) -22 EINVAL antes de
+// mirar la ruta o el dirfd, truncado a int de 32
+// bits; ruta vacia o ausente -2 ENOENT, nula o mala
+// -14 EFAULT, componente mayor de 255 o ruta total
+// de 4096 o mas -36 ENAMETOOLONG (el resolvedor de
+// M-637); faccessat relativo con dirfd malo -9
+// EBADF, con consola -20 ENOTDIR, absoluto ignora
+// el dirfd, vacia da -2 antes que el dirfd y las
+// banderas se ignoran (0x100, 0x200, 0x400 y -1
+// dan 0 sobre la raiz), como el medido. Limites
+// honestos: solo la raiz resuelve, sin permisos ni
+// usuarios todavia; sin WiFi real todavia.
+unsafe fn linux_faccessat(dirfd: u64, ruta: u64, modo: u64) -> u64 {
+    // El modo manda: invalido da -EINVAL antes que
+    // la ruta y que el dirfd, como el medido.
+    if (modo as u32) & !7 != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    if dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        // Primer byte: malo -EFAULT manda; absoluto
+        // ignora dirfd y vacia -ENOENT antes que el
+        // dirfd, como el Linux medido y openat.
+        if !user_buffer_ok(ruta, 1) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        let primero = ptr::read_volatile(ruta as *const u8);
+        if primero == 0 {
+            return (-2i64) as u64; // -ENOENT: vacia
+        }
+        if primero != b'/' {
+            match fd_entry(slot, dirfd) {
+                Some(entrada)
+                    if fd_desc_directorio(entrada & 0xff).is_some() => {}
+                Some(_) => return (-20i64) as u64, // -ENOTDIR
+                None => return (-9i64) as u64,     // -EBADF
+            }
+        }
+    }
+    // La raiz existe y admite R/W/X para su dueno
+    // 0 (040755): si resuelve, el acceso vale.
+    linux_resolver_raiz(ruta)
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -13131,7 +13187,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 103, 0x000C0073), machine
+//     (etapa 12, revision 104, 0x000C0074), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13194,8 +13250,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.103"),
-        (3, b"#103 ChaseOS ABI 0x000C0073"),
+        (2, b"12.104"),
+        (3, b"#104 ChaseOS ABI 0x000C0074"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14417,6 +14473,18 @@ extern "C" fn chase_linux_syscall_handler(
             // posicion del descriptor (M-640).
             linux_getdents64(arg1, arg2, arg3)
         },
+        21 => unsafe {
+            // access(ruta, modo): existencia y
+            // permisos de la raiz declarada
+            // (M-642).
+            linux_faccessat((-100i64) as u64, arg1, arg2)
+        },
+        269 => unsafe {
+            // faccessat(dirfd, ruta, modo,
+            // banderas ignoradas como el Linux
+            // medido): raiz declarada (M-642).
+            linux_faccessat(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15623,7 +15691,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0073",
+    "cmp rax, 0x000c0074",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25388,6 +25456,11 @@ unsafe fn report_loader() {
     // "." y ".." de la raiz declarada, posicion
     // compartida y errores medidos, salida 141.
     let lista_elf = loader_run(b"LISTA.ELF");
+    // M-642: ACCESO.ELF (init-directorio/acceso.c,
+    // -pie) verifica access/faccessat desde
+    // anillo 3: existencia y permisos de la raiz
+    // declarada y errores medidos, salida 142.
+    let acceso_elf = loader_run(b"ACCESO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26013,6 +26086,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETDENTS_OK\n");
     } else {
         print("cargador: la verificacion listar directorio Linux no paso, sin OK\n");
+    }
+    // M-642: el marcador acceso raiz solo sale
+    // si ACCESO.ELF salio 142 y el nucleo sigue
+    // vivo en la version nueva.
+    if acceso_elf == Ok(142) && alive_version == SYSCALL_VERSION {
+        print("cargador: acceso raiz Linux verificado, access/faccessat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_ACCESS_OK\n");
+    } else {
+        print("cargador: la verificacion acceso raiz Linux no paso, sin OK\n");
     }
 }
 
