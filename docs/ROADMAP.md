@@ -4267,6 +4267,45 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    corre por clone/hilos y arena mayor; sin
    WiFi real todavía. Evidencia
    evidencia/prueba-qemu-m642-acceso-2026-12-26.log.
+6di. ✅ M-643 sistema de archivos de la raíz
+   estilo Linux (statfs 137 y fstatfs 138 sobre
+   la única raíz "/" declarada sin namespace
+   todavía, sistema pseudo en memoria tipo
+   ramfs 0x858458f6, bloque/fragmento 4096,
+   conteos de bloques e inodos 0 sin fingir
+   capacidad, fsid 1,0, namelen 255, banderas
+   y reserva 0; medido con syscall cruda en el
+   Linux real: vacía o ausente -2, nula o
+   destino malo -14, la ruta manda sobre el
+   destino, fd malo -9 manda sobre el destino,
+   O_PATH y consola valen, fd truncado a int,
+   extra ignorados, error no toca destino;
+   STATFS.ELF de 13896 bytes, clusters 7900 a
+   7913) verifica todo eso en anillo 3, códigos
+   de fallo 645 a 652 y sale 143 por
+   exit_group; ACCESO/LISTA/ABRIR/CHDIR/CWD/
+   TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/
+   UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+   MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+   PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+   SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+   AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   142/141/140/139/138/137/136/135/134/133/132/
+   131/130/129/128/127/126/125/124/123/122/121/
+   120/119/118/117/116/115/114/113/112/111/110/
+   109/108/107/106/105/104/103/102/101/100/99/
+   98/97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_STATFS_OK, versión
+   0x000C0075. Suite: 173 derivados, 172
+   exigibles, 1 exento ath9k, 978 ticks/s.
+   Límites: solo la raíz resuelve, todo
+   descriptor válido describe ese sistema
+   declarado, sin permisos ni usuarios, arena
+   mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m643-statfs-2026-12-26.log.
    Siguiente paso: clone/hilos de verdad o
    agrandar la ventana/arena para la imagen
    Go completa, una pieza verificable por

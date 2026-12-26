@@ -2924,8 +2924,13 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0074 (etapa 12, revision 104:
-//     M-637 chdir estilo Linux, verificado contra el
+//   3 version: devuelve 0x000C0075 (etapa 12, revision 105:
+//     M-643 statfs/fstatfs estilo Linux, verificado contra el
+//     Linux real tras M-642 access/faccessat estilo Linux,
+//     verificado contra el Linux real tras M-640 getdents64
+//     estilo Linux, verificado contra el Linux real tras
+//     M-639 open/openat/fchdir estilo Linux, verificado contra
+//     el Linux real tras M-637 chdir estilo Linux, verificado contra el
 //     Linux real tras M-636 getcwd estilo Linux, verificado
 //     contra el Linux real tras M-635 time estilo Linux, verificado
 //     contra el Linux real tras
@@ -3420,7 +3425,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0074;
+const SYSCALL_VERSION: u64 = 0x000C_0075;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8082,6 +8087,76 @@ unsafe fn linux_faccessat(dirfd: u64, ruta: u64, modo: u64) -> u64 {
     // La raiz existe y admite R/W/X para su dueno
     // 0 (040755): si resuelve, el acceso vale.
     linux_resolver_raiz(ruta)
+}
+
+// ---------------- sistema de archivos de la raiz (M-643) ----------------
+// Quincuagesima tercera pieza de la capa minima de
+// llamadas Linux, tras acceso de M-642: statfs (137)
+// y fstatfs (138) sobre la unica raiz "/" declarada,
+// sin namespace montado todavia: se declara un
+// sistema pseudo en memoria tipo ramfs (tipo
+// 0x858458f6), bloque y fragmento de 4096, conteos
+// de bloques e inodos en 0 como el proc medido (sin
+// fingir capacidad), fsid 1,0, nombre maximo 255 (el
+// limite de componente del resolvedor de M-637),
+// banderas y reserva en 0. Medido con syscall cruda
+// en el Linux real: ruta vacia o ausente -2 ENOENT,
+// nula o mala -14 EFAULT, destino nulo o malo -14,
+// ausente con destino malo da -2 (la ruta manda),
+// descriptor malo -9 EBADF y manda sobre el destino,
+// descriptor O_PATH y consola valen, el descriptor
+// se trunca a int de 32 bits, los argumentos extra
+// se ignoran y un error no toca el destino. Limites
+// honestos: solo la raiz resuelve y todo descriptor
+// valido describe ese mismo sistema declarado, sin
+// permisos ni usuarios todavia; sin WiFi real
+// todavia.
+unsafe fn linux_escribir_statfs(destino: u64) -> u64 {
+    // struct statfs x86-64: 120 bytes, 15 long;
+    // f_fsid son dos int en el long 7.
+    if !user_buffer_ok(destino, 120) {
+        return (-14i64) as u64; // -EFAULT sin tocar
+    }
+    let campos: [u64; 15] = [
+        0x8584_58f6, // f_type ramfs declarado
+        4096,        // f_bsize
+        0,           // f_blocks sin fingir capacidad
+        0,           // f_bfree
+        0,           // f_bavail
+        0,           // f_files
+        0,           // f_ffree
+        1,           // f_fsid 1,0
+        255,         // f_namelen del resolvedor
+        4096,        // f_frsize
+        0,           // f_flags
+        0, 0, 0, 0,  // f_spare
+    ];
+    for (i, valor) in campos.iter().enumerate() {
+        ptr::write_volatile((destino + i as u64 * 8) as *mut u64, *valor);
+    }
+    0
+}
+
+unsafe fn linux_statfs(ruta: u64, destino: u64) -> u64 {
+    // La ruta manda sobre el destino, como el medido.
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    linux_escribir_statfs(destino)
+}
+
+unsafe fn linux_fstatfs(fd: u64, destino: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    // El descriptor se trunca a int y manda sobre
+    // el destino, como el Linux medido.
+    if fd_entry(proc_slot(pid), fd as u32 as u64).is_none() {
+        return (-9i64) as u64; // -EBADF
+    }
+    linux_escribir_statfs(destino)
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -13187,7 +13262,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 104, 0x000C0074), machine
+//     (etapa 12, revision 105, 0x000C0075), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13250,8 +13325,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.104"),
-        (3, b"#104 ChaseOS ABI 0x000C0074"),
+        (2, b"12.105"),
+        (3, b"#105 ChaseOS ABI 0x000C0075"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14485,6 +14560,17 @@ extern "C" fn chase_linux_syscall_handler(
             // medido): raiz declarada (M-642).
             linux_faccessat(arg1, arg2, arg3)
         },
+        137 => unsafe {
+            // statfs(ruta, destino): sistema
+            // pseudo declarado de la raiz
+            // (M-643).
+            linux_statfs(arg1, arg2)
+        },
+        138 => unsafe {
+            // fstatfs(fd, destino): mismo
+            // sistema declarado (M-643).
+            linux_fstatfs(arg1, arg2)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15691,7 +15777,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0074",
+    "cmp rax, 0x000c0075",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25461,6 +25547,11 @@ unsafe fn report_loader() {
     // anillo 3: existencia y permisos de la raiz
     // declarada y errores medidos, salida 142.
     let acceso_elf = loader_run(b"ACCESO.ELF");
+    // M-643: STATFS.ELF (init-directorio/statfs.c,
+    // -pie) verifica statfs/fstatfs desde anillo
+    // 3: sistema pseudo declarado de la raiz y
+    // errores medidos, salida 143.
+    let statfs_elf = loader_run(b"STATFS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26095,6 +26186,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_ACCESS_OK\n");
     } else {
         print("cargador: la verificacion acceso raiz Linux no paso, sin OK\n");
+    }
+    // M-643: el marcador statfs raiz solo sale
+    // si STATFS.ELF salio 143 y el nucleo sigue
+    // vivo en la version nueva.
+    if statfs_elf == Ok(143) && alive_version == SYSCALL_VERSION {
+        print("cargador: statfs raiz Linux verificado, statfs/fstatfs de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_STATFS_OK\n");
+    } else {
+        print("cargador: la verificacion statfs raiz Linux no paso, sin OK\n");
     }
 }
 

@@ -5896,3 +5896,58 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m642-acceso-2026-12-26.log`.
+
+- **sistema de archivos de la raíz estilo Linux**
+  (M-643, marcador `CHASEOS_RUST_LINUX_STATFS_OK`,
+  versión de la ventanilla `0x000C0075`):
+  quincuagésima tercera pieza de la capa mínima
+  de llamadas Linux, tras acceso de M-642.
+  `statfs` (137) y `fstatfs` (138) sobre la
+  única raíz `/` declarada, sin namespace de
+  archivos montado todavía: se declara un
+  sistema pseudo en memoria tipo ramfs (tipo
+  0x858458f6), bloque y fragmento de 4096,
+  conteos de bloques e inodos en 0 como el
+  proc medido (sin fingir capacidad), fsid
+  1,0, nombre máximo 255 (el límite de
+  componente del resolvedor de M-637),
+  banderas y reserva en 0. Medido con syscall
+  cruda en el Linux real: ruta vacía o ausente
+  -2 ENOENT, nula o mala -14 EFAULT, destino
+  nulo o malo -14, ausente con destino malo
+  da -2 (la ruta manda), descriptor malo -9
+  EBADF y manda sobre el destino, descriptor
+  O_PATH y consola valen, el descriptor se
+  trunca a int de 32 bits, los argumentos
+  extra se ignoran y un error no toca el
+  destino. La prueba es
+  `init-directorio/statfs.c`: `STATFS.ELF` de
+  13896 bytes, clusters 7900 a 7913; desde
+  anillo 3 verifica todo eso y sale 143 por
+  `exit_group`, códigos de fallo 645 a 652,
+  con ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/
+  RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/
+  NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/
+  BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 142/141/140/139/138/137/136/135/
+  134/133/132/131/130/129/128/127/126/125/124/
+  123/122/121/120/119/118/117/116/115/114/113/
+  112/111/110/109/108/107/106/105/104/103/102/
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 173 marcadores
+  derivados, 172 exigibles en QEMU y 1 exento
+  ath9k de hardware real, segunda medición
+  978 ticks/s. Límites honestos: solo la
+  raíz resuelve y todo descriptor válido
+  describe ese mismo sistema declarado, sin
+  permisos ni usuarios todavía, la arena sigue
+  acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m643-statfs-2026-12-26.log`.
