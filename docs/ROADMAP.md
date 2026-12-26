@@ -3891,3 +3891,51 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+
+6da. ✅ M-633 grupos suplementarios estilo Linux
+   (getgroups 115 y setgroups 116 por proceso,
+   nace sin grupos declarado sin fork que
+   herede, lista tal cual con duplicados y
+   orden, capacidad 32 de la casa declarada
+   frente a 65536 del Linux medido, tamaño 0
+   devuelve cuenta sin tocar puntero ni malo,
+   sitio corto y negativo -22 EINVAL sin tocar
+   destino, puntero malo -14 EFAULT, tamaño
+   truncado a int de 32 bits, limpiar con 0
+   sin mirar puntero, gid -1 -22 sin cambiar
+   nada; GRUPOS.ELF de 13992 bytes, clusters
+   7100 a 7113, código 2077, datos 544,
+   entrada 4987) verifica todo eso en anillo 3,
+   códigos de fallo 585 a 592 y sale 135 por
+   exit_group, 24 llamadas, cs puerta 0x0043;
+   HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/
+   PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+   ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/
+   PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+   EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+   HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+   AUXV/INITELF/INITPIE/GOPIE intactos 134/
+   133/132/131/130/129/128/127/126/125/124/
+   123/122/121/120/119/118/117/116/115/114/
+   113/112/111/110/109/108/107/106/105/104/
+   103/102/101/100/99/98/97/96/95/94/93/92/
+   91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_GETGROUPS_OK, versión
+   0x000C006D. Suite: 165 derivados, 164
+   exigibles, 1 exento ath9k, 991 ticks/s.
+   Límites: sin sistema de usuarios ningún
+   permiso consulta la lista, arena mmap
+   acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena
+   mayor; sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m633-grupos-suplementarios-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

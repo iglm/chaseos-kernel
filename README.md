@@ -5443,3 +5443,66 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m632-hora-pared-2026-12-26.log`.
+
+- **grupos suplementarios estilo Linux**
+  (M-633, marcador `CHASEOS_RUST_LINUX_GETGROUPS_OK`,
+  versión de la ventanilla `0x000C006D`):
+  cuadragésima quinta pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras
+  hora de pared de M-632. Son `getgroups` (115) y
+  `setgroups` (116): la lista de grupos
+  suplementarios del proceso, que completa la
+  identidad uid/gid 0 de M-570. Todo proceso nace
+  sin grupos suplementarios, declarado: en Linux
+  se heredan del padre y todavía no hay fork que
+  herede. Capacidad de la casa: 32 grupos por
+  proceso; pedir más da -22 EINVAL declarado (el
+  Linux medido acepta hasta 65536). Medido con
+  syscall cruda en el Linux real de desarrollo,
+  donde el proceso nació con 0 grupos: getgroups
+  con tamaño 0 devuelve la cuenta sin tocar el
+  puntero, ni nulo ni malo; tamaño menor que la
+  cuenta da -22 sin tocar el destino; tamaño
+  negativo da -22; puntero malo con sitio de
+  sobra da -14 EFAULT; el tamaño se trunca a int
+  de 32 bits. setgroups guarda la lista tal cual,
+  duplicados y orden incluidos; tamaño 0 limpia
+  sin mirar el puntero, ni malo; tamaño negativo
+  o mayor que 65536 da -22; puntero malo da -14;
+  un gid -1 en la lista da -22 y no cambia nada.
+  Diferencias declaradas de la casa, sin fingir:
+  más de 32 grupos da -22 antes de mirar el
+  puntero y sin proceso corriente getgroups
+  devuelve 0 y setgroups -1 EPERM. La prueba es
+  `init-grupos-suplementarios/grupos.c` compilado
+  en cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `GRUPOS.ELF` de 13992 bytes,
+  clusters 7100 a 7113, código 2077, datos 544,
+  entrada 4987; desde anillo 3 verifica nacer sin
+  grupos, la lista tal cual con duplicados, sitio
+  corto y punteros malos como el Linux real, la
+  capacidad 32 de la casa y la limpieza sin mirar,
+  y sale 135 por `exit_group` con 24 llamadas y cs
+  puerta `0x0043`, con códigos de fallo distintos
+  585 a 592, y con HORA/DORMIR/RESOL/PADRE/UMASK/
+  NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/
+  BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 134/
+  133/132/131/130/129/128/127/126/125/124/123/
+  122/121/120/119/118/117/116/115/114/113/112/
+  111/110/109/108/107/106/105/104/103/102/101/
+  100/99/98/97/96/95/94/93/92/91/85/86/90 en la
+  misma corrida. Suite: 165 marcadores derivados,
+  164 exigibles en QEMU y 1 exento ath9k de
+  hardware real, segunda medición 991 ticks/s.
+  Límites honestos: sin sistema de usuarios
+  todavía ningún permiso consulta la lista; la
+  arena sigue acotada tras la imagen y el runtime
+  Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo
+  el usable). Evidencia
+  `evidencia/prueba-qemu-m633-grupos-suplementarios-2026-12-26.log`.

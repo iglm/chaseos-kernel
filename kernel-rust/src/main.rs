@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006C (etapa 12, revision 96:
+//   3 version: devuelve 0x000C006D (etapa 12, revision 97:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006C;
+const SYSCALL_VERSION: u64 = 0x000C_006D;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3588,6 +3588,21 @@ static PROC_UMASK: [AtomicU64; PROC_SLOTS] =
 // sesion 1 de M-610.
 static PROC_PPID: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(1) }; PROC_SLOTS];
+// Grupos suplementarios estilo Linux por proceso
+// (M-633): getgroups (115) y setgroups (116)
+// guardan la lista tal cual, duplicados y orden
+// incluidos, con capacidad de la casa de 32
+// grupos por proceso declarada (el Linux medido
+// acepta hasta 65536). Todo proceso nace sin
+// grupos suplementarios: en Linux se heredan del
+// padre y todavia no hay fork que herede; nada
+// se hereda del hueco reciclado. Sin sistema de
+// usuarios todavia ningun permiso los consulta,
+// declarado.
+static PROC_GROUPS_COUNT: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_SLOTS];
+static PROC_GROUPS: [[AtomicU64; 32]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 32] }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4167,6 +4182,13 @@ fn proc_register_state(state: u64) -> u64 {
     // init del nucleo; nada se hereda del hueco
     // reciclado.
     PROC_PPID[slot].store(1, Ordering::Relaxed);
+    // M-633: proceso nuevo nace sin grupos
+    // suplementarios; nada se hereda del hueco
+    // reciclado.
+    PROC_GROUPS_COUNT[slot].store(0, Ordering::Relaxed);
+    for grupo in 0..32 {
+        PROC_GROUPS[slot][grupo].store(0, Ordering::Relaxed);
+    }
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7493,6 +7515,98 @@ fn linux_getppid() -> u64 {
         return 0;
     }
     PROC_PPID[proc_slot(pid)].load(Ordering::Relaxed)
+}
+
+// ---------------- grupos suplementarios Linux (M-633) ----------------
+// getgroups (115) y setgroups (116) por proceso:
+// la lista se guarda tal cual, duplicados y
+// orden incluidos, con capacidad de la casa de
+// 32 grupos declarada. Medido con syscall cruda
+// en el Linux real de desarrollo, donde el
+// proceso nacio con 0 grupos: getgroups con
+// tamano 0 devuelve la cuenta sin tocar el
+// puntero, ni nulo ni malo; tamano menor que la
+// cuenta da -22 EINVAL sin tocar el destino;
+// tamano negativo da -22; puntero malo con sitio
+// de sobra da -14 EFAULT; el tamano se trunca a
+// int de 32 bits. setgroups con tamano 0 limpia
+// sin mirar el puntero, ni malo; tamano negativo
+// o mayor que 65536 da -22; puntero malo da -14;
+// un gid -1 en la lista da -22 y no cambia nada.
+// Diferencias declaradas de la casa, sin fingir:
+// mas de 32 grupos da -22 antes de mirar el
+// puntero (el Linux medido acepta hasta 65536 y
+// con puntero malo da -14) y sin proceso
+// corriente getgroups devuelve 0 y setgroups
+// -1 EPERM, porque el nucleo no es un proceso
+// con grupos. Sin sistema de usuarios todavia
+// ningun permiso consulta la lista, declarado.
+unsafe fn linux_getgroups(tamano_arg: u64, destino: u64) -> u64 {
+    let tamano = tamano_arg as u32 as i32;
+    if tamano < 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return 0;
+    }
+    let slot = proc_slot(pid);
+    let cuenta = PROC_GROUPS_COUNT[slot].load(Ordering::Relaxed);
+    if tamano == 0 {
+        return cuenta; // solo la cuenta, sin tocar
+    }
+    if (tamano as u64) < cuenta {
+        return (-22i64) as u64; // -EINVAL: no cabe
+    }
+    if cuenta > 0 && !user_buffer_ok(destino, cuenta * 4) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    for i in 0..cuenta {
+        ptr::write_volatile(
+            (destino + i * 4) as *mut u32,
+            PROC_GROUPS[slot][i as usize].load(Ordering::Relaxed) as u32,
+        );
+    }
+    cuenta
+}
+
+unsafe fn linux_setgroups(tamano_arg: u64, origen: u64) -> u64 {
+    let tamano = tamano_arg as u32 as i32;
+    if tamano < 0 || tamano > 65536 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-1i64) as u64; // -EPERM declarado
+    }
+    let slot = proc_slot(pid);
+    if tamano == 0 {
+        PROC_GROUPS_COUNT[slot].store(0, Ordering::Relaxed);
+        return 0; // limpia sin mirar el puntero
+    }
+    if tamano > 32 {
+        return (-22i64) as u64; // -EINVAL: capacidad casa
+    }
+    if !user_buffer_ok(origen, tamano as u64 * 4) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    // Primero validar entero: un gid -1 da -22
+    // sin cambiar nada, como el Linux medido.
+    for i in 0..tamano as u64 {
+        if ptr::read_volatile((origen + i * 4) as *const u32)
+            == 0xFFFF_FFFF
+        {
+            return (-22i64) as u64; // -EINVAL
+        }
+    }
+    for i in 0..tamano as u64 {
+        PROC_GROUPS[slot][i as usize].store(
+            ptr::read_volatile((origen + i * 4) as *const u32) as u64,
+            Ordering::Relaxed,
+        );
+    }
+    PROC_GROUPS_COUNT[slot].store(tamano as u64, Ordering::Relaxed);
+    0
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -12526,7 +12640,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 96, 0x000C006C), machine
+//     (etapa 12, revision 97, 0x000C006D), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12589,8 +12703,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.96"),
-        (3, b"#96 ChaseOS ABI 0x000C006C"),
+        (2, b"12.97"),
+        (3, b"#97 ChaseOS ABI 0x000C006D"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13745,6 +13859,18 @@ extern "C" fn chase_linux_syscall_handler(
             // RTC resolucion 1 s, usec 0 declarado,
             // zona 0,0 y nulos como Linux (M-632).
             linux_gettimeofday(arg1, arg2)
+        },
+        115 => unsafe {
+            // getgroups(tamano, lista): cuenta sin
+            // tocar con tamano 0, corto -EINVAL,
+            // malo -EFAULT, truncado a int (M-633).
+            linux_getgroups(arg1, arg2)
+        },
+        116 => unsafe {
+            // setgroups(tamano, lista): guarda tal
+            // cual hasta 32 de la casa, 0 limpia
+            // sin mirar, gid -1 -EINVAL (M-633).
+            linux_setgroups(arg1, arg2)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -14952,7 +15078,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006c",
+    "cmp rax, 0x000c006d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24662,6 +24788,15 @@ unsafe fn report_loader() {
     // orden medido en el Linux real, y sale 134
     // por exit_group.
     let hora_elf = loader_run(b"HORA.ELF");
+    // M-633: GRUPOS.ELF
+    // (init-grupos-suplementarios/grupos.c,
+    // -pie) verifica getgroups/setgroups desde
+    // anillo 3: nace sin grupos, lista tal cual
+    // con duplicados, sitio corto y punteros
+    // malos como el Linux real, capacidad 32 de
+    // la casa y limpieza sin mirar, y sale 135
+    // por exit_group.
+    let grupos_elf = loader_run(b"GRUPOS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25217,6 +25352,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETTIMEOFDAY_OK\n");
     } else {
         print("cargador: la verificacion hora pared Linux no paso, sin OK\n");
+    }
+    // M-633: el marcador grupos suplementarios
+    // solo sale si GRUPOS.ELF salio 135
+    // (getgroups/setgroups verificados en anillo
+    // 3) y el nucleo sigue vivo en la version
+    // nueva.
+    if grupos_elf == Ok(135) && alive_version == SYSCALL_VERSION {
+        print("cargador: grupos suplementarios Linux verificados, lista tal cual capacidad 32 como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_GETGROUPS_OK\n");
+    } else {
+        print("cargador: la verificacion grupos suplementarios Linux no paso, sin OK\n");
     }
 }
 
