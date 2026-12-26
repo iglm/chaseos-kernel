@@ -3520,3 +3520,49 @@ aplique, prueba en hardware real declarada como tal.
 
 Presupuesto de RAM como ley: kernel + init en pocos MB, sistema
 en reposo en cientos de MB como máximo, nunca GB obligatorios.
+
+6cs. ✅ M-613 prioridad nice estilo Linux
+   (getpriority 140 y setpriority 141 con
+   PRIO_PROCESS/PRIO_PGRP/PRIO_USER sobre la tabla
+   de procesos, nace nice 0 devolviendo 20 en las
+   tres clases, which/who/prio truncados a int de
+   32 bits, which inválido -22 EINVAL mandando sobre
+   who, who inexistente o negativo -3 ESRCH, bajar
+   el número nice sin privilegio -13 EACCES sin
+   cambio y recorte a 19 como el Linux real medido
+   con syscall cruda; PRIO.ELF de 13864 bytes,
+   clusters 6300 a 6313, código 2324, datos 224,
+   entrada 5242) verifica todo eso en anillo 3,
+   códigos de fallo 522 a 529 y sale 127 por
+   exit_group, 49 llamadas, cs puerta 0x0043;
+   GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+   SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+   MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/
+   MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/
+   MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos 126/125/124/123/122/121/120/119/118/
+   117/116/115/114/113/112/111/110/109/108/107/
+   106/105/104/103/102/101/100/99/98/97/96/95/94/
+   93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_GETPRIORITY_OK, versión
+   0x000C0065. Suite: 157 derivados, 156 exigibles,
+   1 exento ath9k, 982 ticks/s. Límites: uid 0 fijo
+   sin sistema de usuarios (PRIO_USER con who
+   distinto de 0 da -3 ESRCH declarado), el nice
+   guardado todavía no pondera el quantum del
+   planificador (sigue la prioridad 1..4 de la
+   llamada 10, declarado), setpriority de grupo o
+   usuario sin cambios parciales ante -13, arena
+   mmap acotada tras la imagen, el runtime Go
+   todavía no corre por clone/hilos y arena mayor;
+   sin WiFi real todavía. Evidencia
+   evidencia/prueba-qemu-m613-prioridad-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o agrandar
+   la ventana/arena para la imagen Go completa, una
+   pieza verificable por corrida; WiFi chip por chip
+   sigue esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en fallo
+   en el paso de regresión QEMU desde M-570 pese a
+   que la regresión local pasa completa, cuando se
+   pueda leer el artefacto de registro de la
+   corrida.

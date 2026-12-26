@@ -2924,8 +2924,12 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0064 (etapa 12, revision 88:
-//     M-609 getrusage/times estilo Linux, verificado contra el
+//   3 version: devuelve 0x000C0065 (etapa 12, revision 89:
+//     M-613 getpriority/setpriority estilo Linux,
+//     verificado contra el Linux real tras M-610
+//     grupos/sesiones estilo Linux, verificado contra el
+//     Linux real tras M-609 getrusage/times estilo Linux,
+//     verificado contra el
 //     Linux real tras M-608 mremap estilo Linux, verificado contra el
 //     Linux real tras M-607 mlock/munlock/mlockall/munlockall/mlock2
 //     estilo Linux, verificado contra el Linux real
@@ -3412,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0064;
+const SYSCALL_VERSION: u64 = 0x000C_0065;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3540,6 +3544,16 @@ static PROC_PRIO: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_S
 // hueco reciclado: al registrar vuelven a 1.
 static PROC_PGID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
 static PROC_SID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
+// Nice estilo Linux por proceso (M-613): se guarda
+// desplazado +20 (0 = nice -20, 20 = nice 0, 39 =
+// nice 19) para usar AtomicU64 como el resto de la
+// ficha; todo proceso nace en 20 (nice 0) y nada se
+// hereda del hueco reciclado. getpriority devuelve
+// 20 - nice y setpriority lo mueve sin bajar el
+// numero nice sin privilegio, como el Linux real.
+// Todavia no pondera el quantum del planificador
+// (eso sigue con PROC_PRIO 1..4, declarado).
+static PROC_NICE: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(20) }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4104,6 +4118,10 @@ fn proc_register_state(state: u64) -> u64 {
     // reciclado.
     PROC_PGID[slot].store(1, Ordering::Relaxed);
     PROC_SID[slot].store(1, Ordering::Relaxed);
+    // M-613: proceso nuevo nace con nice 0 (guardado
+    // desplazado como 20); nada se hereda del hueco
+    // reciclado.
+    PROC_NICE[slot].store(20, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7347,6 +7365,143 @@ fn linux_setsid() -> u64 {
     PROC_SID[slot].store(corriente, Ordering::Relaxed);
     PROC_PGID[slot].store(corriente, Ordering::Relaxed);
     corriente
+}
+
+// ---------------- prioridad nice estilo Linux (M-613) ----------------
+// Trigesima septima pieza de la capa minima de
+// llamadas Linux que el runtime Go espera, tras
+// grupos/sesiones de M-610: getpriority (140) y
+// setpriority (141) con PRIO_PROCESS (0),
+// PRIO_PGRP (1) y PRIO_USER (2) sobre la tabla de
+// procesos (PROC_NICE desplazado +20, nace en 20 =
+// nice 0). Semantica calcada del Linux real medido
+// con syscall cruda en la maquina de desarrollo:
+//   el valor devuelto es 20 - nice (nice 0 da 20,
+//     nice 19 da 1, nice 9 da 11 como se midio).
+//   which, who y prio se truncan a int de 32 bits
+//     (2^32 vale como 0, medido).
+//   which fuera de 0..2 da -22 EINVAL y manda sobre
+//     who (which 3 con who inexistente da -22).
+//   who 0 es el corriente, su grupo o su usuario
+//     segun which; who inexistente o negativo da
+//     -3 ESRCH en las tres clases (medido).
+//   getpriority de grupo o usuario devuelve la
+//     prioridad mas alta (el nice menor) entre los
+//     procesos vivos que coinciden.
+//   setpriority recorta prio a -20..19 (100 deja
+//     nice 19, medido) y bajar el numero nice por
+//     debajo del actual sin CAP_SYS_NICE da -13
+//     EACCES sin cambiar nada (medido: el proceso
+//     nace con nice 9 en esta maquina y fijar 5, 0,
+//     -5 o -100 dio -13; subirlo o repetirlo vale).
+// Limites honestos declarados, sin fingir:
+//   - uid 0 fijo sin sistema de usuarios todavia:
+//     PRIO_USER con who distinto de 0 no encuentra
+//     procesos y da -3 ESRCH.
+//   - El nice se guarda por hueco pero todavia no
+//     pondera el quantum del planificador: eso
+//     sigue con la prioridad 1..4 de la llamada 10
+//     de la casa (PROC_PRIO), declarado.
+//   - Si un setpriority de grupo/usuario bajaria el
+//     nice de algun proceso coincidente, da -13 sin
+//     cambiar ninguno (sin cambios parciales).
+//   - Sin proceso corriente las dos dan -3 ESRCH:
+//     el nucleo no es un proceso con nice.
+fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
+    let corriente = CURRENT_PID.load(Ordering::Relaxed);
+    if corriente == 0 {
+        return None;
+    }
+    let mut objetivos = [false; PROC_SLOTS];
+    let mut alguno = false;
+    for slot in 0..PROC_SLOTS {
+        let estado = PROC_STATE[slot].load(Ordering::Relaxed);
+        if estado != 1 && estado != 3 {
+            continue;
+        }
+        let pid = PROC_PID[slot].load(Ordering::Relaxed);
+        let coincide = match which {
+            0 => pid == if who == 0 { corriente } else { who as u64 },
+            1 => {
+                let grupo = if who == 0 {
+                    PROC_PGID[proc_slot(corriente)].load(Ordering::Relaxed)
+                } else {
+                    who as u64
+                };
+                PROC_PGID[slot].load(Ordering::Relaxed) == grupo
+            }
+            // uid 0 fijo: who 0 es el usuario corriente
+            // (0) y cualquier otro uid no tiene procesos.
+            _ => who == 0,
+        };
+        if coincide {
+            objetivos[slot] = true;
+            alguno = true;
+        }
+    }
+    if alguno {
+        Some(objetivos)
+    } else {
+        None
+    }
+}
+
+fn linux_getpriority(which_arg: u64, who_arg: u64) -> u64 {
+    let which = which_arg as u32 as i32;
+    let who = who_arg as u32 as i32;
+    if !(0..=2).contains(&which) {
+        return (-22i64) as u64; // -EINVAL: which manda
+    }
+    if who < 0 {
+        return (-3i64) as u64; // -ESRCH: who negativo
+    }
+    match linux_nice_objetivos(which, who) {
+        Some(objetivos) => {
+            // Prioridad mas alta = nice menor = guardado
+            // menor; el retorno es 40 - guardado, que es
+            // 20 - nice.
+            let mut menor = 39u64;
+            for slot in 0..PROC_SLOTS {
+                if objetivos[slot] {
+                    menor = menor.min(PROC_NICE[slot].load(Ordering::Relaxed));
+                }
+            }
+            40 - menor
+        }
+        None => (-3i64) as u64, // -ESRCH
+    }
+}
+
+fn linux_setpriority(which_arg: u64, who_arg: u64, prio_arg: u64) -> u64 {
+    let which = which_arg as u32 as i32;
+    let who = who_arg as u32 as i32;
+    let prio = prio_arg as u32 as i32;
+    if !(0..=2).contains(&which) {
+        return (-22i64) as u64; // -EINVAL: which manda
+    }
+    if who < 0 {
+        return (-3i64) as u64; // -ESRCH: who negativo
+    }
+    let objetivos = match linux_nice_objetivos(which, who) {
+        Some(v) => v,
+        None => return (-3i64) as u64, // -ESRCH
+    };
+    // Recorte a -20..19 y guardado desplazado +20.
+    let nuevo = (prio.clamp(-20, 19) + 20) as u64;
+    // Sin CAP_SYS_NICE no se baja el numero nice por
+    // debajo del actual de ningun objetivo: -13
+    // EACCES sin cambiar ninguno, como el Linux real.
+    for slot in 0..PROC_SLOTS {
+        if objetivos[slot] && nuevo < PROC_NICE[slot].load(Ordering::Relaxed) {
+            return (-13i64) as u64; // -EACCES
+        }
+    }
+    for slot in 0..PROC_SLOTS {
+        if objetivos[slot] {
+            PROC_NICE[slot].store(nuevo, Ordering::Relaxed);
+        }
+    }
+    0
 }
 
 fn linux_close(fd: u64) -> u64 {
@@ -11836,8 +11991,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 88,
-//     0x000C0064), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 89,
+//     0x000C0065), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -11869,8 +12024,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.88",
-        b"#88 ChaseOS ABI 0x000C0064",
+        b"12.89",
+        b"#89 ChaseOS ABI 0x000C0065",
         b"x86_64",
         b"(none)",
     ];
@@ -12863,6 +13018,18 @@ extern "C" fn chase_linux_syscall_handler(
             // getsid(pid): 0 es el corriente,
             // inexistente -ESRCH (M-610).
             linux_getsid(arg1)
+        },
+        140 => {
+            // getpriority(which, who): devuelve
+            // 20 - nice, which invalido -EINVAL
+            // mandando sobre who (M-613).
+            linux_getpriority(arg1, arg2)
+        },
+        141 => {
+            // setpriority(which, who, prio): recorta
+            // a -20..19 y bajar el nice sin
+            // privilegio -EACCES (M-613).
+            linux_setpriority(arg1, arg2, arg3)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -14110,7 +14277,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0064",
+    "cmp rax, 0x000c0065",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -23755,6 +23922,14 @@ unsafe fn report_loader() {
     // y lider de sesion sin poder setpgid, y sale
     // 126 por exit_group.
     let grupo_elf = loader_run(b"GRUPO.ELF");
+    // M-613: PRIO.ELF (init-prioridad/prioridad.c,
+    // -pie) verifica getpriority/setpriority desde
+    // anillo 3: nace nice 0 en las tres clases,
+    // which invalido -EINVAL, who inexistente
+    // -ESRCH, bajar el nice -EACCES sin cambio,
+    // subir por proceso/grupo/usuario y recorte a
+    // 19, y sale 127 por exit_group.
+    let prio_elf = loader_run(b"PRIO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24230,6 +24405,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SETPGID_OK\n");
     } else {
         print("cargador: la verificacion grupos/sesiones Linux no paso, sin OK\n");
+    }
+    // M-613: el marcador prioridad solo sale si
+    // PRIO.ELF salio 127 (getpriority/setpriority
+    // verificados en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if prio_elf == Ok(127) && alive_version == SYSCALL_VERSION {
+        print("cargador: prioridad nice Linux verificada, nace nice 0, bajar el nice -EACCES y recorte a 19 como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_GETPRIORITY_OK\n");
+    } else {
+        print("cargador: la verificacion prioridad nice Linux no paso, sin OK\n");
     }
 }
 

@@ -4983,3 +4983,59 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m610-grupo-2026-12-26.log`.
+
+- **prioridad nice estilo Linux** (M-613, marcador
+  `CHASEOS_RUST_LINUX_GETPRIORITY_OK`, versión de la
+  ventanilla `0x000C0065`): trigésima séptima pieza
+  de la capa mínima de llamadas Linux que el runtime
+  Go espera, tras grupos/sesiones de M-610. Son
+  `getpriority` (140) y `setpriority` (141) con
+  `PRIO_PROCESS` (0), `PRIO_PGRP` (1) y `PRIO_USER`
+  (2) sobre la tabla de procesos, verificadas contra
+  el Linux real medido con syscall cruda: el valor
+  devuelto es 20 - nice (nice 0 devuelve 20, nice 19
+  devuelve 1); which, who y prio se truncan a int de
+  32 bits (2^32 vale como 0); which fuera de 0..2 da
+  -22 EINVAL y manda sobre who; who inexistente o
+  negativo da -3 ESRCH en las tres clases;
+  `setpriority` recorta prio a -20..19 (100 deja
+  nice 19) y bajar el número nice por debajo del
+  actual sin CAP_SYS_NICE da -13 EACCES sin cambiar
+  nada, mientras subirlo o dejarlo igual vale;
+  `getpriority` de grupo o usuario devuelve la
+  prioridad más alta entre los procesos vivos que
+  coinciden. Todo proceso nace con nice 0. La prueba
+  es `init-prioridad/prioridad.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `PRIO.ELF` de 13864 bytes, clusters 6300 a 6313,
+  código 2324, datos 224, entrada 5242; desde anillo
+  3 verifica todo lo anterior y sale 127 por
+  `exit_group` con 49 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 522 a 529, y con
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+  FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+  VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+  SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+  TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 126/125/124/123/122/121/120/119/118/117/
+  116/115/114/113/112/111/110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/91/
+  85/86/90 en la misma corrida. Suite: 157
+  marcadores derivados, 156 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  982 ticks/s. Límites honestos: uid 0 fijo sin
+  sistema de usuarios todavía, así que `PRIO_USER`
+  con who distinto de 0 no encuentra procesos y da
+  -3 ESRCH; el nice se guarda por hueco y nada se
+  hereda del hueco reciclado, pero todavía no
+  pondera el quantum del planificador (eso sigue
+  con la prioridad 1..4 de la llamada 10 de la
+  casa, declarado); si un `setpriority` de grupo o
+  usuario bajaría el nice de algún coincidente, da
+  -13 sin cambiar ninguno; sin proceso corriente
+  las dos dan -3 ESRCH; la arena sigue acotada tras
+  la imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m613-prioridad-2026-12-26.log`.
