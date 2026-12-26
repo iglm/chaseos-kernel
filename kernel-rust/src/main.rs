@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0072 (etapa 12, revision 102:
+//   3 version: devuelve 0x000C0073 (etapa 12, revision 103:
 //     M-637 chdir estilo Linux, verificado contra el
 //     Linux real tras M-636 getcwd estilo Linux, verificado
 //     contra el Linux real tras M-635 time estilo Linux, verificado
@@ -3420,7 +3420,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0072;
+const SYSCALL_VERSION: u64 = 0x000C_0073;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7939,6 +7939,93 @@ fn linux_fchdir(fd: u64) -> u64 {
         Some(_) => (-20i64) as u64, // -ENOTDIR
         None => (-9i64) as u64,     // -EBADF
     }
+}
+
+// ---------------- listar directorio raiz (M-640) ----------------
+// Quincuagesima primera pieza de la capa minima de
+// llamadas Linux, tras abrir directorio de M-639:
+// getdents64 (217) sobre el descriptor de la unica
+// raiz "/" declarada, sin namespace montado todavia:
+// la raiz solo contiene "." y "..", tipo directorio
+// (4) e inodo 1 (la raiz es su propio padre), sin
+// fingir archivos. Medido con syscall cruda en el
+// Linux real sobre directorio vacio: dos entradas
+// linux_dirent64 de 24 bytes (48 en total), d_off 1
+// tras "." y 2147483647 tras "..", siguiente llamada
+// 0, lseek a 0 rebobina, buffer de 24 a 47 da solo
+// la primera y deja la posicion en 1, buffer menor
+// de 24 o cuenta negativa -22 EINVAL sin mover la
+// posicion, fd malo -9 EBADF, no directorio -20
+// ENOTDIR, O_PATH -9, buffer nulo/malo -14 EFAULT
+// sin mover la posicion; al final (posicion tras
+// "..") devuelve 0 antes de mirar el buffer, como
+// el medido. Limites honestos: solo la raiz y sus
+// dos entradas, sin permisos ni usuarios; sin WiFi
+// real todavia.
+unsafe fn linux_getdents64(fd: u64, bufer: u64, cuenta: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let instancia = match fd_desc_directorio(entrada & 0xff) {
+        Some(v) => v,
+        None => return (-20i64) as u64, // -ENOTDIR
+    };
+    if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+        & 0x20_0000
+        != 0
+    {
+        return (-9i64) as u64; // -EBADF: O_PATH
+    }
+    let pos = PROC_DIR_POS[slot][instancia].load(Ordering::Relaxed);
+    if pos >= 2 {
+        return 0; // fin: tras ".." no queda nada
+    }
+    if (cuenta as i64) < 24 {
+        return (-22i64) as u64; // -EINVAL: no cabe una
+    }
+    // Entradas que caben: desde pos (0 o 1), 24 cada
+    // una, sin pasar de la cuenta.
+    let quedan = 2 - pos;
+    let caben = cuenta / 24;
+    let n = if caben < quedan { caben } else { quedan };
+    let bytes = n * 24;
+    if !user_buffer_ok(bufer, bytes) {
+        return (-14i64) as u64; // -EFAULT sin mover
+    }
+    for i in 0..n {
+        let cual = pos + i;
+        let base = bufer + i * 24;
+        let (doff, nombre): (i64, &[u8]) = if cual == 0 {
+            (1, b".\0")
+        } else {
+            (2147483647, b"..\0")
+        };
+        ptr::write_volatile(base as *mut u64, 1); // inodo raiz
+        ptr::write_volatile((base + 8) as *mut i64, doff);
+        ptr::write_volatile((base + 16) as *mut u16, 24);
+        ptr::write_volatile((base + 18) as *mut u8, 4); // DT_DIR
+        for j in 0..5u64 {
+            let byte = if (j as usize) < nombre.len() {
+                nombre[j as usize]
+            } else {
+                0
+            };
+            ptr::write_volatile((base + 19 + j) as *mut u8, byte);
+        }
+    }
+    let nueva = if pos + n >= 2 {
+        2147483647
+    } else {
+        pos + n
+    };
+    PROC_DIR_POS[slot][instancia].store(nueva, Ordering::Relaxed);
+    bytes
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -13044,7 +13131,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 102, 0x000C0072), machine
+//     (etapa 12, revision 103, 0x000C0073), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13107,8 +13194,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.102"),
-        (3, b"#102 ChaseOS ABI 0x000C0072"),
+        (2, b"12.103"),
+        (3, b"#103 ChaseOS ABI 0x000C0073"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14324,6 +14411,12 @@ extern "C" fn chase_linux_syscall_handler(
             // como el Linux medido (M-639).
             linux_fchdir(arg1)
         },
+        217 => unsafe {
+            // getdents64(fd, bufer, cuenta): lista
+            // "." y ".." de la raiz declarada,
+            // posicion del descriptor (M-640).
+            linux_getdents64(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15530,7 +15623,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0072",
+    "cmp rax, 0x000c0073",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25290,6 +25383,11 @@ unsafe fn report_loader() {
     // fstat/read/write/lseek/fcntl coherentes,
     // errores medidos y salida 140.
     let abrir_elf = loader_run(b"ABRIR.ELF");
+    // M-640: LISTA.ELF (init-directorio/listar.c,
+    // -pie) verifica getdents64 desde anillo 3:
+    // "." y ".." de la raiz declarada, posicion
+    // compartida y errores medidos, salida 141.
+    let lista_elf = loader_run(b"LISTA.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25906,6 +26004,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_OPENAT_OK\n");
     } else {
         print("cargador: la verificacion abrir directorio Linux no paso, sin OK\n");
+    }
+    // M-640: el marcador listar directorio solo
+    // sale si LISTA.ELF salio 141 y el nucleo
+    // sigue vivo en la version nueva.
+    if lista_elf == Ok(141) && alive_version == SYSCALL_VERSION {
+        print("cargador: listar directorio Linux verificado, getdents64 de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_GETDENTS_OK\n");
+    } else {
+        print("cargador: la verificacion listar directorio Linux no paso, sin OK\n");
     }
 }
 

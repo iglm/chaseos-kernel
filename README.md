@@ -5795,3 +5795,55 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m639-abrir-2026-12-26.log`.
+
+- **listar directorio raíz estilo Linux**
+  (M-640, marcador `CHASEOS_RUST_LINUX_GETDENTS_OK`,
+  versión de la ventanilla `0x000C0073`):
+  quincuagésima primera pieza de la capa mínima
+  de llamadas Linux, tras abrir directorio de
+  M-639. `getdents64` (217) sobre el descriptor
+  de la única raíz `/` declarada, sin namespace
+  de archivos montado todavía: la raíz solo
+  contiene `.` y `..`, ambas tipo directorio
+  (4) con inodo 1, porque la raíz es su propio
+  padre, sin fingir archivos. Medido con syscall
+  cruda en el Linux real sobre directorio vacío:
+  dos entradas `linux_dirent64` de 24 bytes
+  cada una (48 en total), `d_off` 1 tras `.` y
+  2147483647 tras `..`, la siguiente llamada da
+  0, `lseek` a 0 rebobina, un buffer de 24 a 47
+  da solo la primera y deja la posición en 1,
+  buffer menor de 24 o cuenta negativa -22
+  EINVAL sin mover la posición, fd malo -9
+  EBADF, fd que no es directorio -20 ENOTDIR,
+  O_PATH -9 y buffer nulo -14 EFAULT sin mover
+  la posición; el descriptor duplicado comparte
+  la posición. La prueba es
+  `init-directorio/listar.c`: `LISTA.ELF` de
+  14248 bytes, clusters 7700 a 7713; desde
+  anillo 3 verifica todo eso y sale 141 por
+  `exit_group`, códigos de fallo 629 a 636, con
+  ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/
+  DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/
+  MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+  FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 140/139/138/137/136/
+  135/134/133/132/131/130/129/128/127/126/125/
+  124/123/122/121/120/119/118/117/116/115/114/
+  113/112/111/110/109/108/107/106/105/104/103/
+  102/101/100/99/98/97/96/95/94/93/92/91/85/
+  86/90 en la misma corrida. Suite: 171
+  marcadores derivados, 170 exigibles en QEMU
+  y 1 exento ath9k de hardware real, segunda
+  medición 922 ticks/s. Límites honestos: solo
+  la raíz y sus dos entradas, sin permisos ni
+  usuarios, la arena sigue acotada tras la
+  imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m640-listar-2026-12-26.log`.

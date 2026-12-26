@@ -4181,3 +4181,55 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dg. ✅ M-640 listar directorio raíz estilo Linux
+   (getdents64 217 sobre el descriptor de la
+   única raíz "/" declarada sin namespace
+   todavía, solo "." y ".." tipo directorio
+   inodo 1; medido con syscall cruda en el
+   Linux real sobre directorio vacío: dos
+   entradas de 24 bytes, 48 en total, d_off
+   1 y 2147483647, siguiente 0, lseek 0
+   rebobina, buffer 24 a 47 solo la primera
+   con posición 1, menor de 24 o cuenta
+   negativa -22 sin mover, fd malo -9, no
+   directorio -20, O_PATH -9, buffer nulo
+   -14 sin mover, duplicado comparte
+   posición; LISTA.ELF de 14248 bytes,
+   clusters 7700 a 7713) verifica todo eso
+   en anillo 3, códigos de fallo 629 a 636
+   y sale 141 por exit_group; ABRIR/CHDIR/
+   CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/
+   RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+   GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/
+   ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+   PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+   SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+   SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+   FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+   INITPIE/GOPIE intactos 140/139/138/137/
+   136/135/134/133/132/131/130/129/128/
+   127/126/125/124/123/122/121/120/119/
+   118/117/116/115/114/113/112/111/110/
+   109/108/107/106/105/104/103/102/101/
+   100/99/98/97/96/95/94/93/92/91/85/
+   86/90. Marcador
+   CHASEOS_RUST_LINUX_GETDENTS_OK, versión
+   0x000C0073. Suite: 171 derivados, 170
+   exigibles, 1 exento ath9k, 922 ticks/s.
+   Límites: solo la raíz y sus dos
+   entradas, sin permisos ni usuarios,
+   arena mmap acotada tras la imagen, el
+   runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m640-listar-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
