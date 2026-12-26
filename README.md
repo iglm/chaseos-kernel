@@ -4291,3 +4291,63 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m595-preadv2-2026-12-25.log`.
+
+- **ftruncate estilo Linux** (M-596, marcador
+  `CHASEOS_RUST_LINUX_FTRUNCATE_OK`, versión de la
+  ventanilla `0x000C0055`): vigésima séptima pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras preadv2/pwritev2 de M-595. Es
+  `ftruncate` (77) sobre el memfd de M-591, donde ya
+  vivía desde M-591 sin verificación dedicada, ahora
+  completado y verificado contra la semántica del
+  Linux real medida con syscall cruda sobre memfd,
+  tubería, eventfd, epoll, timerfd y consola: encoger
+  descarta de verdad (al realargar lo descartado
+  vuelve en cero, no el dato viejo), crecer rellena
+  en cero, longitud 0 vacía y la posición no se mueve
+  jamás, ni quedando más allá del nuevo fin, y
+  escribir ahí deja hueco en cero. Longitud negativa
+  da -22 EINVAL sin efectos y manda incluso sobre un
+  fd malo y sobre los sellos, como el Linux real; fd
+  malo con longitud válida da -9 EBADF; lo que no es
+  archivo regular (consola, tubería en ambos
+  extremos, epoll, eventfd, timerfd) da -22 EINVAL,
+  no -29 ESPIPE. Sellos como el Linux real:
+  `F_SEAL_WRITE` y `F_SEAL_FUTURE_WRITE` no frenan en
+  ninguna dirección, `F_SEAL_GROW` frena crecer con
+  -1 EPERM dejando encoger y el mismo tamaño,
+  `F_SEAL_SHRINK` frena encoger dejando crecer y el
+  mismo tamaño, y los sellos mandan antes que la
+  capacidad. Tiempos como el Linux real: todo éxito
+  actualiza modificación y cambio incluso al mismo
+  tamaño sin tocar el acceso, y los errores no mueven
+  ningún tiempo. La prueba es
+  `init-ftruncate/ftruncate.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `FTRUNC.ELF` de 14272 bytes, clusters 5300 a
+  5313, código 5272, datos 480,
+  entrada 7878; desde anillo 3 verifica todo
+  lo anterior y sale 117 por `exit_group` con
+  132 llamadas y cs puerta `0x0043`, con
+  códigos de fallo distintos 428 a 437, y con
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 116/115/
+  114/113/112/111/110/109/108/107/106/105/104/103/
+  102/101/100/99/98/97/96/95/94/93/92/91/85/86/90 en
+  la misma corrida. Suite: 147 marcadores derivados,
+  146 exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 994 ticks/s. Límites
+  honestos: capacidad fija declarada de 4096 bytes,
+  pedir más da -27 EFBIG sin cambiar nada (el Linux
+  real crece disperso hasta longitudes enormes; aquí
+  no se finge), solo el memfd es archivo regular
+  porque todavía no hay namespace de archivos ni
+  archivos de disco, sin `mmap` del memfd todavía; la
+  arena `mmap` sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m596-ftruncate-2026-12-25.log`.

@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0054 (etapa 12, revision 78:
-//     M-595 preadv2/pwritev2 estilo Linux sobre el
+//   3 version: devuelve 0x000C0055 (etapa 12, revision 79:
+//     M-596 ftruncate estilo Linux sobre el memfd,
+//     completado y verificado contra el Linux real
+//     tras M-595 preadv2/pwritev2 estilo Linux sobre el
 //     memfd con offset -1 usando y avanzando la
 //     posicion y banderas RWF, sobre M-594
 //     preadv/pwritev estilo Linux sobre el
@@ -3398,7 +3400,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0054;
+const SYSCALL_VERSION: u64 = 0x000C_0055;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8970,7 +8972,40 @@ fn linux_lseek(fd: u64, desplazamiento: u64, desde: u64) -> u64 {
     nueva as u64
 }
 
+// ---------------- ftruncate estilo Linux (M-596) ----------------
+// Vigesima septima pieza de la capa minima que el
+// runtime Go espera, tras preadv2/pwritev2 de M-595:
+// ftruncate (77) sobre el memfd de M-591, donde ya
+// vivia sin verificacion dedicada, completado contra
+// la semantica del Linux real medida con syscall cruda
+// sobre memfd, tuberia, eventfd, epoll, timerfd y
+// consola. Encoger descarta de verdad (al realargar lo
+// descartado vuelve en cero, no el dato viejo), crecer
+// rellena en cero, longitud 0 vacia y la posicion no
+// se mueve jamas, ni quedando mas alla del nuevo fin.
+// Longitud negativa -22 EINVAL sin efectos mandando
+// incluso sobre un fd malo y sobre los sellos, como el
+// Linux real; fd malo con longitud valida -9 EBADF; lo
+// que no es archivo regular (consola, tuberia, epoll,
+// eventfd, timerfd) -22 EINVAL, no -29 ESPIPE. Sellos:
+// F_SEAL_WRITE y F_SEAL_FUTURE_WRITE no frenan en
+// ninguna direccion, F_SEAL_GROW frena crecer con -1
+// EPERM dejando encoger y el mismo tamano, F_SEAL_SHRINK
+// al reves, y los sellos mandan antes que la capacidad
+// como en el Linux real verificado. Todo exito actualiza
+// modificacion y cambio incluso al mismo tamano sin
+// tocar el acceso; los errores no mueven tiempos.
+// Limite honesto declarado: capacidad fija de 4096
+// bytes, pedir mas da -27 EFBIG sin cambiar nada (el
+// Linux real crece disperso hasta longitudes enormes;
+// aqui no se finge) y solo el memfd es archivo regular
+// sin namespace de archivos todavia.
 fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
+    // M-596: la longitud negativa manda primero, incluso
+    // sobre un fd malo, como el Linux real verificado.
+    if (longitud as i64) < 0 {
+        return (-22i64) as u64; // -EINVAL: longitud negativa
+    }
     let pid = CURRENT_PID.load(Ordering::Relaxed);
     if pid == 0 {
         return (-9i64) as u64; // -EBADF: sin proceso
@@ -8978,19 +9013,13 @@ fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
     let slot = proc_slot(pid);
     let entrada = match fd_entry(slot, fd) {
         Some(v) => v,
-        None => return (-9i64) as u64, // -EBADF: manda primero
+        None => return (-9i64) as u64, // -EBADF
     };
     let instancia = match fd_desc_memfd(entrada & 0xff) {
         Some(v) => v,
         // No es archivo regular: -EINVAL como Linux.
         None => return (-22i64) as u64,
     };
-    if (longitud as i64) < 0 {
-        return (-22i64) as u64; // -EINVAL: longitud negativa
-    }
-    if longitud > MEMFD_CAP as u64 {
-        return (-27i64) as u64; // -EFBIG: capacidad declarada
-    }
     let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
     let sellos = PROC_MEMFD_SELLOS[slot][instancia]
         .load(Ordering::Relaxed);
@@ -8999,6 +9028,9 @@ fn linux_ftruncate(fd: u64, longitud: u64) -> u64 {
     }
     if longitud > len && sellos & 0x4 != 0 {
         return (-1i64) as u64; // -EPERM: F_SEAL_GROW
+    }
+    if longitud > MEMFD_CAP as u64 {
+        return (-27i64) as u64; // -EFBIG: capacidad declarada
     }
     if longitud > len {
         // Lo alargado nace en cero, como Linux.
@@ -10324,8 +10356,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 78,
-//     0x000C0054), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 79,
+//     0x000C0055), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10357,8 +10389,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.78",
-        b"#78 ChaseOS ABI 0x000C0054",
+        b"12.79",
+        b"#79 ChaseOS ABI 0x000C0055",
         b"x86_64",
         b"(none)",
     ];
@@ -11084,7 +11116,8 @@ extern "C" fn chase_linux_syscall_handler(
         77 => {
             // ftruncate(fd, longitud): acorta y alarga
             // el memfd de verdad, sellos mediante
-            // (M-591).
+            // (M-591, completado y verificado contra
+            // el Linux real en M-596).
             linux_ftruncate(arg1, arg2)
         }
         5 => unsafe {
@@ -12457,7 +12490,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0054",
+    "cmp rax, 0x000c0055",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22007,6 +22040,16 @@ unsafe fn report_loader() {
     // writev y con offset -ESPIPE, sello, capacidad,
     // cuenta 0 y tiempos, y sale 116 por exit_group.
     let preadv2_elf = loader_run(b"PREADV2.ELF");
+    // M-596: FTRUNC.ELF (init-ftruncate/ftruncate.c,
+    // -pie) verifica ftruncate desde anillo 3 sobre el
+    // memfd: encoger que descarta, crecer en cero,
+    // posicion intacta, negativa -EINVAL mandando
+    // sobre fd malo y sellos, no regulares -EINVAL,
+    // sellos WRITE/FUTURE_WRITE sin frenar y GROW/
+    // SHRINK frenando su direccion, capacidad
+    // declarada 4096 con -EFBIG y tiempos, y sale 117
+    // por exit_group.
+    let ftrunc_elf = loader_run(b"FTRUNC.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22381,6 +22424,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_PREADV2_OK\n");
     } else {
         print("cargador: la verificacion preadv2 Linux no paso, sin OK\n");
+    }
+    // M-596: el marcador ftruncate solo sale si
+    // FTRUNC.ELF salio 117 (ftruncate verificado en
+    // anillo 3 sobre el memfd con sellos, capacidad
+    // declarada y tiempos) y el nucleo sigue vivo en
+    // la version nueva.
+    if ftrunc_elf == Ok(117) && alive_version == SYSCALL_VERSION {
+        print("cargador: ftruncate Linux ftruncate verificado, encoger descarta y crecer rellena en cero sin mover la posicion sobre memfd\n");
+        serial_write("CHASEOS_RUST_LINUX_FTRUNCATE_OK\n");
+    } else {
+        print("cargador: la verificacion ftruncate Linux no paso, sin OK\n");
     }
 }
 
