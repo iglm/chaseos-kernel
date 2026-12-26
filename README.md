@@ -4152,3 +4152,71 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS Debian
   sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m593-pread-2026-12-25.log`.
+
+- **preadv/pwritev estilo Linux** (M-594, marcador
+  `CHASEOS_RUST_LINUX_PREADV_OK`, versión de la
+  ventanilla `0x000C0053`): vigésima quinta pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras pread/pwrite de M-593. Son `preadv`
+  (295) y `pwritev` (296) sobre el memfd de M-591,
+  combinando los vectores iovec de M-590 con el
+  offset explícito de M-593: con offset mayor o
+  igual que 0 leen y escriben en ese offset sin
+  mover la posición compartida, verificado con
+  `lseek` SEEK_CUR antes y después y con un dup que
+  comparte la posición; con offset -1 usan la
+  posición actual y la avanzan como `readv`/`writev`;
+  offset menor que -1 da -22 EINVAL sin efectos
+  también con iovcnt 0 o suma 0. El arreglo iovec
+  entero se valida antes de transferir como en
+  M-590 (iovcnt negativo o mayor que el IOV_MAX
+  declarado de 64 -22, arreglo malo -14, suma con
+  desbordamiento o mayor que SSIZE_MAX -22) y solo
+  se mira de cada segmento la parte que de verdad se
+  transfiere: segmento malo dentro da -14 EFAULT sin
+  parcial ni efectos en contenido, longitud,
+  posición ni tiempos, y más allá de lo transferido
+  no estorba; iovcnt 0 o suma 0 devuelve 0 sin mirar
+  punteros de segmento. Leer al o pasado el fin da 0
+  EOF, parcial legal al llegar al fin y,
+  escribiendo, a la capacidad declarada de 4096 con
+  -28 ENOSPC declarado si no cabe nada; hueco en
+  cero al escribir más allá del fin y longitud
+  extendida. Orden de validación declarado: fd malo
+  -9 EBADF manda primero; extremo cruzado y fd epoll
+  -9 como `read`/`write` ya existentes; consola y
+  tubería en su dirección, eventfd y timerfd -29
+  ESPIPE antes que el offset inválido, como
+  `pread64`; sello `F_SEAL_WRITE` frena `pwritev`
+  con -1 EPERM sin copiar, tras la cuenta 0 y antes
+  del puntero. Tiempos de acceso y modificación
+  actualizados como en M-592/M-593 solo cuando de
+  verdad se transfiere; cuenta 0, EOF y errores no
+  los mueven. La prueba es `init-preadv/preadv.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `PREADV.ELF` de 18360 bytes, clusters 5100 a 5117,
+  código 6435, datos 1600, entrada 9129; desde
+  anillo 3 verifica todo lo anterior y sale 115 por
+  `exit_group` con 135 llamadas y cs puerta
+  `0x0043`, con códigos de fallo distintos 408 a
+  417, y con PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/
+  AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/
+  INITPIE/GOPIE intactos saliendo 114/113/112/111/
+  110/109/108/107/106/105/104/103/102/101/100/99/
+  98/97/96/95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 145 marcadores derivados, 144
+  exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 992 ticks/s. Límites
+  honestos: sin `preadv2`/`pwritev2` todavía, solo
+  el memfd es buscable porque todavía no hay
+  namespace de archivos ni archivos de disco,
+  capacidad fija declarada de 4096 bytes, IOV_MAX
+  declarado de 64, sin `mmap` del memfd todavía; la
+  arena `mmap` sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m594-preadv-2026-12-25.log`.

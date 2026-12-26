@@ -2732,6 +2732,65 @@ aplique, prueba en hardware real declarada como tal.
    pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+6cg. ✅ M-594 preadv/pwritev estilo Linux (2026-12-25):
+   vigésima quinta pieza de la capa mínima Linux
+   para el runtime Go, tras pread/pwrite de M-593:
+   preadv (295) y pwritev (296) sobre el memfd,
+   combinando los vectores iovec de M-590 con el
+   offset explícito de M-593. Offset mayor o igual
+   que 0 sin mover la posición compartida,
+   verificada con lseek SEEK_CUR y dup; offset -1
+   usa la posición actual y la avanza como
+   readv/writev; offset menor que -1 -22 sin
+   efectos también con iovcnt 0 o suma 0. Iovec
+   validado entero antes de transferir como M-590
+   sin parcial ni efectos ante EFAULT, iovcnt 0 o
+   suma 0 devuelve 0 sin mirar punteros de
+   segmento, EOF 0 al o pasado el fin, parcial
+   legal al fin y a la capacidad declarada 4096
+   con -28 ENOSPC declarado si no cabe nada, hueco
+   en cero al escribir más allá del fin. Sello
+   F_SEAL_WRITE frena pwritev con -1 sin copiar
+   tras la cuenta 0 y antes del puntero, tiempos
+   de acceso/modificación como M-592/M-593 solo
+   con transferencia real. Consola/tubería en su
+   dirección, eventfd y timerfd -29 ESPIPE antes
+   que el offset inválido; extremo cruzado y fd
+   epoll -9 como read/write; fd malo -9 manda
+   primero. PREADV.ELF (init-preadv/preadv.c,
+   -pie, 18360 bytes, clusters 5100 a 5117,
+   código 6435, datos 1600, entrada 9129) verifica
+   todo eso en anillo 3, códigos de fallo 408 a
+   417 y sale 115 por exit_group, 135 llamadas,
+   cs puerta 0x0043; PREAD/STAT/MEMFD/VEC/TIMER/
+   SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+   AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   114/113/112/111/110/109/108/107/106/105/104/
+   103/102/101/100/99/98/97/96/95/94/93/92/91/
+   85/86/90. Marcador CHASEOS_RUST_LINUX_PREADV_OK,
+   versión 0x000C0053. Suite: 145 derivados, 144
+   exigibles, 1 exento ath9k, 992 ticks/s.
+   Límites: sin preadv2/pwritev2 todavía, solo el
+   memfd es buscable sin namespace de archivos ni
+   archivos de disco todavía, capacidad fija
+   declarada de 4096 bytes, IOV_MAX declarado de
+   64, sin mmap del memfd todavía; sin clone ni
+   hilos de verdad todavía; arena mmap acotada
+   tras la imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m594-preadv-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia

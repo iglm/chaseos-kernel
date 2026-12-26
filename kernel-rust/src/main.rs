@@ -2924,9 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0052 (etapa 12, revision 76:
-//     M-593 pread64/pwrite64 estilo Linux sobre el
-//     memfd sin mover su posicion, sobre M-592
+//   3 version: devuelve 0x000C0053 (etapa 12, revision 77:
+//     M-594 preadv/pwritev estilo Linux sobre el
+//     memfd combinando iovec y offset explicito,
+//     sobre M-593 pread64/pwrite64 estilo Linux sobre
+//     el memfd sin mover su posicion, sobre M-592
 //     fstat/newfstatat/statx estilo Linux sobre
 //     consola, tuberias, epoll, eventfd, timerfd y
 //     memfd, sobre M-591 memfd_create/lseek/ftruncate
@@ -3393,7 +3395,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0052;
+const SYSCALL_VERSION: u64 = 0x000C_0053;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9450,7 +9452,8 @@ unsafe fn linux_statx(
 //     actualiza el acceso y pwrite64 que transfiere de
 //     verdad actualiza modificacion y cambio, como
 //     read/write; cuenta 0, EOF y errores no los mueven.
-// Limites honestos: sin preadv/pwritev todavia, sin
+// Limites honestos: sin preadv2/pwritev2 todavia
+// (llegan con M-594 las formas por vectores), sin
 // archivos de disco ni namespace de archivos todavia
 // (solo el memfd es buscable), capacidad fija declarada
 // de 4096 bytes, sin mmap del memfd todavia; el runtime
@@ -9585,6 +9588,256 @@ unsafe fn linux_pwrite64(
     }
     // La posicion compartida no se mueve; modificacion
     // y cambio si, como write de M-592.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_MODIF_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    PROC_MEMFD_CAMBIO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    n
+}
+
+
+// ---------------- preadv/pwritev estilo Linux (M-594) ----------------
+// Vigesima quinta pieza de la capa minima que el runtime
+// Go espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574, los
+// descriptores de M-575, las tuberias de M-576, el
+// epoll de M-578, el eventfd de M-581, el poll/ppoll
+// de M-583, el select/pselect6 de M-586, el timerfd
+// de M-588, el iovec de M-590, el memfd de M-591, los
+// metadatos de M-592 y pread/pwrite de M-593: preadv
+// (295) y pwritev (296), los vectores iovec de M-590
+// con el offset explicito de M-593 sobre el memfd.
+// Semantica declarada, sin fingir, consistente con
+// readv/writev y pread64/pwrite64 ya existentes:
+//   offset mayor o igual que 0 lee/escribe en ese
+//     offset sin mover la posicion compartida,
+//     verificado con lseek SEEK_CUR y con dup; offset
+//     -1 usa la posicion actual y la avanza como
+//     readv/writev; offset menor que -1 da -22 EINVAL
+//     sin efectos, tambien con iovcnt 0 o suma 0.
+//   fd malo -9 EBADF manda primero; extremo cruzado y
+//     fd epoll -9 como read/write; consola y tuberia
+//     en su direccion, eventfd y timerfd -29 ESPIPE
+//     antes que el offset invalido, como pread64.
+//   el arreglo iovec entero se valida antes de
+//     transferir como en M-590 (iovcnt negativo o
+//     mayor que el IOV_MAX declarado de 64 -22,
+//     arreglo malo -14, suma con desbordamiento o
+//     mayor que SSIZE_MAX -22) y solo se mira de cada
+//     segmento la parte que de verdad se transfiere:
+//     segmento malo dentro -14 EFAULT sin parcial ni
+//     efectos en contenido, longitud, posicion ni
+//     tiempos, y mas alla de lo transferido no
+//     estorba; segmentos de longitud 0 se saltan
+//     tambien con base nula. iovcnt 0 o suma 0
+//     devuelve 0 sin mirar punteros de segmento.
+//   EOF 0 al o pasado el fin, parcial legal al fin
+//     y, escribiendo, a la capacidad declarada de
+//     4096, con -28 ENOSPC declarado si no cabe nada
+//     como pwrite64; hueco en cero al escribir mas
+//     alla del fin; sello F_SEAL_WRITE/FUTURE_WRITE
+//     frena pwritev con -1 EPERM tras la cuenta 0 y
+//     antes del puntero, como pwrite64.
+//   tiempos de M-592/M-593: transferencia real mueve
+//     el acceso (lectura) o modificacion y cambio
+//     (escritura); cuenta 0, EOF y errores no.
+// Limites honestos: sin preadv2/pwritev2 todavia, sin
+// archivos de disco ni namespace de archivos todavia
+// (solo el memfd es buscable), capacidad fija declarada
+// de 4096 bytes, IOV_MAX declarado de 64, sin mmap del
+// memfd todavia; el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor; sin WiFi
+// real todavia.
+unsafe fn linux_preadv(
+    fd: u64,
+    iov: u64,
+    cuenta: u64,
+    desplazamiento: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let instancia = match fd_desc_memfd(descripcion) {
+        Some(v) => v,
+        None => {
+            // Como pread64: epoll y extremo de solo
+            // escritura -EBADF; el resto no buscable
+            // -ESPIPE, antes que el offset invalido.
+            if fd_desc_epoll(descripcion).is_some()
+                || fd_desc_escritura(descripcion)
+            {
+                return (-9i64) as u64; // -EBADF: cruzado
+            }
+            return (-29i64) as u64; // -ESPIPE
+        }
+    };
+    if (desplazamiento as i64) < -1 {
+        return (-22i64) as u64; // -EINVAL: offset menor que -1
+    }
+    let mut bases = [0u64; IOV_MAX_DECLARADO];
+    let mut longitudes = [0u64; IOV_MAX_DECLARADO];
+    let total = match iovec_leer(iov, cuenta, &mut bases, &mut longitudes)
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let cuenta = cuenta as usize;
+    if total == 0 {
+        return 0; // sin mirar segmentos, como readv
+    }
+    // Offset -1: posicion actual y se avanza, como
+    // readv; offset explicito no la mueve, como pread64.
+    let usar_posicion = desplazamiento == u64::MAX;
+    let pos = if usar_posicion {
+        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
+    } else {
+        desplazamiento
+    };
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    if pos >= len {
+        return 0; // EOF al o pasado el fin, como Linux
+    }
+    let n = total.min(len - pos);
+    if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    let mut hecho: u64 = 0;
+    for i in 0..cuenta {
+        if hecho >= n {
+            break;
+        }
+        let trozo = longitudes[i].min(n - hecho);
+        for j in 0..trozo {
+            let byte = PROC_MEMFD_DATA[slot][instancia]
+                [(pos + hecho + j) as usize]
+                .load(Ordering::Relaxed);
+            ptr::write_volatile((bases[i] + j) as *mut u8, byte);
+        }
+        hecho += trozo;
+    }
+    if usar_posicion {
+        PROC_MEMFD_POS[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
+    // Transferencia real: el acceso se mueve, como
+    // read y pread64 de M-592/M-593.
+    let ahora = linux_reloj_real_segundos();
+    PROC_MEMFD_ACCESO_SEC[slot][instancia]
+        .store(ahora, Ordering::Relaxed);
+    n
+}
+
+unsafe fn linux_pwritev(
+    fd: u64,
+    iov: u64,
+    cuenta: u64,
+    desplazamiento: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let instancia = match fd_desc_memfd(descripcion) {
+        Some(v) => v,
+        None => {
+            // Como pwrite64: epoll y extremo de solo
+            // lectura -EBADF; el resto no buscable
+            // -ESPIPE, antes que el offset invalido.
+            if fd_desc_epoll(descripcion).is_some()
+                || fd_desc_lectura(descripcion)
+            {
+                return (-9i64) as u64; // -EBADF: cruzado
+            }
+            return (-29i64) as u64; // -ESPIPE
+        }
+    };
+    if (desplazamiento as i64) < -1 {
+        return (-22i64) as u64; // -EINVAL: offset menor que -1
+    }
+    let mut bases = [0u64; IOV_MAX_DECLARADO];
+    let mut longitudes = [0u64; IOV_MAX_DECLARADO];
+    let total = match iovec_leer(iov, cuenta, &mut bases, &mut longitudes)
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let cuenta = cuenta as usize;
+    if total == 0 {
+        return 0; // sin mirar segmentos ni sello, como writev
+    }
+    let sellos = PROC_MEMFD_SELLOS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if sellos & 0x18 != 0 {
+        // F_SEAL_WRITE/FUTURE_WRITE: -EPERM sin copiar,
+        // tras la cuenta 0 y antes del puntero.
+        return (-1i64) as u64;
+    }
+    // Offset -1: posicion actual y se avanza, como
+    // writev; offset explicito no la mueve, como pwrite64.
+    let usar_posicion = desplazamiento == u64::MAX;
+    let pos = if usar_posicion {
+        PROC_MEMFD_POS[slot][instancia].load(Ordering::Relaxed)
+    } else {
+        desplazamiento
+    };
+    if pos >= MEMFD_CAP as u64 {
+        return (-28i64) as u64; // -ENOSPC declarado
+    }
+    let n = total.min(MEMFD_CAP as u64 - pos);
+    if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+        return (-14i64) as u64; // -EFAULT: sin parcial
+    }
+    let len = PROC_MEMFD_LEN[slot][instancia].load(Ordering::Relaxed);
+    if pos > len {
+        // Hueco entre el fin y el offset: en cero.
+        for i in len..pos {
+            PROC_MEMFD_DATA[slot][instancia][i as usize]
+                .store(0, Ordering::Relaxed);
+        }
+    }
+    let mut hecho: u64 = 0;
+    for i in 0..cuenta {
+        if hecho >= n {
+            break;
+        }
+        let trozo = longitudes[i].min(n - hecho);
+        for j in 0..trozo {
+            let byte =
+                ptr::read_volatile((bases[i] + j) as *const u8);
+            PROC_MEMFD_DATA[slot][instancia]
+                [(pos + hecho + j) as usize]
+                .store(byte, Ordering::Relaxed);
+        }
+        hecho += trozo;
+    }
+    if pos + n > len {
+        PROC_MEMFD_LEN[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
+    if usar_posicion {
+        PROC_MEMFD_POS[slot][instancia]
+            .store(pos + n, Ordering::Relaxed);
+    }
+    // Transferencia real: modificacion y cambio se
+    // mueven, como write y pwrite64 de M-592/M-593.
     let ahora = linux_reloj_real_segundos();
     PROC_MEMFD_MODIF_SEC[slot][instancia]
         .store(ahora, Ordering::Relaxed);
@@ -9955,8 +10208,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 76,
-//     0x000C0052), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 77,
+//     0x000C0053), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -9988,8 +10241,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.76",
-        b"#76 ChaseOS ABI 0x000C0052",
+        b"12.77",
+        b"#77 ChaseOS ABI 0x000C0053",
         b"x86_64",
         b"(none)",
     ];
@@ -10747,6 +11000,20 @@ extern "C" fn chase_linux_syscall_handler(
             // escribe el memfd en el offset sin mover
             // su posicion, sellos mediante (M-593).
             linux_pwrite64(arg1, arg2, arg3, arg4)
+        },
+        295 => unsafe {
+            // preadv(fd, iov, iovcnt, offset): vectores
+            // iovec en el offset sin mover la posicion,
+            // offset -1 usa la posicion y la avanza
+            // (M-594).
+            linux_preadv(arg1, arg2, arg3, arg4)
+        },
+        296 => unsafe {
+            // pwritev(fd, iov, iovcnt, offset): vectores
+            // iovec en el offset sin mover la posicion,
+            // offset -1 usa la posicion y la avanza,
+            // sellos mediante (M-594).
+            linux_pwritev(arg1, arg2, arg3, arg4)
         },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
@@ -12060,7 +12327,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0052",
+    "cmp rax, 0x000c0053",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -21591,6 +21858,16 @@ unsafe fn report_loader() {
     // -ESPIPE/-EBADF en el resto, y sale 114 por
     // exit_group.
     let pread_elf = loader_run(b"PREAD.ELF");
+    // M-594: PREADV.ELF (init-preadv/preadv.c, -pie)
+    // verifica preadv/pwritev desde anillo 3 sobre el
+    // memfd combinando vectores iovec y offset
+    // explicito, offset -1 avanzando la posicion,
+    // offset menor que -1, vectores validados enteros
+    // sin parcial, EOF, parciales, hueco en cero,
+    // capacidad declarada, cuenta 0, sello de
+    // escritura, tiempos y -ESPIPE/-EBADF en el resto,
+    // y sale 115 por exit_group.
+    let preadv_elf = loader_run(b"PREADV.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -21939,10 +22216,21 @@ unsafe fn report_loader() {
     // mover su posicion) y el nucleo sigue vivo en
     // la version nueva.
     if pread_elf == Ok(114) && alive_version == SYSCALL_VERSION {
-        print("cargador: pread Linux pread64/pwrite64 verificados, offset explicito sobre memfd sin mover la posicion y sin preadv/pwritev todavia\n");
+        print("cargador: pread Linux pread64/pwrite64 verificados, offset explicito sobre memfd sin mover la posicion y sin preadv2/pwritev2 todavia\n");
         serial_write("CHASEOS_RUST_LINUX_PREAD_OK\n");
     } else {
         print("cargador: la verificacion pread Linux no paso, sin OK\n");
+    }
+    // M-594: el marcador preadv solo sale si
+    // PREADV.ELF salio 115 (preadv/pwritev
+    // verificados en anillo 3 sobre el memfd con
+    // vectores y offset) y el nucleo sigue vivo en la
+    // version nueva.
+    if preadv_elf == Ok(115) && alive_version == SYSCALL_VERSION {
+        print("cargador: preadv Linux preadv/pwritev verificados, vectores iovec con offset explicito sobre memfd y sin preadv2/pwritev2 todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_PREADV_OK\n");
+    } else {
+        print("cargador: la verificacion preadv Linux no paso, sin OK\n");
     }
 }
 
