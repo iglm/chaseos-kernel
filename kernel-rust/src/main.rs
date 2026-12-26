@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C006E (etapa 12, revision 98:
+//   3 version: devuelve 0x000C006F (etapa 12, revision 99:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_006E;
+const SYSCALL_VERSION: u64 = 0x000C_006F;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -7632,6 +7632,39 @@ unsafe fn linux_getresid(real: u64, efectivo: u64, guardado: u64) -> u64 {
         ptr::write_volatile(destino as *mut u32, 0);
     }
     0
+}
+
+// ---------------- tiempo Linux (M-635) ----------------
+// time (201): segundos desde 1970 del mismo RTC
+// que alimenta REALTIME y gettimeofday,
+// resolucion declarada de 1 s. Ajuste declarado:
+// gettid (186) ya existia desde M-562 (tid = pid
+// sin hilos) y probado en RELOJ/HILOS. Medido con
+// syscall cruda en el Linux real: devuelve los
+// segundos y escribe el mismo valor si el puntero
+// no es nulo; nulo vale; malo -14 EFAULT; extra
+// ignorados; desalineado vale. Diferencia
+// declarada: sin RTC que verifique -5 EIO, nunca
+// fecha inventada. Sin hilos todavia, clone
+// pendiente; sin WiFi real todavia.
+unsafe fn linux_time(destino: u64) -> u64 {
+    if destino != 0 && !user_buffer_ok(destino, 8) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let sec = match rtc_now() {
+        Some((anio, mes, dia, hora, min, seg)) => {
+            dias_desde_civil(anio as i64, mes as i64, dia as i64)
+                * 86_400
+                + hora as i64 * 3600
+                + min as i64 * 60
+                + seg as i64
+        }
+        None => return (-5i64) as u64, // -EIO: RTC no verifica
+    };
+    if destino != 0 {
+        ptr::write_volatile(destino as *mut i64, sec);
+    }
+    sec as u64
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -12665,7 +12698,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 98, 0x000C006E), machine
+//     (etapa 12, revision 99, 0x000C006F), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12728,8 +12761,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.98"),
-        (3, b"#98 ChaseOS ABI 0x000C006E"),
+        (2, b"12.99"),
+        (3, b"#99 ChaseOS ABI 0x000C006F"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13908,6 +13941,11 @@ extern "C" fn chase_linux_syscall_handler(
             // 0,0,0 declarado sin usuarios, escribe
             // en orden y malo -EFAULT (M-634).
             linux_getresid(arg1, arg2, arg3)
+        },
+        201 => unsafe {
+            // time(destino): segundos RTC 1 s,
+            // nulo vale, malo -EFAULT (M-635).
+            linux_time(arg1)
         },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
@@ -15115,7 +15153,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c006e",
+    "cmp rax, 0x000c006f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24842,6 +24880,14 @@ unsafe fn report_loader() {
     // orden como el Linux real, alias y extra
     // ignorados, y sale 136 por exit_group.
     let resid_elf = loader_run(b"RESID.ELF");
+    // M-635: TIEMPO.ELF
+    // (init-tiempo/tiempo.c, -pie) verifica
+    // time desde anillo 3: segundos RTC
+    // coherentes con REALTIME, nulo vale, malo
+    // -14 EFAULT, extra ignorados y
+    // desalineado vale como el Linux real, y
+    // sale 137 por exit_group.
+    let tiempo_elf = loader_run(b"TIEMPO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -25419,6 +25465,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETRESUID_OK\n");
     } else {
         print("cargador: la verificacion identidad guardada Linux no paso, sin OK\n");
+    }
+    // M-635: el marcador tiempo solo sale si
+    // TIEMPO.ELF salio 137 (time verificado en
+    // anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if tiempo_elf == Ok(137) && alive_version == SYSCALL_VERSION {
+        print("cargador: tiempo Linux verificado, segundos RTC resolucion 1 s sin fecha inventada\n");
+        serial_write("CHASEOS_RUST_LINUX_TIME_OK\n");
+    } else {
+        print("cargador: la verificacion tiempo Linux no paso, sin OK\n");
     }
 }
 

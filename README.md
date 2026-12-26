@@ -5557,3 +5557,57 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m634-identidad-guardada-2026-12-26.log`.
+
+- **tiempo estilo Linux**
+  (M-635, marcador `CHASEOS_RUST_LINUX_TIME_OK`,
+  versión de la ventanilla `0x000C006F`):
+  cuadragésima séptima pieza de la capa mínima de
+  llamadas Linux, tras identidad guardada de
+  M-634. Ajuste declarado: la corrida buscaba
+  `gettid` (186), pero ya existía desde M-562 en
+  el despachador (`39|186`, tid = pid sin hilos
+  todavía) y probado en RELOJ/HILOS, así que la
+  pieza real siguiente es `time` (201): segundos
+  desde 1970 del mismo RTC que alimenta REALTIME
+  y `gettimeofday`, con resolución declarada de
+  1 s. Medido con syscall cruda en el Linux real
+  de desarrollo: devuelve los segundos y escribe
+  el mismo valor si el puntero no es nulo; nulo
+  vale y solo devuelve; puntero malo da -14
+  EFAULT; argumentos extra se ignoran; destino
+  desalineado vale. Diferencia declarada: sin
+  RTC que verifique devuelve -5 EIO, nunca una
+  fecha inventada. La prueba es
+  `init-tiempo/tiempo.c` compilado en cada
+  corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `TIEMPO.ELF` de 14008
+  bytes, clusters 7300 a 7313, código 1718,
+  datos 264, entrada 4636; desde anillo 3
+  verifica coherencia con REALTIME, nulo, malos
+  -14, extra ignorados y desalineado como el
+  Linux real, y sale 137 por `exit_group` con
+  10 llamadas y cs puerta `0x0043`, con códigos
+  de fallo distintos 600 a 606, y con RESID/
+  GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+  SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+  MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 136/135/134/133/132/131/130/129/128/
+  127/126/125/124/123/122/121/120/119/118/117/
+  116/115/114/113/112/111/110/109/108/107/106/
+  105/104/103/102/101/100/99/98/97/96/95/94/93/
+  92/91/85/86/90 en la misma corrida. Suite:
+  167 marcadores derivados, 166 exigibles en
+  QEMU y 1 exento ath9k de hardware real,
+  segunda medición 973 ticks/s. Límites
+  honestos: resolución gruesa de 1 s, sin hilos
+  todavía (tid = pid, `clone` pendiente), la
+  arena sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena
+  mayor; sin WiFi real todavía (ChaseOS Debian
+  sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m635-tiempo-2026-12-26.log`.
