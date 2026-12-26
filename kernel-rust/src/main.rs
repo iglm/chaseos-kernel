@@ -2924,7 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004D (etapa 12, revision 71:
+//   3 version: devuelve 0x000C004E (etapa 12, revision 72:
+//     M-588 timerfd estilo Linux sobre descriptores,
+//     tuberias, epoll, eventfd, poll y select, sobre
 //     M-586 select/pselect6 estilo Linux sobre
 //     descriptores, tuberias, epoll, eventfd y poll,
 //     sobre M-583 poll/ppoll estilo Linux sobre
@@ -3381,7 +3383,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004D;
+const SYSCALL_VERSION: u64 = 0x000C_004E;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3609,8 +3611,8 @@ static PROC_ALTSTACK_SIZE: [AtomicU64; PROC_SLOTS] =
 const FD_SLOTS: usize = 16;
 static PROC_FD: [[AtomicU64; FD_SLOTS]; PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; FD_SLOTS] }; PROC_SLOTS];
-static PROC_FD_NONBLOCK: [[AtomicU64; 32]; PROC_SLOTS] =
-    [const { [const { AtomicU64::new(0) }; 32] }; PROC_SLOTS];
+static PROC_FD_NONBLOCK: [[AtomicU64; 36]; PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; 36] }; PROC_SLOTS];
 const PIPE_SLOTS: usize = 4;
 const PIPE_CAP: usize = 4096;
 static PROC_PIPE_HEAD: [[AtomicU64; PIPE_SLOTS]; PROC_SLOTS] =
@@ -3660,6 +3662,38 @@ static PROC_EVENTFD_COUNT: [[AtomicU64; EVENTFD_SLOTS];
 static PROC_EVENTFD_SEMAPHORE: [[AtomicU64; EVENTFD_SLOTS];
     PROC_SLOTS] =
     [const { [const { AtomicU64::new(0) }; EVENTFD_SLOTS] };
+        PROC_SLOTS];
+// Instancias timerfd por proceso (M-588): 4 instancias
+// como descripciones nuevas 32+i en la tabla de M-575,
+// tras las eventfd 28..31, duplicables y cerrables
+// como cualquier fd; cerrar el ultimo descriptor libera
+// la instancia y una nueva nace desarmada. Cada una
+// guarda su reloj (0 CLOCK_REALTIME del RTC, 1
+// CLOCK_MONOTONIC de ticks APIC), si esta armada, el
+// vencimiento y el intervalo en milisegundos de su
+// reloj (resolucion declarada de 1 ms en el
+// monotonico y de 1 s en el real) y las expiraciones
+// pendientes de leer. Cada proceso nace sin instancias.
+const TIMERFD_SLOTS: usize = 4;
+static PROC_TIMERFD_RELOJ: [[AtomicU64; TIMERFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_TIMERFD_ARMADO: [[AtomicU64; TIMERFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_TIMERFD_VENCE_MS: [[AtomicU64; TIMERFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_TIMERFD_INTERVALO_MS: [[AtomicU64; TIMERFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
+        PROC_SLOTS];
+static PROC_TIMERFD_PENDIENTES: [[AtomicU64; TIMERFD_SLOTS];
+    PROC_SLOTS] =
+    [const { [const { AtomicU64::new(0) }; TIMERFD_SLOTS] };
         PROC_SLOTS];
 
 // Valores honestos de nacimiento de cada limite (M-572):
@@ -4025,7 +4059,7 @@ fn proc_register_state(state: u64) -> u64 {
             Ordering::Relaxed,
         );
     }
-    for descripcion in 0..32 {
+    for descripcion in 0..36 {
         PROC_FD_NONBLOCK[slot][descripcion]
             .store(0, Ordering::Relaxed);
     }
@@ -4053,6 +4087,20 @@ fn proc_register_state(state: u64) -> u64 {
         PROC_EVENTFD_COUNT[slot][instancia]
             .store(0, Ordering::Relaxed);
         PROC_EVENTFD_SEMAPHORE[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
+    // M-588: proceso nuevo nace sin instancias timerfd;
+    // nada se hereda del hueco reciclado.
+    for instancia in 0..TIMERFD_SLOTS {
+        PROC_TIMERFD_RELOJ[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_ARMADO[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_VENCE_MS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_PENDIENTES[slot][instancia]
             .store(0, Ordering::Relaxed);
     }
     unsafe { wrmsr(0xC000_0100, 0) };
@@ -6175,8 +6223,9 @@ fn linux_fcntl(fd: u64, comando: u64, arg: u64) -> u64 {
             // F_GETFL: modo honesto + O_NONBLOCK compartido.
             let acceso = if fd_desc_epoll(descripcion).is_some()
                 || fd_desc_eventfd(descripcion).is_some()
+                || fd_desc_timerfd(descripcion).is_some()
             {
-                2 // O_RDWR: fd epoll/eventfd, como Linux
+                2 // O_RDWR: fd epoll/eventfd/timerfd, como Linux
             } else if fd_desc_lectura(descripcion) {
                 0
             } else {
@@ -6427,6 +6476,11 @@ unsafe fn linux_read(fd: u64, bufer: u64, cuenta: u64) -> u64 {
     if let Some(instancia) = fd_desc_eventfd(descripcion) {
         return linux_read_eventfd(slot, instancia, bufer, cuenta);
     }
+    // M-588: un fd timerfd se lee con su semantica de
+    // expiraciones de 64 bits, no como tuberia.
+    if let Some(instancia) = fd_desc_timerfd(descripcion) {
+        return linux_read_timerfd(slot, instancia, bufer, cuenta);
+    }
     if !fd_desc_lectura(descripcion) {
         return (-9i64) as u64; // -EBADF: extremo de escritura
     }
@@ -6658,6 +6712,20 @@ fn epoll_limpiar_si_ultimo(slot: usize, descripcion: u64) {
         PROC_EVENTFD_SEMAPHORE[slot][instancia]
             .store(0, Ordering::Relaxed);
     }
+    // M-588: si era una instancia timerfd, esta se
+    // libera desarmada y una nueva nacera desarmada.
+    if let Some(instancia) = fd_desc_timerfd(descripcion) {
+        PROC_TIMERFD_RELOJ[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_ARMADO[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_VENCE_MS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_PENDIENTES[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
 }
 
 fn linux_epoll_create1(banderas: u64) -> u64 {
@@ -6871,6 +6939,19 @@ fn epoll_listos(slot: usize, descripcion: u64) -> u32 {
             listos |= OUT;
         }
         return listos;
+    }
+    if let Some(instancia) = fd_desc_timerfd(descripcion) {
+        // M-588: EPOLLIN si hay expiraciones pendientes
+        // de leer, evaluadas contra su reloj al mirar;
+        // nunca EPOLLOUT, como Linux.
+        timerfd_actualizar(slot, instancia);
+        if PROC_TIMERFD_PENDIENTES[slot][instancia]
+            .load(Ordering::Relaxed)
+            > 0
+        {
+            return IN;
+        }
+        return 0;
     }
     0
 }
@@ -7512,6 +7593,442 @@ unsafe fn linux_select(
     total
 }
 
+// ---------------- timerfd estilo Linux (M-588) ----------------
+// Vigesima pieza de la capa minima que el runtime Go
+// espera, tras la pila de M-548, la entrada syscall de
+// M-549, el TLS de M-552, el mmap de M-555, el futex de
+// M-557, las llamadas chicas de M-562, getrandom de
+// M-567, la preparacion de hilos de M-568, la identidad
+// de M-570, la afinidad de M-571, los limites de M-572,
+// las senales de M-573, madvise de M-574, los
+// descriptores de M-575, las tuberias de M-576, el
+// epoll de M-578, el eventfd de M-581, el poll/ppoll
+// de M-583 y el select/pselect6 de M-586:
+// timerfd_create (283), timerfd_settime (286) y
+// timerfd_gettime (287), el temporizador como
+// descriptor que programas de eventos usan para no
+// girar. Cuatro instancias por proceso como
+// descripciones nuevas 32+i en la tabla de 16 fds de
+// M-575, tras las eventfd 28..31, duplicables y
+// cerrables como cualquier fd (un dup comparte reloj,
+// armado y pendientes; cerrar el ultimo descriptor
+// libera la instancia, quita su vigilancia epoll como
+// el resto y una nueva nace desarmada). Cada proceso
+// nace sin instancias en proc_register_state.
+// Relojes declarados, sin fingir: CLOCK_MONOTONIC (1)
+// de los ticks APIC a 1000 Hz con resolucion de 1 ms
+// (los plazos se guardan en milisegundos redondeando
+// hacia arriba el sub-milisegundo, y gettime devuelve
+// multiplos de 1 ms); CLOCK_REALTIME (0) del RTC CMOS
+// convertido a segundos desde 1970 con resolucion de
+// 1 s declarada, asi que un plazo relativo real puede
+// vencer hasta casi 1 s tarde y nunca antes de tiempo,
+// y si el RTC no verifica las operaciones que
+// necesitan la hora dan -5 EIO sin efectos, nunca una
+// fecha inventada, como clock_gettime de M-562. Sin
+// temporizador APIC el monotonico da -38 declarado en
+// vez de un plazo congelado. Otro reloj -22 EINVAL,
+// como Linux solo ofrece esos dos a timerfd.
+// Semantica de Linux declarada, sin fingir:
+//   timerfd_create acepta solo TFD_CLOEXEC (02000000)
+//     y TFD_NONBLOCK (04000); otra bandera o reloj
+//     desconocido -22 EINVAL sin crear nada; tabla de
+//     fds llena o sin instancia libre -24 EMFILE sin
+//     crear nada; FD_CLOEXEC y O_NONBLOCK segun la
+//     bandera, dup limpia el primero y comparte el
+//     segundo por descripcion, como el resto.
+//   timerfd_settime(fd, banderas, nuevo, viejo) con
+//     itimerspec {intervalo, valor} de dos timespec de
+//     16 bytes: solo TFD_TIMER_ABSTIME (1) como bandera
+//     u otra -22; fd invalido -9 EBADF y fd que no es
+//     timerfd -22 EINVAL, como Linux; puntero nuevo
+//     malo o viejo no nulo malo -14 EFAULT y rangos
+//     sec >= 0 con 0 <= nsec < 1e9 o -22, todo validado
+//     antes de tocar nada, sin efectos parciales. El
+//     ajuste anterior sale en viejo si viene: valor =
+//     tiempo restante hasta el vencimiento (0 si estaba
+//     desarmado o ya vencido) e intervalo anterior.
+//     Valor cero desarma, tambien con ABSTIME, como
+//     Linux; valor no cero arma relativo desde ahora o
+//     absoluto en el reloj elegido con ABSTIME, y un
+//     absoluto ya pasado vence de inmediato. Intervalo
+//     no cero repite cada intervalo desde el primer
+//     vencimiento. Al rearmar o desarmar las
+//     expiraciones pendientes se ponen a 0, como Linux
+//     cuenta desde la ultima modificacion.
+//   timerfd_gettime(fd, actual): fd invalido -9, no
+//     timerfd -22, puntero malo o nulo -14 sin escribir;
+//     devuelve el tiempo restante hasta el proximo
+//     vencimiento (0 si desarmado o vencido sin leer) y
+//     el intervalo, en milisegundos exactos del reloj.
+//   read con bufer menor de 8 bytes -22 EINVAL; sin
+//     expiraciones devuelve -11 EAGAIN declarado sin
+//     bloqueo real todavia, igual que tuberias, epoll
+//     y eventfd, porque corre un solo programa y nadie
+//     haria vencer el plazo mientras espera dormido
+//     sin temporizador de espera todavia; con
+//     expiraciones devuelve 8 bytes con el conteo desde
+//     la ultima lectura o modificacion (en periodico,
+//     todas las vencidas acumuladas) y lo pone a 0.
+//     Puntero malo -14 EFAULT sin consumir el conteo,
+//     validado antes de tocarlo. Las expiraciones se
+//     evaluan contra el reloj al leer, al vigilar y al
+//     consultar, no con una interrupcion propia
+//     todavia, declarado: el conteo es exacto al mirar.
+//   Un fd timerfd se puede vigilar con epoll de M-578,
+//     poll de M-583 y select de M-586: listo para leer
+//     (EPOLLIN/POLLIN) solo con expiraciones pendientes,
+//     nunca para escribir. Cerrar el ultimo descriptor
+//     quita la vigilancia como el resto y un dup la
+//     mantiene.
+//   write da -22 EINVAL declarado (no hay operacion de
+//     escritura, como Linux), fcntl F_GETFL dice O_RDWR
+//     mas O_NONBLOCK si nacio asi o se fijo, compartido
+//     por descripcion, F_GETFD/F_SETFD como el resto,
+//     ioctl -25 ENOTTY honesto y F_GETPIPE_SZ -22. La
+//     instancia sigue funcionando tras los errores.
+// Limites honestos: sin bloqueo real en read (-11
+// declarado), resolucion de 1 ms en el monotonico y de
+// 1 s en el real declaradas, capacidad fija declarada
+// de 4 instancias por proceso, sin archivos ni sockets
+// todavia y el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor; sin WiFi
+// real todavia.
+fn fd_desc_timerfd(descripcion: u64) -> Option<usize> {
+    if (32..32 + TIMERFD_SLOTS as u64).contains(&descripcion) {
+        Some((descripcion - 32) as usize)
+    } else {
+        None
+    }
+}
+
+// Ahora en milisegundos del reloj elegido, o el error
+// declarado si ese reloj no esta disponible: -38 sin
+// temporizador APIC para el monotonico y -5 si el RTC
+// no verifica para el real, como clock_gettime.
+fn timerfd_ahora_ms(reloj: u64) -> Result<u64, u64> {
+    if reloj == 1 {
+        if !APIC_OK.load(Ordering::Relaxed) {
+            return Err((-38i64) as u64); // sin temporizador
+        }
+        Ok(APIC_TICKS.load(Ordering::Relaxed))
+    } else {
+        match unsafe { rtc_now() } {
+            Some((anio, mes, dia, hora, min, seg)) => {
+                let dias = dias_desde_civil(
+                    anio as i64, mes as i64, dia as i64,
+                );
+                let sec = dias * 86_400 + hora as i64 * 3600
+                    + min as i64 * 60 + seg as i64;
+                Ok((sec as u64).saturating_mul(1000))
+            }
+            None => Err((-5i64) as u64), // -EIO: RTC no verifica
+        }
+    }
+}
+
+// Evalua vencimientos contra el reloj al mirar: suma
+// las expiraciones vencidas a las pendientes y, en
+// periodico, adelanta el vencimiento al proximo
+// futuro; en un solo disparo queda desarmado con el
+// conteo pendiente de leer. Si el reloj no esta
+// disponible no se toca nada.
+fn timerfd_actualizar(slot: usize, instancia: usize) {
+    if PROC_TIMERFD_ARMADO[slot][instancia]
+        .load(Ordering::Relaxed)
+        == 0
+    {
+        return;
+    }
+    let reloj =
+        PROC_TIMERFD_RELOJ[slot][instancia].load(Ordering::Relaxed);
+    let ahora = match timerfd_ahora_ms(reloj) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let vence =
+        PROC_TIMERFD_VENCE_MS[slot][instancia].load(Ordering::Relaxed);
+    if ahora < vence {
+        return;
+    }
+    let intervalo = PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+        .load(Ordering::Relaxed);
+    let nuevas = if intervalo > 0 {
+        1 + (ahora - vence) / intervalo
+    } else {
+        1
+    };
+    let pendientes = PROC_TIMERFD_PENDIENTES[slot][instancia]
+        .load(Ordering::Relaxed);
+    PROC_TIMERFD_PENDIENTES[slot][instancia].store(
+        pendientes.saturating_add(nuevas),
+        Ordering::Relaxed,
+    );
+    if intervalo > 0 {
+        PROC_TIMERFD_VENCE_MS[slot][instancia].store(
+            vence.saturating_add(nuevas.saturating_mul(intervalo)),
+            Ordering::Relaxed,
+        );
+    } else {
+        PROC_TIMERFD_ARMADO[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    }
+}
+
+fn linux_timerfd_create(reloj: u64, banderas: u64) -> u64 {
+    // Solo CLOCK_REALTIME (0) y CLOCK_MONOTONIC (1),
+    // como Linux ofrece a timerfd.
+    if reloj > 1 {
+        return (-22i64) as u64; // -EINVAL: reloj no ofrecido
+    }
+    // Solo TFD_NONBLOCK (04000 = O_NONBLOCK) y
+    // TFD_CLOEXEC (02000000 = O_CLOEXEC).
+    if banderas & !(0x800 | 0x8_0000) != 0 {
+        return (-22i64) as u64; // -EINVAL: sin crear nada
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-24i64) as u64; // -EMFILE: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // Instancia libre: ningun descriptor de su
+    // descripcion; nace desarmada y sin pendientes.
+    let mut elegida = None;
+    for instancia in 0..TIMERFD_SLOTS {
+        if fd_descripcion_refs(slot, 32 + instancia as u64) == 0 {
+            elegida = Some(instancia);
+            break;
+        }
+    }
+    let instancia = match elegida {
+        Some(v) => v,
+        None => return (-24i64) as u64, // -EMFILE declarado
+    };
+    let descripcion = 32 + instancia as u64;
+    let fd = fd_asignar(slot, 0, descripcion, banderas & 0x8_0000 != 0);
+    if fd == (-24i64) as u64 {
+        return fd; // -EMFILE: tabla llena, sin crear nada
+    }
+    PROC_TIMERFD_RELOJ[slot][instancia]
+        .store(reloj, Ordering::Relaxed);
+    PROC_TIMERFD_ARMADO[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    PROC_TIMERFD_VENCE_MS[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    PROC_TIMERFD_PENDIENTES[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    PROC_FD_NONBLOCK[slot][(descripcion - 1) as usize].store(
+        if banderas & 0x800 != 0 { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
+    fd
+}
+
+// Lee un timespec de 16 bytes ya validado en rango de
+// usuario y devuelve sus milisegundos redondeando el
+// sub-milisegundo hacia arriba (resolucion declarada
+// de 1 ms), o None si el rango es imposible.
+unsafe fn timerfd_timespec_ms(destino: u64) -> Option<u64> {
+    let sec = ptr::read_volatile(destino as *const i64);
+    let nsec = ptr::read_volatile((destino + 8) as *const i64);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return None;
+    }
+    Some(
+        (sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((nsec as u64).div_ceil(1_000_000)),
+    )
+}
+
+// Escribe un timespec de 16 bytes desde milisegundos
+// exactos del reloj guardado.
+unsafe fn timerfd_escribir_timespec(destino: u64, ms: u64) {
+    ptr::write_volatile(destino as *mut i64, (ms / 1000) as i64);
+    ptr::write_volatile(
+        (destino + 8) as *mut i64,
+        ((ms % 1000) * 1_000_000) as i64,
+    );
+}
+
+// Ajuste vigente tras evaluar vencimientos: tiempo
+// restante hasta el proximo vencimiento e intervalo,
+// en milisegundos.
+fn timerfd_ajuste_ms(slot: usize, instancia: usize) -> (u64, u64) {
+    timerfd_actualizar(slot, instancia);
+    let intervalo = PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+        .load(Ordering::Relaxed);
+    if PROC_TIMERFD_ARMADO[slot][instancia].load(Ordering::Relaxed)
+        == 0
+    {
+        return (0, intervalo);
+    }
+    let reloj =
+        PROC_TIMERFD_RELOJ[slot][instancia].load(Ordering::Relaxed);
+    let ahora = timerfd_ahora_ms(reloj).unwrap_or(0);
+    let vence =
+        PROC_TIMERFD_VENCE_MS[slot][instancia].load(Ordering::Relaxed);
+    (vence.saturating_sub(ahora), intervalo)
+}
+
+unsafe fn linux_timerfd_settime(
+    fd: u64,
+    banderas: u64,
+    nuevo: u64,
+    viejo: u64,
+) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    // Fd que no es timerfd: -EINVAL, como Linux.
+    let instancia = match fd_desc_timerfd(entrada & 0xff) {
+        Some(v) => v,
+        None => return (-22i64) as u64,
+    };
+    // Solo TFD_TIMER_ABSTIME (1).
+    if banderas & !0x1 != 0 {
+        return (-22i64) as u64; // -EINVAL: bandera mala
+    }
+    // Todo se valida antes de tocar nada: punteros
+    // malos -14 y rangos imposibles -22 sin efectos.
+    if !user_buffer_ok(nuevo, 32) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    if viejo != 0 && !user_buffer_ok(viejo, 32) {
+        return (-14i64) as u64; // -EFAULT: sin aplicar
+    }
+    let intervalo_ms = match timerfd_timespec_ms(nuevo) {
+        Some(v) => v,
+        None => return (-22i64) as u64, // -EINVAL: intervalo
+    };
+    let valor_ms = match timerfd_timespec_ms(nuevo + 16) {
+        Some(v) => v,
+        None => return (-22i64) as u64, // -EINVAL: valor
+    };
+    let reloj =
+        PROC_TIMERFD_RELOJ[slot][instancia].load(Ordering::Relaxed);
+    // Armar necesita la hora de su reloj; desarmar no.
+    // Si el reloj no esta disponible, error declarado
+    // sin efectos ni viejo escrito.
+    let ahora = if valor_ms > 0 {
+        match timerfd_ahora_ms(reloj) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
+    // El ajuste anterior sale antes de aplicar el nuevo.
+    if viejo != 0 {
+        let (restante, intervalo) =
+            timerfd_ajuste_ms(slot, instancia);
+        timerfd_escribir_timespec(viejo, intervalo);
+        timerfd_escribir_timespec(viejo + 16, restante);
+    }
+    // Al rearmar o desarmar el conteo vuelve a 0, como
+    // Linux cuenta desde la ultima modificacion.
+    PROC_TIMERFD_PENDIENTES[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    PROC_TIMERFD_INTERVALO_MS[slot][instancia]
+        .store(intervalo_ms, Ordering::Relaxed);
+    if valor_ms == 0 {
+        // Valor cero desarma, tambien con ABSTIME.
+        PROC_TIMERFD_ARMADO[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        PROC_TIMERFD_VENCE_MS[slot][instancia]
+            .store(0, Ordering::Relaxed);
+    } else {
+        let vence = if banderas & 0x1 != 0 {
+            valor_ms // absoluto en su reloj, pasado vence ya
+        } else {
+            ahora.saturating_add(valor_ms)
+        };
+        PROC_TIMERFD_VENCE_MS[slot][instancia]
+            .store(vence, Ordering::Relaxed);
+        PROC_TIMERFD_ARMADO[slot][instancia]
+            .store(1, Ordering::Relaxed);
+    }
+    0
+}
+
+unsafe fn linux_timerfd_gettime(fd: u64, actual: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    // Fd que no es timerfd: -EINVAL, como Linux.
+    let instancia = match fd_desc_timerfd(entrada & 0xff) {
+        Some(v) => v,
+        None => return (-22i64) as u64,
+    };
+    if !user_buffer_ok(actual, 32) {
+        return (-14i64) as u64; // -EFAULT: sin escribir
+    }
+    let (restante, intervalo) = timerfd_ajuste_ms(slot, instancia);
+    timerfd_escribir_timespec(actual, intervalo);
+    timerfd_escribir_timespec(actual + 16, restante);
+    0
+}
+
+unsafe fn linux_read_timerfd(
+    slot: usize,
+    instancia: usize,
+    bufer: u64,
+    cuenta: u64,
+) -> u64 {
+    if cuenta < 8 {
+        return (-22i64) as u64; // -EINVAL: bufer menor de 8
+    }
+    timerfd_actualizar(slot, instancia);
+    let pendientes = PROC_TIMERFD_PENDIENTES[slot][instancia]
+        .load(Ordering::Relaxed);
+    if pendientes == 0 {
+        // Sin bloqueo real todavia, declarado igual que
+        // tuberias, epoll y eventfd: un solo programa.
+        return (-11i64) as u64; // -EAGAIN
+    }
+    // El puntero se valida antes de consumir: malo -14
+    // sin tocar el conteo.
+    if !user_buffer_ok(bufer, 8) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    PROC_TIMERFD_PENDIENTES[slot][instancia]
+        .store(0, Ordering::Relaxed);
+    for i in 0..8u64 {
+        ptr::write_volatile(
+            (bufer + i) as *mut u8,
+            (pendientes >> (8 * i)) as u8,
+        );
+    }
+    8
+}
+
+// Escritura a timerfd: Some(-22) si el fd es una
+// instancia timerfd (no hay operacion de escritura,
+// como Linux), None si es consola, tuberia o eventfd.
+fn linux_write_timerfd(fd: u64) -> Option<u64> {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return None;
+    }
+    let entrada = fd_entry(proc_slot(pid), fd)?;
+    fd_desc_timerfd(entrada & 0xff)?;
+    Some((-22i64) as u64) // -EINVAL: sin escritura
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -7874,8 +8391,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 71,
-//     0x000C004D), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 72,
+//     0x000C004E), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -7907,8 +8424,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.71",
-        b"#71 ChaseOS ABI 0x000C004D",
+        b"12.72",
+        b"#72 ChaseOS ABI 0x000C004E",
         b"x86_64",
         b"(none)",
     ];
@@ -8587,16 +9104,40 @@ extern "C" fn chase_linux_syscall_handler(
             // declarados (M-586).
             linux_select(arg1, [arg2, arg3, arg4], arg5, true, arg6)
         },
+        283 => {
+            // timerfd_create(reloj, banderas): solo
+            // CLOCK_REALTIME/MONOTONIC y
+            // TFD_CLOEXEC/TFD_NONBLOCK, instancia en la
+            // tabla (M-588).
+            linux_timerfd_create(arg1, arg2)
+        }
+        286 => unsafe {
+            // timerfd_settime(fd, banderas, nuevo,
+            // viejo): itimerspec relativo o absoluto
+            // con TFD_TIMER_ABSTIME, ajuste anterior en
+            // viejo (M-588).
+            linux_timerfd_settime(arg1, arg2, arg3, arg4)
+        },
+        287 => unsafe {
+            // timerfd_gettime(fd, actual): restante e
+            // intervalo en milisegundos de su reloj
+            // (M-588).
+            linux_timerfd_gettime(arg1, arg2)
+        },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
             // de descriptores (M-575); duplicado de
             // stdout/stderr escribe, cerrado o de solo
             // lectura -EBADF como Linux. A una tuberia
-            // copia de verdad a su bufer (M-576) y a un
-            // eventfd suma su contador (M-581).
+            // copia de verdad a su bufer (M-576), a un
+            // eventfd suma su contador (M-581) y a un
+            // timerfd da -EINVAL sin escritura (M-588).
             if let Some(resultado) =
                 unsafe { linux_write_eventfd(arg1, arg2, arg3) }
             {
+                return resultado;
+            }
+            if let Some(resultado) = linux_write_timerfd(arg1) {
                 return resultado;
             }
             if let Some(resultado) =
@@ -9890,7 +10431,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004d",
+    "cmp rax, 0x000c004e",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -19377,6 +19918,17 @@ unsafe fn report_loader() {
     // conteo total entre conjuntos, y sale 109 por
     // exit_group.
     let select_elf = loader_run(b"SELECT.ELF");
+    // M-588: TIMER.ELF (init-timerfd/timer.c, -pie)
+    // verifica timerfd desde anillo 3: create con
+    // reloj/banderas exactos, settime relativo,
+    // absoluto y periodico con viejo exacto, gettime
+    // restante e intervalo, read de expiraciones con
+    // -22/-11/-14 exactos, readiness en epoll/poll/
+    // select, dup compartiendo y cerrar el ultimo
+    // liberando con reutilizacion desarmada, capacidad
+    // de instancias y tabla llena declaradas, reloj
+    // real del RTC, y sale 110 por exit_group.
+    let timer_elf = loader_run(b"TIMER.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -19675,6 +20227,17 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SELECT_OK\n");
     } else {
         print("cargador: la verificacion select Linux no paso, sin OK\n");
+    }
+    // M-588: el marcador timerfd solo sale si
+    // TIMER.ELF salio 110 (timerfd verificado en
+    // anillo 3 sobre descriptores, epoll, poll y
+    // select) y el nucleo sigue vivo en la version
+    // nueva.
+    if timer_elf == Ok(110) && alive_version == SYSCALL_VERSION {
+        print("cargador: timerfd Linux timerfd_create/timerfd_settime/timerfd_gettime verificadas, expiraciones reales sin bloqueo real todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_TIMERFD_OK\n");
+    } else {
+        print("cargador: la verificacion timerfd Linux no paso, sin OK\n");
     }
 }
 

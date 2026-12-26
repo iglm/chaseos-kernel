@@ -3835,3 +3835,84 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   verdad y una arena mayor; sin WiFi real todavía
   (ChaseOS Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m586-select-2026-12-25.log`.
+
+- **timerfd estilo Linux** (M-588, marcador
+  `CHASEOS_RUST_LINUX_TIMERFD_OK`, versión de la
+  ventanilla `0x000C004E`): vigésima pieza de la capa
+  mínima de llamadas Linux que el runtime Go espera,
+  tras la pila de M-548, la entrada `syscall` de
+  M-549, el TLS de M-552, el `mmap` anónimo de M-555,
+  el `futex` de M-557, las llamadas chicas de arranque
+  de M-562, el `getrandom` de M-567, la preparación de
+  hilos de M-568, la identidad del sistema de M-570,
+  la afinidad de CPU de M-571, los límites de recursos
+  de M-572, las señales de M-573, `madvise` de M-574,
+  los descriptores de M-575, las tuberías de M-576, el
+  epoll de M-578, el eventfd de M-581, el poll/ppoll
+  de M-583 y el select/pselect6 de M-586. Son
+  `timerfd_create` (283), `timerfd_settime` (286) y
+  `timerfd_gettime` (287) sobre la tabla de 16 fds,
+  con 4 instancias declaradas por proceso tras las de
+  eventfd. Relojes declarados sin fingir:
+  `CLOCK_MONOTONIC` de los ticks APIC con resolución
+  de 1 ms (plazos en milisegundos redondeando hacia
+  arriba el sub-milisegundo) y `CLOCK_REALTIME` del
+  RTC con resolución de 1 s declarada, así que un plazo
+  relativo real puede vencer hasta casi 1 s tarde y
+  nunca antes de tiempo; otro reloj da -22 como Linux
+  solo ofrece esos dos a timerfd, y si el RTC no
+  verifica las operaciones que necesitan la hora dan
+  -5 EIO sin efectos. Solo `TFD_CLOEXEC` y
+  `TFD_NONBLOCK` al crear y solo `TFD_TIMER_ABSTIME`
+  al armar; otra bandera -22 sin crear ni aplicar
+  nada, tabla llena o sin instancia libre -24 EMFILE
+  declarado. `settime` con `itimerspec` {intervalo,
+  valor}: fd inválido -9, fd que no es timerfd -22
+  como Linux, punteros malos -14 y rangos sec >= 0 con
+  0 <= nsec < 1e9 o -22, todo validado antes de tocar
+  nada sin efectos parciales; el ajuste anterior sale
+  en el puntero viejo si viene (restante e intervalo),
+  valor cero desarma también con ABSTIME, absoluto ya
+  pasado vence de inmediato, intervalo no cero repite
+  acumulando expiraciones y al rearmar o desarmar las
+  pendientes se ponen a 0 como Linux. `gettime`
+  devuelve restante e intervalo en milisegundos
+  exactos de su reloj. `read` menor de 8 bytes -22,
+  sin expiraciones -11 EAGAIN declarado sin bloqueo
+  real todavía, con expiraciones 8 bytes con el conteo
+  acumulado y puntero malo -14 sin consumir; las
+  expiraciones se evalúan contra el reloj al leer, al
+  vigilar y al consultar, no con interrupción propia
+  todavía, declarado. Listo para leer en epoll, poll
+  y select solo con expiraciones pendientes, nunca
+  para escribir; `write` -22 sin operación de
+  escritura, `fcntl` F_GETFL O_RDWR con O_NONBLOCK
+  compartido por descripción, `ioctl` -25 ENOTTY
+  honesto y F_GETPIPE_SZ -22. Un dup comparte la
+  instancia, cerrar el último descriptor la libera
+  quitando su vigilancia epoll y una reutilizada nace
+  desarmada. La prueba es `init-timerfd/timer.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `TIMER.ELF`
+  de 18224 bytes, clusters 4600 a 4617, código 5993,
+  datos 416, entrada 8751; desde anillo 3 verifica
+  todo lo anterior y sale 110 por `exit_group` con 151
+  llamadas y cs puerta `0x0043`, con códigos de fallo
+  distintos 356 a 367, y con SELECT/POLL/EVFD/EPOLL/
+  TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/
+  FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo 109/108/107/106/105/104/103/102/
+  101/100/99/98/97/96/95/94/93/92/91/85/86/90 en la
+  misma corrida. Suite: 140 marcadores derivados, 139
+  exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 998 ticks/s. Límites
+  honestos: sin bloqueo real en `read` (-11
+  declarado), resolución de 1 ms en el monotónico y
+  de 1 s en el real declaradas, capacidad fija de 4
+  instancias, sin archivos ni sockets todavía; la
+  arena `mmap` sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m588-timerfd-2026-12-25.log`.

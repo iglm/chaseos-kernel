@@ -2422,6 +2422,80 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+
+6cb. ✅ M-588 timerfd estilo Linux (2026-12-25):
+   vigésima pieza de la capa mínima Linux para el
+   runtime Go, tras la pila de M-548, la entrada
+   syscall de M-549, el TLS de M-552, el mmap de
+   M-555, el futex de M-557, las llamadas chicas de
+   M-562, getrandom de M-567, la preparación de hilos
+   de M-568, la identidad de M-570, la afinidad de
+   M-571, los límites de M-572, las señales de M-573,
+   madvise de M-574, los descriptores de M-575, las
+   tuberías de M-576, el epoll de M-578, el eventfd
+   de M-581, el poll/ppoll de M-583 y el select/
+   pselect6 de M-586. timerfd_create (283),
+   timerfd_settime (286) y timerfd_gettime (287)
+   sobre la tabla de 16 fds, con 4 instancias
+   declaradas por proceso tras las de eventfd.
+   CLOCK_MONOTONIC de ticks APIC con resolución de
+   1 ms declarada y CLOCK_REALTIME del RTC con
+   resolución de 1 s declarada (plazo relativo real
+   hasta casi 1 s tarde, nunca antes; RTC sin
+   verificar -5 EIO sin efectos); otro reloj -22.
+   Solo TFD_CLOEXEC/TFD_NONBLOCK al crear y
+   TFD_TIMER_ABSTIME al armar, otra bandera -22 sin
+   crear ni aplicar, tabla llena o sin instancia
+   -24 EMFILE declarado. settime con itimerspec
+   {intervalo, valor}: fd inválido -9, no timerfd
+   -22 como Linux, punteros malos -14 y rangos
+   imposibles -22 sin efectos parciales, viejo con
+   restante e intervalo anteriores, valor cero
+   desarma también con ABSTIME, absoluto pasado
+   vence de inmediato, periódico acumulando
+   expiraciones y rearmar o desarmar limpiando
+   pendientes como Linux. gettime restante e
+   intervalo en ms exactos de su reloj. read menor
+   de 8 -22, sin expiraciones -11 EAGAIN declarado
+   sin bloqueo real todavía, conteo de 8 bytes sin
+   consumir con puntero malo -14, expiraciones
+   evaluadas contra el reloj al mirar declarado.
+   Listo para leer en epoll/poll/select solo con
+   expiraciones, nunca para escribir; write -22,
+   fcntl O_RDWR con O_NONBLOCK compartido, ioctl
+   -25 y F_GETPIPE_SZ -22 honestos. dup comparte,
+   cerrar el último libera quitando vigilancia
+   epoll y reutilización nace desarmada. TIMER.ELF
+   (init-timerfd/timer.c, -pie, 18224 bytes,
+   clusters 4600 a 4617, código 5993, datos 416,
+   entrada 8751) verifica todo eso en anillo 3,
+   códigos de fallo 356 a 367 y sale 110 por
+   exit_group, 151 llamadas, cs puerta 0x0043;
+   SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+   AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   109/108/107/106/105/104/103/102/101/100/99/98/
+   97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_TIMERFD_OK, versión
+   0x000C004E. Suite: 140 derivados, 139
+   exigibles, 1 exento ath9k, 998 ticks/s.
+   Límites: sin bloqueo real en read (-11
+   declarado), resolución 1 ms monotónico y 1 s
+   real declaradas, capacidad fija de 4 instancias,
+   sin archivos/sockets todavía; sin clone ni hilos
+   de verdad todavía; arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre por
+   clone/hilos y arena mayor; sin WiFi real todavía.
+   Evidencia evidencia/prueba-qemu-m588-timerfd-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
