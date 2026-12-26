@@ -2924,8 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0061 (etapa 12, revision 85:
-//     M-607 mlock/munlock/mlockall/munlockall/mlock2
+//   3 version: devuelve 0x000C0062 (etapa 12, revision 86:
+//     M-608 mremap estilo Linux, verificado contra el
+//     Linux real tras M-607 mlock/munlock/mlockall/munlockall/mlock2
 //     estilo Linux, verificado contra el Linux real
 //     tras M-606 brk estilo Linux, verificado contra el
 //     Linux real tras M-604 msync/mincore estilo Linux, verificado
@@ -3410,7 +3411,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0061;
+const SYSCALL_VERSION: u64 = 0x000C_0062;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -6698,6 +6699,254 @@ fn linux_munlockall() -> u64 {
         slot.store(0, Ordering::Relaxed);
     }
     0
+}
+
+// ---------------- mremap estilo Linux (M-608) ----------------
+// Trigesima cuarta pieza de la capa minima que el
+// runtime Go espera, tras mlock de M-607: mremap
+// (25) sobre la arena anonima de M-555, con el que
+// un asignador crece o mueve su arena sin copiar a
+// mano. Semantica medida con syscall cruda en el
+// Linux real: banderas fuera de MAYMOVE(1)|
+// FIXED(2)|DONTUNMAP(4), o FIXED/DONTUNMAP sin
+// MAYMOVE, -22 EINVAL; direccion vieja no alineada
+// -22; tamano viejo o nuevo 0 -22; los tamanos se
+// redondean hacia arriba a paginas (4097 vale como
+// 2 paginas); tamano enorme que desborda el espacio
+// de usuario -22; rango viejo no mapeado o nulo
+// -14 EFAULT; encoger queda en el sitio y la cola
+// liberada al recrecer vuelve en cero; crecer en
+// el sitio si las paginas siguientes estan libres
+// (tambien sin MAYMOVE) y las nuevas nacen en cero;
+// crecer pegado a otro mapeo sin MAYMOVE -12
+// ENOMEM y con MAYMOVE mueve copiando contenido,
+// proteccion por pagina y bloqueo mlock (medido:
+// DONTNEED sobre la pagina movida bloqueada sigue
+// -22); mismo tamano sin banderas devuelve la
+// misma direccion; MREMAP_FIXED mueve a la
+// direccion pedida reemplazando lo que hubiera
+// alli, direccion nueva no alineada -22, nula -1
+// EPERM y sobre si mismo -22; MREMAP_DONTUNMAP
+// solo vale con tamano nuevo igual al viejo (otro
+// -22 medido) y deja el rango viejo reservado
+// PROT_NONE. Limites honestos de la arena: no hay
+// fronteras de VMA todavia, asi que el rango viejo
+// entero debe estar asignado en la arena y sin
+// marca de monton brk (cruzar a liberado -14 y
+// monton -22, declarados, mas estrictos que
+// Linux), el destino FIXED debe caber en la arena
+// sin solapar el origen ni tocar el monton (-22
+// declarado: fuera de la arena no hay donde
+// mover), las paginas extra al crecer heredan la
+// proteccion de la ultima pagina vieja y el
+// bloqueo mlockall FUTURE como un mmap nuevo, y
+// la residencia mincore de cada pagina copiada se
+// conserva; con planificador no hay arena y todo
+// rango da -14 declarado. La arena sigue acotada
+// tras la imagen y el runtime Go todavia no corre
+// encima: le falta clone/hilos de verdad y una
+// arena mayor; sin WiFi real todavia.
+unsafe fn linux_mremap(
+    addr: u64,
+    old_len: u64,
+    new_len: u64,
+    flags: u64,
+    new_addr: u64,
+) -> u64 {
+    if flags & !0x7 != 0
+        || (flags & 0x6 != 0 && flags & 0x1 == 0)
+    {
+        return (-22i64) as u64; // -EINVAL: banderas
+    }
+    if addr % 4096 != 0 || old_len == 0 || new_len == 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    if old_len >= (1u64 << 47) || new_len >= (1u64 << 47) {
+        return (-22i64) as u64; // -EINVAL: enorme
+    }
+    let old_count = old_len.div_ceil(4096) as usize;
+    let new_count = new_len.div_ceil(4096) as usize;
+    if flags & 0x4 != 0 && old_count != new_count {
+        // DONTUNMAP solo con el mismo tamano, medido.
+        return (-22i64) as u64; // -EINVAL
+    }
+    if flags & 0x2 != 0 {
+        if new_addr == 0 {
+            return (-1i64) as u64; // -EPERM, medido
+        }
+        if new_addr % 4096 != 0 {
+            return (-22i64) as u64; // -EINVAL
+        }
+    }
+    let base = MMAP_ARENA_BASE.load(Ordering::Relaxed);
+    let pages = MMAP_ARENA_PAGES.load(Ordering::Relaxed) as usize;
+    if base == 0
+        || addr < base
+        || addr >= base + (pages as u64) * 4096
+        || old_count > pages - ((addr - base) / 4096) as usize
+    {
+        return (-14i64) as u64; // -EFAULT: no mapeado
+    }
+    let first = ((addr - base) / 4096) as usize;
+    for i in first..first + old_count {
+        let state = mmap_page_state(i);
+        if state & 0x8 == 0 {
+            return (-14i64) as u64; // -EFAULT: cruzando
+        }
+        if state & 0x4 != 0 {
+            // El monton brk no se mueve, declarado.
+            return (-22i64) as u64; // -EINVAL
+        }
+    }
+    if new_count > pages {
+        return (-12i64) as u64; // -ENOMEM: no cabe
+    }
+    // Sin FIXED ni DONTUNMAP: encoger o mismo tamano
+    // queda en el sitio, como Linux medido.
+    if flags & 0x6 == 0 && new_count <= old_count {
+        for i in first + new_count..first + old_count {
+            mmap_set_page_state(i, 0);
+            mlock_set_page(i, false);
+            mmap_set_leaf(base + (i as u64) * 4096, 0);
+            mmap_clear_accessed(base + (i as u64) * 4096);
+        }
+        return addr;
+    }
+    // Crecer en el sitio si lo siguiente esta libre.
+    if flags & 0x6 == 0
+        && first + new_count <= pages
+        && (first + old_count..first + new_count)
+            .all(|i| mmap_page_state(i) & 0x8 == 0)
+    {
+        let prot = mmap_page_state(first + old_count - 1) & 0x7;
+        let future = MLOCKALL_FUTURE.load(Ordering::Relaxed);
+        for i in first + old_count..first + new_count {
+            let page = base + (i as u64) * 4096;
+            for j in 0..4096usize {
+                ptr::write_volatile((page as *mut u8).add(j), 0);
+            }
+            let state = 0x8 | prot;
+            mmap_set_page_state(i, state);
+            if !mmap_set_leaf(page, state) {
+                return (-12i64) as u64; // -ENOMEM
+            }
+            mmap_clear_accessed(page);
+            mlock_set_page(i, future & 2 != 0 && prot != 0);
+            if future & 2 != 0 && future & 4 == 0 && prot != 0 {
+                mmap_mark_accessed(page);
+            }
+        }
+        return addr;
+    }
+    if flags & 0x1 == 0 {
+        // Crecer pegado a otro mapeo sin MAYMOVE.
+        return (-12i64) as u64; // -ENOMEM, medido
+    }
+    // Mover copiando: destino FIXED validado o
+    // primer hueco libre contiguo (first-fit).
+    let dest = if flags & 0x2 != 0 {
+        if new_addr < base
+            || new_addr >= base + (pages as u64) * 4096
+            || new_count > pages - ((new_addr - base) / 4096) as usize
+        {
+            // Fuera de la arena no hay donde mover.
+            return (-22i64) as u64; // -EINVAL declarado
+        }
+        let d = ((new_addr - base) / 4096) as usize;
+        if d < first + old_count && first < d + new_count {
+            return (-22i64) as u64; // -EINVAL: solapa
+        }
+        if (d..d + new_count)
+            .any(|i| mmap_page_state(i) & 0x4 != 0)
+        {
+            // No se reemplaza el monton, declarado.
+            return (-22i64) as u64; // -EINVAL
+        }
+        d
+    } else {
+        let mut found = None;
+        let mut run = 0usize;
+        for i in 0..pages {
+            if mmap_page_state(i) & 0x8 == 0 {
+                run += 1;
+                if run == new_count {
+                    found = Some(i + 1 - new_count);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        match found {
+            Some(v) => v,
+            None => return (-12i64) as u64, // -ENOMEM
+        }
+    };
+    // Estado viejo guardado antes de tocar destino:
+    // proteccion, bloqueo y residencia por pagina.
+    let mut prots = [0u64; 511];
+    let mut locks = [false; 511];
+    let mut resident = [false; 511];
+    for k in 0..old_count {
+        prots[k] = mmap_page_state(first + k) & 0x7;
+        locks[k] = mlock_page_locked(first + k);
+        resident[k] =
+            mmap_leaf(base + ((first + k) as u64) * 4096)
+                & (1 << 5)
+                != 0;
+    }
+    let last_prot = prots[old_count - 1];
+    let future = MLOCKALL_FUTURE.load(Ordering::Relaxed);
+    for k in 0..new_count {
+        let page = base + ((dest + k) as u64) * 4096;
+        // Hoja supervisor escribible mientras se
+        // copia o se pone en cero, como madvise.
+        mmap_set_leaf(page, 0x8);
+        if k < old_count {
+            let src = base + ((first + k) as u64) * 4096;
+            for j in 0..4096usize {
+                let byte =
+                    ptr::read_volatile((src as *const u8).add(j));
+                ptr::write_volatile((page as *mut u8).add(j), byte);
+            }
+        } else {
+            for j in 0..4096usize {
+                ptr::write_volatile((page as *mut u8).add(j), 0);
+            }
+        }
+        let prot = if k < old_count { prots[k] } else { last_prot };
+        let state = 0x8 | prot;
+        mmap_set_page_state(dest + k, state);
+        if !mmap_set_leaf(page, state) {
+            return (-12i64) as u64; // -ENOMEM
+        }
+        mmap_clear_accessed(page);
+        if k < old_count {
+            mlock_set_page(dest + k, locks[k]);
+            if resident[k] {
+                mmap_mark_accessed(page);
+            }
+        } else {
+            mlock_set_page(dest + k, future & 2 != 0 && prot != 0);
+            if future & 2 != 0 && future & 4 == 0 && prot != 0 {
+                mmap_mark_accessed(page);
+            }
+        }
+    }
+    // Origen: reservado PROT_NONE con DONTUNMAP o
+    // liberado del todo, como Linux medido.
+    for i in first..first + old_count {
+        if flags & 0x4 != 0 {
+            mmap_set_page_state(i, 0x8);
+            mmap_set_leaf(base + (i as u64) * 4096, 0x8);
+        } else {
+            mmap_set_page_state(i, 0);
+            mmap_set_leaf(base + (i as u64) * 4096, 0);
+        }
+        mlock_set_page(i, false);
+        mmap_clear_accessed(base + (i as u64) * 4096);
+    }
+    base + (dest as u64) * 4096
 }
 
 // ---------------- descriptores de consola (M-575) ----------------
@@ -11298,8 +11547,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 85,
-//     0x000C0061), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 86,
+//     0x000C0062), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -11331,8 +11580,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.85",
-        b"#85 ChaseOS ABI 0x000C0061",
+        b"12.86",
+        b"#86 ChaseOS ABI 0x000C0062",
         b"x86_64",
         b"(none)",
     ];
@@ -12281,6 +12530,13 @@ extern "C" fn chase_linux_syscall_handler(
             } else {
                 linux_mlock_rango(arg1, arg2, true, arg3 & 1 != 0)
             }
+        },
+        25 => unsafe {
+            // mremap(addr, viejo, nuevo, banderas,
+            // nueva): encoger, crecer o mover sobre
+            // la arena, MAYMOVE/FIXED/DONTUNMAP
+            // como el Linux real medido (M-608).
+            linux_mremap(arg1, arg2, arg3, arg4, arg5)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -13528,7 +13784,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0061",
+    "cmp rax, 0x000c0062",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -23145,6 +23401,15 @@ unsafe fn report_loader() {
     // CURRENT apagando FUTURE, y sale 123 por
     // exit_group.
     let mlock_elf = loader_run(b"MLOCK.ELF");
+    // M-608: MREMAP.ELF (init-mremap/mremap.c, -pie)
+    // verifica mremap desde anillo 3 sobre la arena:
+    // encoger y crecer en el sitio, crecer pegado
+    // sin MAYMOVE -ENOMEM, mover copiando contenido,
+    // proteccion y bloqueo mlock, FIXED reemplazando
+    // destino, DONTUNMAP dejando reserva PROT_NONE
+    // y errores como el Linux real, y sale 124 por
+    // exit_group.
+    let mremap_elf = loader_run(b"MREMAP.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -23590,6 +23855,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MLOCK_OK\n");
     } else {
         print("cargador: la verificacion mlock Linux no paso, sin OK\n");
+    }
+    // M-608: el marcador mremap solo sale si
+    // MREMAP.ELF salio 124 (mremap verificado en
+    // anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if mremap_elf == Ok(124) && alive_version == SYSCALL_VERSION {
+        print("cargador: mremap Linux verificado, encoger y crecer en el sitio, mover con MAYMOVE copiando contenido y bloqueo, FIXED y DONTUNMAP como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_MREMAP_OK\n");
+    } else {
+        print("cargador: la verificacion mremap Linux no paso, sin OK\n");
     }
 }
 

@@ -4802,3 +4802,62 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m607-mlock-2026-12-26.log`.
+
+- **mremap estilo Linux** (M-608, marcador
+  `CHASEOS_RUST_LINUX_MREMAP_OK`, versión de la
+  ventanilla `0x000C0062`): trigésima cuarta pieza
+  de la capa mínima de llamadas Linux que el runtime
+  Go espera, tras mlock de M-607. Es `mremap` (25)
+  sobre la arena anónima de M-555, verificada contra
+  el Linux real medido con syscall cruda: banderas
+  fuera de MAYMOVE(1)|FIXED(2)|DONTUNMAP(4) o
+  FIXED/DONTUNMAP sin MAYMOVE dan -22 EINVAL;
+  dirección vieja no alineada -22; tamaño viejo o
+  nuevo 0 -22; los tamaños se redondean hacia arriba
+  a páginas; tamaño enorme -22; rango viejo no
+  mapeado o nulo -14 EFAULT; encoger queda en el
+  sitio y lo liberado al recrecer vuelve en cero;
+  crecer en el sitio si las páginas siguientes están
+  libres, también sin MAYMOVE, con páginas nuevas en
+  cero; crecer pegado a otro mapeo sin MAYMOVE da
+  -12 ENOMEM y con MAYMOVE mueve copiando contenido,
+  protección por página, bloqueo mlock y residencia
+  mincore; mismo tamaño devuelve la misma dirección;
+  MREMAP_FIXED mueve a la dirección pedida
+  reemplazando lo que hubiera allí, dirección nueva
+  no alineada -22, nula -1 EPERM y sobre sí mismo
+  -22; MREMAP_DONTUNMAP solo vale con el mismo
+  tamaño (otro -22 medido) y deja el origen reservado
+  PROT_NONE. La prueba es `init-mremap/mremap.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `MREMAP.ELF` de 13952 bytes, clusters 6000 a 6013,
+  código 3531, datos 240, entrada 6457; desde anillo
+  3 verifica todo lo anterior y sale 124 por
+  `exit_group` con 70 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 496 a 504, y con
+  MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/
+  POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 123/122/
+  121/120/119/118/117/116/115/114/113/112/111/110/
+  109/108/107/106/105/104/103/102/101/100/99/98/97/
+  96/95/94/93/92/91/85/86/90 en la misma corrida.
+  Suite: 154 marcadores derivados, 153 exigibles en
+  QEMU y 1 exento ath9k de hardware real, segunda
+  medición 1006 ticks/s. Límites honestos: sin
+  fronteras de VMA todavía, el rango viejo entero
+  debe estar asignado en la arena y sin marca de
+  montón `brk` (cruzar a liberado -14 y montón -22,
+  declarados), el destino FIXED debe caber en la
+  arena sin solapar el origen ni tocar el montón
+  (-22 declarado), las páginas extra heredan la
+  protección de la última vieja y el bloqueo
+  mlockall FUTURE, con planificador no hay arena y
+  todo rango da -14 declarado, la arena sigue
+  acotada tras la imagen y el runtime Go todavía no
+  corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m608-mremap-2026-12-26.log`.
