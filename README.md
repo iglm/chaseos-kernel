@@ -5204,3 +5204,53 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   arena mayor; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m622-umask-2026-12-26.log`.
+
+- **padre del proceso estilo Linux**
+  (M-629, marcador `CHASEOS_RUST_LINUX_GETPPID_OK`,
+  versión de la ventanilla `0x000C0069`):
+  cuadragésima primera pieza de la capa mínima de
+  llamadas Linux que el runtime Go espera, tras la
+  máscara de creación de M-622. Es `getppid` (110)
+  por proceso, verificada contra el Linux real
+  medido con syscall cruda: devuelve el pid del
+  padre, nunca da error y los argumentos se
+  ignoran (argumentos basura devuelven el mismo
+  padre, medido). Aquí todo proceso nace con padre
+  1, el init del núcleo que lo lanza desde el
+  cargador, declarado: todavía no hay fork que cree
+  hijos de un proceso de usuario ni reparentado que
+  mover, nada se hereda del hueco reciclado y
+  coincide con el grupo y la sesión 1 de M-610; sin
+  proceso corriente el núcleo devuelve 0, como el
+  init en Linux. La prueba es `init-padre/padre.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`: `PADRE.ELF`
+  de 13856 bytes, clusters 6700 a 6713, código
+  1452, datos 224, entrada 4386; desde anillo 3
+  verifica padre 1, pid propio distinto de 1 y del
+  padre, grupo y sesión coincidiendo, argumentos
+  ignorados y estabilidad, y sale 131 por
+  `exit_group` con 9 llamadas y cs puerta `0x0043`,
+  con códigos de fallo distintos 554 a 561, y con
+  UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+  MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/
+  PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+  SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/
+  AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+  SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 130/129/128/127/126/125/124/123/122/
+  121/120/119/118/117/116/115/114/113/112/111/110/
+  109/108/107/106/105/104/103/102/101/100/99/98/
+  97/96/95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 161 marcadores derivados, 160
+  exigibles en QEMU y 1 exento ath9k de hardware
+  real, segunda medición 999 ticks/s. Límites
+  honestos: el padre se guarda por proceso y se
+  relee exacto, pero todavía no hay jerarquía real
+  de procesos, ni wait que recoja hijos, ni señal
+  al morir el padre; la arena sigue acotada tras la
+  imagen y el runtime Go todavía no corre encima
+  porque le falta `clone`/hilos de verdad y una
+  arena mayor; sin WiFi real todavía (ChaseOS
+  Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m629-padre-2026-12-26.log`.

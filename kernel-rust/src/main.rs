@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0068 (etapa 12, revision 92:
+//   3 version: devuelve 0x000C0069 (etapa 12, revision 93:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0068;
+const SYSCALL_VERSION: u64 = 0x000C_0069;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3577,6 +3577,17 @@ static PROC_SCHED_PRIO: [AtomicU64; PROC_SLOTS] =
 // namespace de archivos ni openat, declarado.
 static PROC_UMASK: [AtomicU64; PROC_SLOTS] =
     [const { AtomicU64::new(0o22) }; PROC_SLOTS];
+// Padre estilo Linux por proceso (M-629):
+// getppid (110) devuelve el pid del padre y
+// nunca da error. Todo proceso nace con padre
+// 1, el init del nucleo que lo lanza desde el
+// cargador, declarado: todavia no hay fork que
+// cree hijos de un proceso de usuario ni
+// reparentado que mover; nada se hereda del
+// hueco reciclado. Coincide con el grupo y la
+// sesion 1 de M-610.
+static PROC_PPID: [AtomicU64; PROC_SLOTS] =
+    [const { AtomicU64::new(1) }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4152,6 +4163,10 @@ fn proc_register_state(state: u64) -> u64 {
     // M-622: proceso nuevo nace con umask 022; nada
     // se hereda del hueco reciclado.
     PROC_UMASK[slot].store(0o22, Ordering::Relaxed);
+    // M-629: proceso nuevo nace con padre 1, el
+    // init del nucleo; nada se hereda del hueco
+    // reciclado.
+    PROC_PPID[slot].store(1, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7460,6 +7475,24 @@ fn linux_umask(mascara_arg: u64) -> u64 {
         Ordering::Relaxed,
     );
     anterior
+}
+
+// ---------------- padre estilo Linux (M-629) ----------------
+// getppid (110) por proceso: devuelve el pid
+// del padre y nunca da error; los argumentos
+// se ignoran, como el Linux real medido con
+// syscall cruda (argumentos basura devuelven
+// el mismo padre). Nace en 1, el init del
+// nucleo (ver PROC_PPID): sin fork todavia no
+// hay hijos de usuario ni reparentado. Sin
+// proceso corriente devuelve 0, como el init
+// en Linux, declarado.
+fn linux_getppid() -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return 0;
+    }
+    PROC_PPID[proc_slot(pid)].load(Ordering::Relaxed)
 }
 
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
@@ -12272,7 +12305,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 92, 0x000C0068), machine
+//     (etapa 12, revision 93, 0x000C0069), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -12335,8 +12368,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.92"),
-        (3, b"#92 ChaseOS ABI 0x000C0068"),
+        (2, b"12.93"),
+        (3, b"#93 ChaseOS ABI 0x000C0069"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -13346,6 +13379,12 @@ extern "C" fn chase_linux_syscall_handler(
             // existente de la misma sesion; lider de
             // sesion -EPERM (M-610).
             linux_setpgid(arg1, arg2)
+        },
+        110 => {
+            // getppid(): padre del corriente, nace
+            // 1 el init del nucleo, nunca error
+            // (M-629).
+            linux_getppid()
         },
         111 => {
             // getpgrp(): grupo del corriente (M-610).
@@ -14674,7 +14713,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0068",
+    "cmp rax, 0x000c0069",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24350,6 +24389,12 @@ unsafe fn report_loader() {
     // truncado a 32 bits, -1 deja 0777 y
     // restauracion, y sale 130 por exit_group.
     let umask_elf = loader_run(b"UMASK.ELF");
+    // M-629: PADRE.ELF (init-padre/padre.c, -pie)
+    // verifica getppid desde anillo 3: padre 1
+    // el init, pid propio distinto, grupo y
+    // sesion coinciden, argumentos ignorados y
+    // estabilidad, y sale 131 por exit_group.
+    let padre_elf = loader_run(b"PADRE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24865,6 +24910,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_UMASK_OK\n");
     } else {
         print("cargador: la verificacion umask Linux no paso, sin OK\n");
+    }
+    // M-629: el marcador padre solo sale si
+    // PADRE.ELF salio 131 (getppid verificado en
+    // anillo 3) y el nucleo sigue vivo en la
+    // version nueva.
+    if padre_elf == Ok(131) && alive_version == SYSCALL_VERSION {
+        print("cargador: padre Linux verificado, getppid 1 el init del nucleo y argumentos ignorados como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_GETPPID_OK\n");
+    } else {
+        print("cargador: la verificacion padre Linux no paso, sin OK\n");
     }
 }
 
