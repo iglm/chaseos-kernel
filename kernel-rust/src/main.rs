@@ -2924,7 +2924,7 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0066 (etapa 12, revision 90:
+//   3 version: devuelve 0x000C0067 (etapa 12, revision 91:
 //     M-613 getpriority/setpriority estilo Linux,
 //     verificado contra el Linux real tras M-610
 //     grupos/sesiones estilo Linux, verificado contra el
@@ -3416,7 +3416,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0066;
+const SYSCALL_VERSION: u64 = 0x000C_0067;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -12229,10 +12229,12 @@ unsafe fn linux_get_robust_list(
 // getegid (108) y prctl (157) PR_SET_NAME (15) y
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
-//     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 90,
-//     0x000C0066), machine x86_64 y domainname (none)
-//     porque no hay dominio de red configurado. El bufer
+//     nodename chaseos al nacer (cambiable con
+//     sethostname 170 desde M-616), release y version
+//     derivados de la version ABI de la ventanilla
+//     (etapa 12, revision 91, 0x000C0067), machine
+//     x86_64 y domainname (none) al nacer (cambiable
+//     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
 //     un byte; el relleno de cada campo queda en cero.
@@ -12256,28 +12258,94 @@ unsafe fn linux_get_robust_list(
 // Limites honestos: sin usuarios ni permisos, sin dominio,
 // sin carga promedio ni swap; el runtime Go aun no corre:
 // le faltan clone/hilos de verdad y una arena mayor.
+// Nombre de maquina y dominio vivos (M-616): un
+// solo espacio UTS global, nace chaseos/(none) y
+// sethostname (170) / setdomainname (171) los
+// cambian como el Linux real medido con syscall
+// cruda en un espacio UTS aislado: longitud
+// truncada a int de 32 bits, 0..64 vale (64
+// exactos valen), mas de 64 o negativa -22
+// EINVAL mandando sobre el puntero, puntero nulo
+// o malo con longitud positiva -14 EFAULT sin
+// cambio, puntero nulo con longitud 0 vale y
+// vacia el campo, NUL incrustado guardado tal
+// cual con los bytes tras el en el campo crudo
+// de 65 y el resto en cero tras cada fijada.
+// Limites honestos: sin namespaces UTS por
+// proceso todavia, uid 0 fijo sin modelo de
+// CAP_SYS_ADMIN (el corriente cambia el nombre
+// como dueno unico declarado) y sin persistencia
+// entre arranques ni anuncio por red todavia.
+static mut UTS_NODENAME: [u8; 65] = {
+    let mut a = [0u8; 65];
+    a[0] = b'c'; a[1] = b'h'; a[2] = b'a'; a[3] = b's';
+    a[4] = b'e'; a[5] = b'o'; a[6] = b's';
+    a
+};
+static mut UTS_DOMAINNAME: [u8; 65] = {
+    let mut a = [0u8; 65];
+    a[0] = b'('; a[1] = b'n'; a[2] = b'o'; a[3] = b'n';
+    a[4] = b'e'; a[5] = b')';
+    a
+};
+
 unsafe fn linux_uname(destino: u64) -> u64 {
     if !user_buffer_ok(destino, 390) {
         return (-14i64) as u64; // -EFAULT: sin escribir parcial
     }
-    let campos: [&[u8]; 6] = [
-        b"ChaseOS",
-        b"chaseos",
-        b"12.90",
-        b"#90 ChaseOS ABI 0x000C0066",
-        b"x86_64",
-        b"(none)",
+    let campos: [(usize, &[u8]); 4] = [
+        (0, b"ChaseOS"),
+        (2, b"12.91"),
+        (3, b"#91 ChaseOS ABI 0x000C0067"),
+        (4, b"x86_64"),
     ];
     for i in 0..390u64 {
         ptr::write_volatile((destino + i) as *mut u8, 0);
     }
-    for (campo, texto) in campos.iter().enumerate() {
+    for (campo, texto) in campos.iter() {
         for (j, byte) in texto.iter().enumerate() {
             ptr::write_volatile(
                 (destino + (campo * 65 + j) as u64) as *mut u8,
                 *byte,
             );
         }
+    }
+    // nodename (1) y domainname (5) vivos, campo
+    // crudo de 65 bytes tal cual se fijaron.
+    for j in 0..65u64 {
+        ptr::write_volatile(
+            (destino + 65 + j) as *mut u8,
+            ptr::read_volatile((ptr::addr_of!(UTS_NODENAME) as *const u8).add(j as usize)),
+        );
+        ptr::write_volatile(
+            (destino + 5 * 65 + j) as *mut u8,
+            ptr::read_volatile((ptr::addr_of!(UTS_DOMAINNAME) as *const u8).add(j as usize)),
+        );
+    }
+    0
+}
+
+unsafe fn linux_set_uts(dominio: bool, nombre: u64, len_arg: u64) -> u64 {
+    // La longitud manda sobre el puntero (medido).
+    let len = len_arg as u32 as i32;
+    if !(0..=64).contains(&len) {
+        return (-22i64) as u64; // -EINVAL
+    }
+    if len > 0 && !user_buffer_ok(nombre, len as u64) {
+        return (-14i64) as u64; // -EFAULT sin cambio
+    }
+    let destino = if dominio {
+        ptr::addr_of_mut!(UTS_DOMAINNAME) as *mut u8
+    } else {
+        ptr::addr_of_mut!(UTS_NODENAME) as *mut u8
+    };
+    for j in 0..65u64 {
+        let byte = if j < len as u64 {
+            ptr::read_volatile((nombre + j) as *const u8)
+        } else {
+            0
+        };
+        ptr::write_volatile(destino.add(j as usize), byte);
     }
     0
 }
@@ -13303,6 +13371,16 @@ extern "C" fn chase_linux_syscall_handler(
             // sched_rr_get_interval(pid, timespec):
             // quantum real de la casa, 10 ms (M-614).
             linux_sched_rr_get_interval(arg1, arg2)
+        },
+        170 => unsafe {
+            // sethostname(nombre, len): nodename vivo
+            // de uname, 0..64 o -EINVAL (M-616).
+            linux_set_uts(false, arg1, arg2)
+        },
+        171 => unsafe {
+            // setdomainname(nombre, len): domainname
+            // vivo de uname, 0..64 o -EINVAL (M-616).
+            linux_set_uts(true, arg1, arg2)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -14550,7 +14628,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0066",
+    "cmp rax, 0x000c0067",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -24211,6 +24289,15 @@ unsafe fn report_loader() {
     // privilegio, BATCH/EXT/RESET_ON_FORK guardadas
     // e IDLE sin salida, y sale 128 por exit_group.
     let sched_elf = loader_run(b"SCHED.ELF");
+    // M-616: NOMBRE.ELF (init-nombre/nombre.c,
+    // -pie) verifica sethostname/setdomainname
+    // desde anillo 3: nace chaseos/(none), 64
+    // exactos valen, longitud invalida -EINVAL
+    // mandando sobre el puntero, puntero malo
+    // -EFAULT sin cambio, NUL incrustado crudo,
+    // vacio con longitud 0 y restauracion, y
+    // sale 129 por exit_group.
+    let nombre_elf = loader_run(b"NOMBRE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24706,6 +24793,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_SCHED_GETSCHEDULER_OK\n");
     } else {
         print("cargador: la verificacion politica planificacion Linux no paso, sin OK\n");
+    }
+    // M-616: el marcador nombre solo sale si
+    // NOMBRE.ELF salio 129 (sethostname y
+    // setdomainname verificados en anillo 3) y
+    // el nucleo sigue vivo en la version nueva.
+    if nombre_elf == Ok(129) && alive_version == SYSCALL_VERSION {
+        print("cargador: nombre maquina Linux verificado, sethostname/setdomainname en uname como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_SETHOSTNAME_OK\n");
+    } else {
+        print("cargador: la verificacion nombre maquina Linux no paso, sin OK\n");
     }
 }
 

@@ -5108,3 +5108,52 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m614-planificador-2026-12-26.log`.
+
+- **nombre de máquina y dominio estilo Linux** (M-616,
+  marcador `CHASEOS_RUST_LINUX_SETHOSTNAME_OK`,
+  versión de la ventanilla `0x000C0067`): trigésima
+  novena pieza de la capa mínima de llamadas Linux que
+  el runtime Go espera, tras política de planificación
+  de M-614. Son `sethostname` (170) y `setdomainname`
+  (171), reflejadas en los campos `nodename` y
+  `domainname` de `uname` (63), verificadas contra el
+  Linux real medido con syscall cruda en un espacio de
+  nombres UTS aislado: nace `chaseos` y `(none)`; la
+  longitud se trunca a int de 32 bits y vale de 0 a 64
+  (64 exactos valen, 2^32+2 vale como 2), más de 64 o
+  negativa da -22 EINVAL mandando sobre el puntero;
+  puntero nulo o malo con longitud positiva da -14
+  EFAULT sin cambiar el nombre, y puntero nulo con
+  longitud 0 vale y deja el campo vacío; un NUL
+  incrustado se guarda tal cual y `uname` devuelve los
+  bytes tras el NUL en el campo crudo de 65 bytes, con
+  el resto del campo en cero tras cada fijada. La
+  prueba es `init-nombre/nombre.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `NOMBRE.ELF` de 14088 bytes, clusters 6500 a 6513,
+  código 2946, datos 616, entrada 5528; desde anillo 3
+  verifica todo lo anterior, restaura `chaseos` y
+  `(none)` y sale 129 por `exit_group` con 32 llamadas
+  y cs puerta `0x0043`, con códigos de fallo distintos
+  538 a 545, y con SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+  MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 128/127/126/125/124/123/122/
+  121/120/119/118/117/116/115/114/113/112/111/110/109/
+  108/107/106/105/104/103/102/101/100/99/98/97/96/95/
+  94/93/92/91/85/86/90 en la misma corrida. Suite: 159
+  marcadores derivados, 158 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición 980
+  ticks/s. Límites honestos: un solo espacio UTS
+  global de la máquina, sin namespaces por proceso
+  todavía; uid 0 fijo sin modelo de CAP_SYS_ADMIN, así
+  que el proceso corriente cambia el nombre como dueño
+  único declarado; el nombre no persiste entre
+  arranques ni se anuncia por red todavía; la arena
+  sigue acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real todavía
+  (ChaseOS Debian sigue siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m616-nombre-2026-12-26.log`.

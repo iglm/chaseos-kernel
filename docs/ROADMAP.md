@@ -3615,3 +3615,45 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    en el paso de regresión QEMU desde M-570 pese a
    que la regresión local pasa completa, cuando se
    pueda leer el artefacto de registro de la corrida.
+
+6cu. ✅ M-616 nombre de máquina y dominio estilo Linux
+   (sethostname 170 y setdomainname 171 reflejadas en
+   uname, nace chaseos/(none), longitud truncada a int
+   de 32 bits con 0..64 valiendo y 64 exactos
+   incluidos, más de 64 o negativa -22 EINVAL mandando
+   sobre el puntero, puntero nulo o malo con longitud
+   positiva -14 EFAULT sin cambio, longitud 0 con
+   puntero nulo vaciando el campo y NUL incrustado
+   guardado crudo como el Linux real medido con
+   syscall cruda en espacio UTS aislado; NOMBRE.ELF de
+   14088 bytes, clusters 6500 a 6513, código 2946,
+   datos 616, entrada 5528) verifica todo eso en
+   anillo 3, restaura chaseos/(none), códigos de fallo
+   538 a 545 y sale 129 por exit_group, 32 llamadas, cs
+   puerta 0x0043; SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+   MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+   PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+   EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+   RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+   GOPIE intactos 128/127/126/125/124/123/122/121/120/
+   119/118/117/116/115/114/113/112/111/110/109/108/
+   107/106/105/104/103/102/101/100/99/98/97/96/95/94/
+   93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_SETHOSTNAME_OK, versión
+   0x000C0067. Suite: 159 derivados, 158 exigibles,
+   1 exento ath9k, 980 ticks/s. Límites: un solo
+   espacio UTS global sin namespaces por proceso, uid
+   0 fijo sin modelo de CAP_SYS_ADMIN, sin persistencia
+   entre arranques ni anuncio por red, arena mmap
+   acotada tras la imagen, el runtime Go todavía no
+   corre por clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m616-nombre-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o agrandar la
+   ventana/arena para la imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado revisar por
+   qué la CI de GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que la regresión
+   local pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
