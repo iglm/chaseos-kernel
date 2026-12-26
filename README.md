@@ -6443,3 +6443,81 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   (ChaseOS Debian sigue siendo el usable).
   Evidencia
   `evidencia/prueba-qemu-m663-crear-2026-12-26.log`.
+- **renombrar la raíz estilo Linux**
+  (M-666, marcador `CHASEOS_RUST_LINUX_RENAME_OK`,
+  versión de la ventanilla `0x000C007D`):
+  sexagésima primera pieza de la capa mínima de
+  llamadas Linux, tras la creación de directorio
+  de M-663. `rename` (82), `renameat` (264) y
+  `renameat2` (316) sobre la única raíz `/`
+  declarada, sin namespace de archivos montado
+  todavía: la raíz no se puede mover ni ser
+  destino y da -16 EBUSY, y no hay nombre nuevo
+  que crear sin fingir. Medido con syscall cruda
+  en el Linux real sobre directorio temporal
+  propio (uid 0): renombrar `.` o `..` a
+  cualquier cosa da -16 EBUSY y también cualquier
+  cosa a `.` o `..`; `/` a `/` da -16 y `/` a
+  otro nombre -18 EXDEV en el real (cruce de
+  montaje; aquí una sola raíz sin otro montaje,
+  se declara -16 para todo lo que resuelve a la
+  raíz); directorio o archivo real sí se
+  renombra, sobre directorio vacío o archivo se
+  reemplaza, directorio sobre archivo -20
+  ENOTDIR, archivo sobre directorio -21 EISDIR y
+  el enlace se mueve como enlace, aquí sin
+  namespace no hay éxito que fingir, declarado;
+  vacía o ausente -2 ENOENT, nula o mala -14
+  EFAULT mandando sobre el ocupado, componente
+  de más de 255 -36 ENAMETOOLONG (255 exactos sí
+  vale en el real), archivo como componente -20
+  ENOTDIR (aquí lo ausente sigue -2 declarado) y
+  argumentos extra ignorados. Orden medido:
+  banderas de `renameat2` primero, luego ruta
+  vieja (vacía -2 y nula -14 antes que su
+  dirfd), su dirfd, ruta nueva y su dirfd; si
+  cualquiera de las dos resuelve a la raíz, -16
+  manda sobre el error de la otra, y entre
+  ausente y largo manda la vieja. `renameat`:
+  dirfd malo relativo -9 EBADF (también con
+  componente largo), absoluto ignora el dirfd,
+  consola relativa -20 ENOTDIR, dirfd de
+  directorio y O_PATH valen y el dirfd se trunca
+  a int. `renameat2`: banderas truncadas a u32,
+  válidas 0, 1 NOREPLACE, 2 EXCHANGE, 4 WHITEOUT
+  y 5 NOREPLACE+WHITEOUT; 3, 6, 7, 8 y -1 dan
+  -22 EINVAL mandando primero incluso con ruta
+  nula, vacía o dirfd malo, y con banderas
+  válidas la raíz sigue -16. La prueba es
+  `init-directorio/renombrar.c`: `RENOMBR.ELF`
+  de 13992 bytes, clusters 8374 a 8387; corre el
+  último, desde anillo 3 verifica todo eso sin
+  mover estado y sale 151 por `exit_group`,
+  códigos de fallo 711 a 717, con CREAR/BORRAR/
+  TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/
+  ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/
+  GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/
+  SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/
+  MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/
+  PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/
+  EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+  INITELF/INITPIE/GOPIE intactos saliendo 150/
+  149/148/147/146/145/144/143/142/141/140/139/
+  138/137/136/135/134/133/132/131/130/129/128/
+  127/126/125/124/123/122/121/120/119/118/117/
+  116/115/114/113/112/111/110/109/108/107/106/
+  105/104/103/102/101/100/99/98/97/96/95/94/93/
+  92/91/85/86/90 en la misma corrida. Suite: 181
+  marcadores derivados, 180 exigibles en QEMU y
+  1 exento ath9k de hardware real, medición 998
+  ticks/s. Límites honestos: solo la raíz
+  resuelve y no se mueve, así que renombrar
+  nunca tiene éxito por ruta todavía, sin
+  persistencia entre arranques, la arena sigue
+  acotada tras la imagen y el runtime Go todavía
+  no corre encima porque le falta `clone`/hilos
+  de verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m666-renombrar-2026-12-26.log`.

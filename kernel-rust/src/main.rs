@@ -2924,8 +2924,13 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007C (etapa 12, revision 112:
-//     M-659 truncate estilo Linux por ruta,
+//   3 version: devuelve 0x000C007D (etapa 12, revision 113:
+//     M-666 rename/renameat/renameat2 estilo Linux,
+//     verificado contra el Linux real tras M-663
+//     mkdir/mkdirat estilo Linux, verificado contra
+//     el Linux real tras M-662 rmdir/unlink/unlinkat
+//     estilo Linux, verificado contra el Linux real
+//     tras M-659 truncate estilo Linux por ruta,
 //     verificado contra el Linux real tras M-653
 //     utimes/futimesat/utimensat estilo Linux,
 //     verificado contra el Linux real tras M-647
@@ -3433,7 +3438,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007C;
+const SYSCALL_VERSION: u64 = 0x000C_007D;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9101,6 +9106,156 @@ unsafe fn linux_mkdirat(dirfd: u64, ruta: u64, _modo: u64) -> u64 {
     linux_mkdir(ruta, _modo)
 }
 
+// ---------------- renombrar raiz (M-666) ----------------
+// Sexagesima primera pieza de la capa
+// minima de llamadas Linux, tras la
+// creacion de directorio de M-663:
+// rename (82), renameat (264) y
+// renameat2 (316) sobre la unica raiz
+// "/" declarada, sin namespace montado
+// todavia: la raiz no se puede mover ni
+// ser destino, y no hay nombre nuevo que
+// crear sin fingir. Medido con syscall
+// cruda en el Linux real sobre directorio
+// temporal propio (uid 0): renombrar "."
+// o ".." a cualquier cosa da -16 EBUSY y
+// tambien cualquier cosa a "." o "..";
+// "/" a "/" da -16 y "/" a otro nombre
+// -18 EXDEV en el real (cruce de montaje;
+// aqui una sola raiz sin otro montaje,
+// se declara -16 EBUSY para todo lo que
+// resuelve a la raiz); directorio o
+// archivo real si se renombra, sobre
+// directorio vacio o archivo se reemplaza,
+// directorio sobre archivo -20 ENOTDIR,
+// archivo sobre directorio -21 EISDIR,
+// enlace se mueve el enlace, aqui sin
+// namespace no hay exito que fingir,
+// declarado; vacia o ausente -2 ENOENT,
+// nula o mala -14 EFAULT mandando sobre
+// el ocupado, componente de mas de 255
+// -36 ENAMETOOLONG (255 exactos si vale
+// en el real), archivo como componente
+// -20 ENOTDIR (aqui lo ausente sigue -2
+// declarado) y argumentos extra
+// ignorados. Orden medido: banderas de
+// renameat2 primero, luego ruta vieja
+// (vacia -2 y nula -14 antes que su
+// dirfd), su dirfd, ruta nueva y su
+// dirfd; si cualquiera de las dos
+// resuelve a la raiz, -16 manda sobre el
+// error de la otra ("." a componente
+// largo y componente largo a "." dan
+// -16), y entre ausente y largo manda la
+// vieja. renameat: dirfd malo relativo
+// -9 EBADF (tambien con componente
+// largo), absoluto ignora el dirfd,
+// consola relativa -20 ENOTDIR, dirfd de
+// directorio y O_PATH valen y el dirfd
+// se trunca a int. renameat2: banderas
+// truncadas a u32, validas 0, 1
+// NOREPLACE, 2 EXCHANGE, 4 WHITEOUT y 5
+// NOREPLACE+WHITEOUT; 3, 6, 7, 8 y -1 dan
+// -22 EINVAL mandando primero incluso
+// con ruta nula, vacia o dirfd malo, y
+// con banderas validas la raiz sigue
+// -16. Limites honestos: solo la raiz
+// resuelve y no se mueve, sin
+// persistencia entre arranques; sin WiFi
+// real todavia.
+unsafe fn linux_rename_primer_byte(ruta: u64) -> (u64, u8) {
+    if !user_buffer_ok(ruta, 1) {
+        return ((-14i64) as u64, 0); // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        return ((-2i64) as u64, 0); // -ENOENT: vacia
+    }
+    (0, primero)
+}
+
+unsafe fn linux_rename_dirfd(dirfd: u64, primero: u8) -> u64 {
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if primero == b'/' || dirfd == (-100i64) as u64 {
+        return 0; // absoluto o AT_FDCWD: se ignora
+    }
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    match fd_entry(slot, dirfd) {
+        Some(entrada)
+            if fd_desc_directorio(entrada & 0xff).is_some() => 0,
+        Some(_) => (-20i64) as u64, // -ENOTDIR
+        None => (-9i64) as u64,     // -EBADF
+    }
+}
+
+unsafe fn linux_rename_comun(
+    dirfd_vieja: u64,
+    vieja: u64,
+    dirfd_nueva: u64,
+    nueva: u64,
+) -> u64 {
+    let (error, primero_vieja) = linux_rename_primer_byte(vieja);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd_vieja, primero_vieja);
+    if error != 0 {
+        return error;
+    }
+    let (error, primero_nueva) = linux_rename_primer_byte(nueva);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd_nueva, primero_nueva);
+    if error != 0 {
+        return error;
+    }
+    let resuelta_vieja = linux_resolver_raiz(vieja);
+    let resuelta_nueva = linux_resolver_raiz(nueva);
+    if resuelta_vieja == 0 || resuelta_nueva == 0 {
+        return (-16i64) as u64; // -EBUSY: la raiz no se mueve
+    }
+    resuelta_vieja // entre ausente y largo manda la vieja
+}
+
+unsafe fn linux_rename(vieja: u64, nueva: u64) -> u64 {
+    linux_rename_comun(
+        (-100i64) as u64,
+        vieja,
+        (-100i64) as u64,
+        nueva,
+    )
+}
+
+unsafe fn linux_renameat(
+    dirfd_vieja: u64,
+    vieja: u64,
+    dirfd_nueva: u64,
+    nueva: u64,
+) -> u64 {
+    linux_rename_comun(dirfd_vieja, vieja, dirfd_nueva, nueva)
+}
+
+unsafe fn linux_renameat2(
+    dirfd_vieja: u64,
+    vieja: u64,
+    dirfd_nueva: u64,
+    nueva: u64,
+    banderas: u64,
+) -> u64 {
+    // Banderas truncadas a u32 y validadas
+    // primero: solo 0, 1, 2, 4 y 5 valen.
+    let banderas = banderas as u32;
+    if !matches!(banderas, 0 | 1 | 2 | 4 | 5) {
+        return (-22i64) as u64; // -EINVAL: banderas mandan
+    }
+    linux_rename_comun(dirfd_vieja, vieja, dirfd_nueva, nueva)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14285,7 +14440,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 112, 0x000C007C), machine
+//     (etapa 12, revision 113, 0x000C007D), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14348,8 +14503,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.112"),
-        (3, b"#112 ChaseOS ABI 0x000C007C"),
+        (2, b"12.113"),
+        (3, b"#113 ChaseOS ABI 0x000C007D"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15696,6 +15851,23 @@ extern "C" fn chase_linux_syscall_handler(
             // raiz declarada (M-663).
             linux_mkdirat(arg1, arg2, arg3)
         },
+        82 => unsafe {
+            // rename(vieja, nueva): la raiz
+            // declarada no se mueve, -EBUSY
+            // (M-666).
+            linux_rename(arg1, arg2)
+        },
+        264 => unsafe {
+            // renameat(dirfd, vieja, dirfd,
+            // nueva): raiz declarada (M-666).
+            linux_renameat(arg1, arg2, arg3, arg4)
+        },
+        316 => unsafe {
+            // renameat2(dirfd, vieja, dirfd,
+            // nueva, banderas): banderas
+            // validadas primero (M-666).
+            linux_renameat2(arg1, arg2, arg3, arg4, arg5)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -16902,7 +17074,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007c",
+    "cmp rax, 0x000c007d",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26735,6 +26907,14 @@ unsafe fn report_loader() {
     // ultimo, tras BORRAR.ELF, y no
     // mueve estado.
     let crear_elf = loader_run(b"CREAR.ELF");
+    // M-666: RENOMBR.ELF (init-directorio/
+    // renombrar.c, -pie) verifica rename,
+    // renameat y renameat2 desde anillo 3:
+    // la raiz declarada no se mueve y da
+    // -EBUSY, errores medidos y salida
+    // 151. Corre el ultimo, tras
+    // CREAR.ELF, y no mueve estado.
+    let renombr_elf = loader_run(b"RENOMBR.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27442,6 +27622,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_MKDIR_OK\n");
     } else {
         print("cargador: la verificacion creacion directorio raiz Linux no paso, sin OK\n");
+    }
+    // M-666: el marcador renombrar raiz
+    // solo sale si RENOMBR.ELF salio
+    // 151 y el nucleo sigue vivo en la
+    // version nueva.
+    if renombr_elf == Ok(151) && alive_version == SYSCALL_VERSION {
+        print("cargador: renombrar raiz Linux verificado, rename/renameat/renameat2 de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_RENAME_OK\n");
+    } else {
+        print("cargador: la verificacion renombrar raiz Linux no paso, sin OK\n");
     }
 }
 
