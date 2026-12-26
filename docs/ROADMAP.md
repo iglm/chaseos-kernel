@@ -4961,3 +4961,68 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    corrida, y podar la cola viva, que
    sigue por encima del umbral de 50
    completadas.
+6dr. ✅ M-668 enlace simbólico de la raíz
+   estilo Linux (symlink 88 y symlinkat
+   266 sobre la única raíz declarada sin
+   namespace todavía, crear el enlace
+   donde la ruta ya existe da -17 EEXIST y
+   no hay nombre nuevo que crear sin
+   fingir, medido con syscall cruda en el
+   Linux real sobre directorio temporal
+   propio uid 0: linkpath existente -17
+   por barra punto punto-punto doble barra
+   barra final directorio archivo enlace y
+   colgante, nombre nuevo real sí se crea
+   también colgante aquí sin namespace sin
+   éxito declarado ausente sigue -2, barra
+   final sobre nombre nuevo -2 archivo
+   como componente -20 aquí ausente sigue
+   -2 declarado, vacía/ausente -2
+   nula/mala -14 componente mayor de 255
+   -36 255 exactos sí se crea en el real
+   extra ignorados, objetivo validado
+   primero y entero vacío -2 nulo/malo -14
+   más de 4095 -36 4095 exactos y
+   componente de 300 valen destino
+   colgante vale mandando sobre linkpath
+   existente vacío nulo o largo y sobre el
+   dirfd, symlinkat tras el objetivo
+   linkpath vacía -2 y nula -14 antes que
+   el dirfd dirfd malo relativo -9 también
+   con componente largo absoluto ignora
+   dirfd consola relativa -20 dirfd
+   directorio y O_PATH valen dirfd
+   truncado a int; SIMBOL.ELF de 14024
+   bytes, clusters 8414 a 8427) verifica
+   todo eso en anillo 3 corriendo el
+   último sin mover estado, códigos de
+   fallo 718 a 724 y sale 152 por
+   exit_group;
+   RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+   intactos
+   151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90.
+   Marcador CHASEOS_RUST_LINUX_SYMLINK_OK,
+   versión 0x000C007E. Suite: 182
+   derivados, 181 exigibles, 1 exento
+   ath9k, 985 ticks/s. Límites: solo la
+   raíz resuelve y ya existe, así que
+   crear el enlace nunca tiene éxito por
+   ruta todavía, sin persistencia, arena
+   mmap acotada tras la imagen, el runtime
+   Go todavía no corre por clone/hilos y
+   arena mayor; sin WiFi real todavía.
+   Evidencia
+   evidencia/prueba-qemu-m668-simbolico-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la
+   imagen Go completa, una pieza
+   verificable por corrida; WiFi chip por
+   chip sigue esperando hardware real.
+   Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de
+   regresión QEMU desde M-570 pese a que
+   la regresión local pasa completa,
+   cuando se pueda leer el artefacto de
+   registro de la corrida, y podar la cola
+   viva, que sigue por encima del umbral
+   de 50 completadas.

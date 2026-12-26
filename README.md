@@ -6521,3 +6521,54 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m666-renombrar-2026-12-26.log`.
+- **enlace simbólico de la raíz estilo Linux**
+  (M-668, marcador `CHASEOS_RUST_LINUX_SYMLINK_OK`,
+  versión de la ventanilla `0x000C007E`): sexagésima
+  segunda pieza de la capa mínima de llamadas Linux,
+  tras renombrar de M-666. `symlink` (88) y
+  `symlinkat` (266) sobre la única raíz `/`
+  declarada, sin namespace de archivos montado
+  todavía: crear el enlace donde la ruta ya existe
+  da -17 EEXIST y no hay nombre nuevo que crear sin
+  fingir. Medido con syscall cruda en el Linux real
+  sobre directorio temporal propio (uid 0): linkpath
+  existente da -17 por `/`, `.`, `..`, doble barra,
+  barra final, directorio, archivo, enlace y enlace
+  colgante; nombre nuevo real sí se crea (también
+  colgante, aquí sin namespace sin éxito declarado,
+  ausente sigue -2), barra final sobre nombre nuevo
+  -2, archivo como componente -20 ENOTDIR (aquí lo
+  ausente sigue -2 declarado), vacía o ausente -2
+  ENOENT, nula o mala -14 EFAULT, componente de más
+  de 255 -36 ENAMETOOLONG (255 exactos sí se crea en
+  el real) y argumentos extra ignorados. El objetivo
+  se valida primero y entero: vacío -2, nulo o malo
+  -14 y más de 4095 bytes -36 (4095 exactos y
+  componente de 300 valen, destino colgante vale),
+  mandando sobre linkpath existente, vacío, nulo o
+  largo y sobre el dirfd. `symlinkat`: tras el
+  objetivo, linkpath vacía -2 y nula -14 antes que
+  el dirfd, dirfd malo relativo -9 EBADF (también
+  con componente largo), absoluto ignora el dirfd,
+  consola relativa -20 ENOTDIR, dirfd de directorio
+  y O_PATH valen y el dirfd se trunca a int. La
+  prueba es `init-directorio/simbolico.c`:
+  `SIMBOL.ELF` de 14024 bytes, clusters 8414 a 8427;
+  corre el último, desde anillo 3 verifica todo eso
+  sin mover estado y sale 152 por `exit_group`,
+  códigos de fallo 718 a 724, con
+  RENOMBR/CREAR/BORRAR/TRUNCAR/TIEMPOS/CHOWN/CHMOD/ENLACE/STATFS/ACCESO/LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE
+  intactos saliendo
+  151/150/149/148/147/146/145/144/143/142/141/140/139/138/137/136/135/134/133/132/131/130/129/128/127/126/125/124/123/122/121/120/119/118/117/116/115/114/113/112/111/110/109/108/107/106/105/104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/86/90
+  en la misma corrida. Suite: 182 marcadores
+  derivados, 181 exigibles en QEMU y 1 exento ath9k
+  de hardware real, medición 985 ticks/s. Límites
+  honestos: solo la raíz resuelve y ya existe, así
+  que crear el enlace nunca tiene éxito por ruta
+  todavía, sin persistencia entre arranques, la
+  arena sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m668-simbolico-2026-12-26.log`.

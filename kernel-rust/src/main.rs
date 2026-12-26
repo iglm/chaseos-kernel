@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C007D (etapa 12, revision 113:
-//     M-666 rename/renameat/renameat2 estilo Linux,
+//   3 version: devuelve 0x000C007E (etapa 12, revision 114:
+//     M-668 symlink/symlinkat estilo Linux,
+//     verificado contra el Linux real tras M-666
+//     rename/renameat/renameat2 estilo Linux,
 //     verificado contra el Linux real tras M-663
 //     mkdir/mkdirat estilo Linux, verificado contra
 //     el Linux real tras M-662 rmdir/unlink/unlinkat
@@ -3438,7 +3440,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_007D;
+const SYSCALL_VERSION: u64 = 0x000C_007E;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9256,6 +9258,109 @@ unsafe fn linux_renameat2(
     linux_rename_comun(dirfd_vieja, vieja, dirfd_nueva, nueva)
 }
 
+// ---------------- enlace simbolico raiz (M-668) ----------------
+// Sexagesima segunda pieza de la capa
+// minima de llamadas Linux, tras
+// renombrar de M-666: symlink (88) y
+// symlinkat (266) sobre la unica raiz
+// "/" declarada, sin namespace montado
+// todavia: crear el enlace donde el
+// destino de la ruta ya existe (la
+// raiz) da -17 EEXIST y no hay nombre
+// nuevo que crear sin fingir. Medido
+// con syscall cruda en el Linux real
+// sobre directorio temporal propio
+// (uid 0): linkpath existente da -17
+// por "/", ".", "..", doble barra,
+// barra final, directorio, archivo,
+// enlace y enlace colgante; nombre
+// nuevo real si se crea (tambien
+// colgante, aqui sin namespace sin
+// exito declarado, ausente sigue -2),
+// barra final sobre nombre nuevo -2,
+// archivo como componente -20 ENOTDIR
+// (aqui lo ausente sigue -2 declarado),
+// vacia o ausente -2 ENOENT, nula o
+// mala -14 EFAULT, componente de mas
+// de 255 -36 ENAMETOOLONG (255 exactos
+// si se crea en el real) y argumentos
+// extra ignorados. El objetivo se
+// valida primero y entero: vacio -2,
+// nulo o malo -14 y mas de 4095 bytes
+// -36 (4095 exactos y componente de
+// 300 valen, destino colgante vale),
+// mandando sobre linkpath existente,
+// vacio, nulo o largo y sobre el
+// dirfd. symlinkat: tras el objetivo,
+// linkpath vacia -2 y nula -14 antes
+// que el dirfd, dirfd malo relativo
+// -9 EBADF (tambien con componente
+// largo), absoluto ignora el dirfd,
+// consola relativa -20 ENOTDIR, dirfd
+// de directorio y O_PATH valen y el
+// dirfd se trunca a int. Limites
+// honestos: solo la raiz resuelve y ya
+// existe, sin persistencia entre
+// arranques; sin WiFi real todavia.
+unsafe fn linux_symlink_objetivo(objetivo: u64) -> u64 {
+    // Primera pasada estilo getname sobre
+    // el objetivo: vacio -2, malo -14 y
+    // sin NUL en 4096 bytes -36, como el
+    // Linux medido (4095 exactos valen).
+    for i in 0..4096u64 {
+        if !user_buffer_ok(objetivo + i, 1) {
+            return (-14i64) as u64; // -EFAULT
+        }
+        if ptr::read_volatile((objetivo + i) as *const u8) == 0 {
+            if i == 0 {
+                return (-2i64) as u64; // -ENOENT: vacio
+            }
+            return 0;
+        }
+    }
+    (-36i64) as u64 // -ENAMETOOLONG: 4096 o mas
+}
+
+unsafe fn linux_symlink(objetivo: u64, ruta: u64) -> u64 {
+    let error = linux_symlink_objetivo(objetivo);
+    if error != 0 {
+        return error;
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-17i64) as u64 // -EEXIST: la raiz ya existe
+}
+
+unsafe fn linux_symlinkat(
+    objetivo: u64,
+    dirfd: u64,
+    ruta: u64,
+) -> u64 {
+    // Objetivo primero y entero; luego
+    // primer byte de la ruta (vacia -2 y
+    // nula -14 antes que el dirfd) y el
+    // dirfd, como el Linux medido.
+    let error = linux_symlink_objetivo(objetivo);
+    if error != 0 {
+        return error;
+    }
+    let (error, primero) = linux_rename_primer_byte(ruta);
+    if error != 0 {
+        return error;
+    }
+    let error = linux_rename_dirfd(dirfd, primero);
+    if error != 0 {
+        return error;
+    }
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    (-17i64) as u64 // -EEXIST: la raiz ya existe
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -14440,7 +14545,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 113, 0x000C007D), machine
+//     (etapa 12, revision 114, 0x000C007E), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -14503,8 +14608,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.113"),
-        (3, b"#113 ChaseOS ABI 0x000C007D"),
+        (2, b"12.114"),
+        (3, b"#114 ChaseOS ABI 0x000C007E"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -15868,6 +15973,17 @@ extern "C" fn chase_linux_syscall_handler(
             // validadas primero (M-666).
             linux_renameat2(arg1, arg2, arg3, arg4, arg5)
         },
+        88 => unsafe {
+            // symlink(objetivo, ruta): la raiz
+            // declarada ya existe, -EEXIST
+            // (M-668).
+            linux_symlink(arg1, arg2)
+        },
+        266 => unsafe {
+            // symlinkat(objetivo, dirfd, ruta):
+            // raiz declarada (M-668).
+            linux_symlinkat(arg1, arg2, arg3)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -17074,7 +17190,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c007d",
+    "cmp rax, 0x000c007e",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -26915,6 +27031,14 @@ unsafe fn report_loader() {
     // 151. Corre el ultimo, tras
     // CREAR.ELF, y no mueve estado.
     let renombr_elf = loader_run(b"RENOMBR.ELF");
+    // M-668: SIMBOL.ELF (init-directorio/
+    // simbolico.c, -pie) verifica symlink
+    // y symlinkat desde anillo 3: la raiz
+    // declarada ya existe y da -EEXIST,
+    // errores medidos y salida 152. Corre
+    // el ultimo, tras RENOMBR.ELF, y no
+    // mueve estado.
+    let simbol_elf = loader_run(b"SIMBOL.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -27632,6 +27756,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_RENAME_OK\n");
     } else {
         print("cargador: la verificacion renombrar raiz Linux no paso, sin OK\n");
+    }
+    // M-668: el marcador enlace simbolico
+    // raiz solo sale si SIMBOL.ELF salio
+    // 152 y el nucleo sigue vivo en la
+    // version nueva.
+    if simbol_elf == Ok(152) && alive_version == SYSCALL_VERSION {
+        print("cargador: enlace simbolico raiz Linux verificado, symlink/symlinkat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_SYMLINK_OK\n");
+    } else {
+        print("cargador: la verificacion enlace simbolico raiz Linux no paso, sin OK\n");
     }
 }
 
