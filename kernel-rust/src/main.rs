@@ -2924,8 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0063 (etapa 12, revision 87:
-//     M-608 mremap estilo Linux, verificado contra el
+//   3 version: devuelve 0x000C0064 (etapa 12, revision 88:
+//     M-609 getrusage/times estilo Linux, verificado contra el
+//     Linux real tras M-608 mremap estilo Linux, verificado contra el
 //     Linux real tras M-607 mlock/munlock/mlockall/munlockall/mlock2
 //     estilo Linux, verificado contra el Linux real
 //     tras M-606 brk estilo Linux, verificado contra el
@@ -3411,7 +3412,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0063;
+const SYSCALL_VERSION: u64 = 0x000C_0064;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3531,6 +3532,14 @@ static PROC_YIELDS: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(0) }; PROC
 // hasta 4; la llamada 10 la consulta/ajusta y la ronda la
 // copia a SCHED_PRIO para el quantum ponderado (12o).
 static PROC_PRIO: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
+// Grupo y sesion por proceso (M-610): todo proceso nace en
+// el grupo y la sesion 1 del init del nucleo (no hay
+// proceso 1 en la tabla de usuario, declarado);
+// setpgid/setsid estilo Linux los mueven y
+// getpgrp/getpgid/getsid los leen. Nada se hereda del
+// hueco reciclado: al registrar vuelven a 1.
+static PROC_PGID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
+static PROC_SID: [AtomicU64; PROC_SLOTS] = [const { AtomicU64::new(1) }; PROC_SLOTS];
 // Ticks de CPU propios por proceso (etapa 12r, M-436): el tick
 // APIC suma solo si interrumpio a anillo 3; la llamada 11 los
 // devuelve al proceso que llama.
@@ -4090,6 +4099,11 @@ fn proc_register_state(state: u64) -> u64 {
     PROC_CALLS[slot].store(0, Ordering::Relaxed);
     PROC_YIELDS[slot].store(0, Ordering::Relaxed);
     PROC_PRIO[slot].store(1, Ordering::Relaxed);
+    // M-610: proceso nuevo nace en el grupo y la sesion 1
+    // del init del nucleo; nada se hereda del hueco
+    // reciclado.
+    PROC_PGID[slot].store(1, Ordering::Relaxed);
+    PROC_SID[slot].store(1, Ordering::Relaxed);
     PROC_CPU_TICKS[slot].store(0, Ordering::Relaxed);
     // M-552: proceso nuevo nace sin TLS y la CPU tambien:
     // registrar solo ocurre desde el nucleo, sin programa
@@ -7175,6 +7189,164 @@ unsafe fn linux_times(destino: u64) -> u64 {
     // Retorno: ticks desde el arranque a 100 Hz, mismo
     // origen que CLOCK_MONOTONIC (ticks APIC a 1000 Hz).
     APIC_TICKS.load(Ordering::Relaxed) / 10
+}
+
+// ---------------- grupos y sesiones estilo Linux (M-610) ----------------
+// Trigesima sexta pieza de la capa minima de llamadas
+// Linux que el runtime Go espera, tras getrusage/times
+// de M-609: setpgid (109), getpgrp (111), setsid (112),
+// getpgid (121) y getsid (124) sobre la tabla de
+// procesos, con grupo y sesion guardados por hueco
+// (PROC_PGID/PROC_SID). Semantica calcada del Linux
+// real medido con syscall cruda en la maquina de
+// desarrollo:
+//   pid y pgid se truncan a int de 32 bits (2^32+pid
+//     vale como pid y 2^32 como 0, medido).
+//   getpgid(pid)/getsid(pid): pid 0 es el corriente;
+//     pid inexistente o negativo -3 ESRCH (medido).
+//   getpgrp(): el grupo del corriente.
+//   setpgid(pid, pgid): pid 0 es el corriente y pgid
+//     0 es el pid destino; pid o pgid negativo -22
+//     EINVAL; destino inexistente -3 ESRCH; unirse a
+//     un grupo inexistente o de otra sesion -1 EPERM
+//     (medido con pgid 999999 y con el grupo de otra
+//     sesion); el lider de sesion no puede setpgid,
+//     ni siquiera a su propio grupo (-1 EPERM, medido
+//     tras setsid). Crear grupo propio con pgid = pid
+//     y volver a un grupo existente de la misma sesion
+//     vale, tambien siendo lider de grupo sin serlo
+//     de sesion.
+//   setsid(): si el corriente ya es lider de grupo
+//     (pgid = pid) -1 EPERM (medido); si no, crea
+//     sesion y grupo nuevos con su pid y devuelve el
+//     pid.
+// Limites honestos declarados, sin fingir:
+//   - Todo proceso nace en el grupo y la sesion 1 del
+//     init del nucleo: no hay proceso 1 en la tabla de
+//     usuario, asi que getpgid(1)/getsid(1) dan -3
+//     ESRCH aunque la sesion 1 exista como origen, y
+//     el grupo 1 cuenta como grupo existente de la
+//     sesion 1 para poder volver a el con setpgid.
+//   - Todavia no hay hijos (sin clone/fork): setpgid
+//     solo mueve al proceso corriente; sobre otro
+//     proceso existente da -1 EPERM declarado (Linux
+//     solo deja mover hijos propios que aun no han
+//     hecho exec, y aqui no hay hijos todavia).
+//   - Sin terminal de control todavia: setsid no
+//     adquiere ninguna ni hay senales de grupo.
+//   - Sin proceso corriente (pid 0) las cinco dan -3
+//     ESRCH: el nucleo no es un proceso con grupo,
+//     coherente con la llamada 11 desde anillo 0.
+fn linux_proc_buscar(pid: i32) -> Option<usize> {
+    if pid <= 0 {
+        return None;
+    }
+    for slot in 0..PROC_SLOTS {
+        let estado = PROC_STATE[slot].load(Ordering::Relaxed);
+        if (estado == 1 || estado == 3)
+            && PROC_PID[slot].load(Ordering::Relaxed) == pid as u64
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+fn linux_getpgid(pid_arg: u64) -> u64 {
+    let pid = pid_arg as u32 as i32;
+    if pid == 0 {
+        let corriente = CURRENT_PID.load(Ordering::Relaxed);
+        if corriente == 0 {
+            return (-3i64) as u64; // -ESRCH: sin proceso
+        }
+        return PROC_PGID[proc_slot(corriente)].load(Ordering::Relaxed);
+    }
+    match linux_proc_buscar(pid) {
+        Some(slot) => PROC_PGID[slot].load(Ordering::Relaxed),
+        None => (-3i64) as u64, // -ESRCH
+    }
+}
+
+fn linux_getsid(pid_arg: u64) -> u64 {
+    let pid = pid_arg as u32 as i32;
+    if pid == 0 {
+        let corriente = CURRENT_PID.load(Ordering::Relaxed);
+        if corriente == 0 {
+            return (-3i64) as u64; // -ESRCH: sin proceso
+        }
+        return PROC_SID[proc_slot(corriente)].load(Ordering::Relaxed);
+    }
+    match linux_proc_buscar(pid) {
+        Some(slot) => PROC_SID[slot].load(Ordering::Relaxed),
+        None => (-3i64) as u64, // -ESRCH
+    }
+}
+
+fn linux_setpgid(pid_arg: u64, pgid_arg: u64) -> u64 {
+    let pid = pid_arg as u32 as i32;
+    let pgid = pgid_arg as u32 as i32;
+    if pid < 0 || pgid < 0 {
+        return (-22i64) as u64; // -EINVAL: negativo
+    }
+    let corriente = CURRENT_PID.load(Ordering::Relaxed);
+    if corriente == 0 {
+        return (-3i64) as u64; // -ESRCH: sin proceso
+    }
+    let destino = if pid == 0 { corriente } else { pid as u64 };
+    if destino != corriente {
+        // Sin hijos todavia: otro proceso existente no
+        // se puede mover (-1 EPERM declarado) y uno
+        // inexistente da -3 ESRCH, como en Linux.
+        return if linux_proc_buscar(pid).is_some() {
+            (-1i64) as u64 // -EPERM
+        } else {
+            (-3i64) as u64 // -ESRCH
+        };
+    }
+    let slot = proc_slot(corriente);
+    let sid = PROC_SID[slot].load(Ordering::Relaxed);
+    if sid == corriente {
+        return (-1i64) as u64; // -EPERM: lider de sesion
+    }
+    let nuevo = if pgid == 0 { destino } else { pgid as u64 };
+    if nuevo != destino {
+        // Unirse a un grupo existente de la misma
+        // sesion: el grupo 1 del init si la sesion es
+        // la 1, o el grupo de otro proceso vivo de la
+        // misma sesion. Si no, -1 EPERM como en Linux.
+        let mut existe = nuevo == 1 && sid == 1;
+        if !existe {
+            for otro in 0..PROC_SLOTS {
+                let estado = PROC_STATE[otro].load(Ordering::Relaxed);
+                if (estado == 1 || estado == 3)
+                    && PROC_PGID[otro].load(Ordering::Relaxed) == nuevo
+                    && PROC_SID[otro].load(Ordering::Relaxed) == sid
+                {
+                    existe = true;
+                    break;
+                }
+            }
+        }
+        if !existe {
+            return (-1i64) as u64; // -EPERM: grupo ajeno
+        }
+    }
+    PROC_PGID[slot].store(nuevo, Ordering::Relaxed);
+    0
+}
+
+fn linux_setsid() -> u64 {
+    let corriente = CURRENT_PID.load(Ordering::Relaxed);
+    if corriente == 0 {
+        return (-3i64) as u64; // -ESRCH: sin proceso
+    }
+    let slot = proc_slot(corriente);
+    if PROC_PGID[slot].load(Ordering::Relaxed) == corriente {
+        return (-1i64) as u64; // -EPERM: lider de grupo
+    }
+    PROC_SID[slot].store(corriente, Ordering::Relaxed);
+    PROC_PGID[slot].store(corriente, Ordering::Relaxed);
+    corriente
 }
 
 fn linux_close(fd: u64) -> u64 {
@@ -11664,8 +11836,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 86,
-//     0x000C0063), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 88,
+//     0x000C0064), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -11697,8 +11869,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.87",
-        b"#87 ChaseOS ABI 0x000C0063",
+        b"12.88",
+        b"#88 ChaseOS ABI 0x000C0064",
         b"x86_64",
         b"(none)",
     ];
@@ -12666,6 +12838,31 @@ extern "C" fn chase_linux_syscall_handler(
             // bytes y retorno en ticks de 100 Hz desde
             // el arranque (M-609).
             linux_times(arg1)
+        },
+        109 => {
+            // setpgid(pid, pgid): grupo propio o grupo
+            // existente de la misma sesion; lider de
+            // sesion -EPERM (M-610).
+            linux_setpgid(arg1, arg2)
+        },
+        111 => {
+            // getpgrp(): grupo del corriente (M-610).
+            linux_getpgid(0)
+        },
+        112 => {
+            // setsid(): sesion y grupo nuevos con el
+            // pid; lider de grupo -EPERM (M-610).
+            linux_setsid()
+        },
+        121 => {
+            // getpgid(pid): 0 es el corriente,
+            // inexistente -ESRCH (M-610).
+            linux_getpgid(arg1)
+        },
+        124 => {
+            // getsid(pid): 0 es el corriente,
+            // inexistente -ESRCH (M-610).
+            linux_getsid(arg1)
         },
         3 => {
             // close(fd): libera el hueco de la tabla de
@@ -13913,7 +14110,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0063",
+    "cmp rax, 0x000c0064",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -23548,6 +23745,16 @@ unsafe fn report_loader() {
     // 100 Hz coherente con el monotonico, y sale 125
     // por exit_group.
     let rusage_elf = loader_run(b"RUSAGE.ELF");
+    // M-610: GRUPO.ELF (init-grupo/grupo.c, -pie)
+    // verifica grupos y sesiones desde anillo 3:
+    // nace en grupo/sesion 1, pid truncado a 32 bits,
+    // inexistentes -ESRCH, setpgid con errores sin
+    // cambiar el grupo, grupo propio con setsid
+    // -EPERM por lider de grupo, vuelta al grupo 1,
+    // setsid bueno dejando grupo y sesion en el pid
+    // y lider de sesion sin poder setpgid, y sale
+    // 126 por exit_group.
+    let grupo_elf = loader_run(b"GRUPO.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -24013,6 +24220,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_GETRUSAGE_OK\n");
     } else {
         print("cargador: la verificacion getrusage/times Linux no paso, sin OK\n");
+    }
+    // M-610: el marcador grupo solo sale si
+    // GRUPO.ELF salio 126 (grupos y sesiones
+    // verificados en anillo 3) y el nucleo sigue
+    // vivo en la version nueva.
+    if grupo_elf == Ok(126) && alive_version == SYSCALL_VERSION {
+        print("cargador: grupos/sesiones Linux verificados, nace en grupo/sesion 1, setpgid/setsid con lideres protegidos como el Linux real\n");
+        serial_write("CHASEOS_RUST_LINUX_SETPGID_OK\n");
+    } else {
+        print("cargador: la verificacion grupos/sesiones Linux no paso, sin OK\n");
     }
 }
 

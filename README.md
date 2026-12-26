@@ -4922,3 +4922,64 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue siendo
   el usable). Evidencia
   `evidencia/prueba-qemu-m609-rusage-2026-12-26.log`.
+
+- **grupos de procesos y sesiones estilo Linux**
+  (M-610, marcador `CHASEOS_RUST_LINUX_SETPGID_OK`,
+  versión de la ventanilla `0x000C0064`): trigésima
+  sexta pieza de la capa mínima de llamadas Linux
+  que el runtime Go espera, tras getrusage/times de
+  M-609. Son `setpgid` (109), `getpgrp` (111),
+  `setsid` (112), `getpgid` (121) y `getsid` (124)
+  sobre la tabla de procesos, con grupo y sesión
+  guardados por hueco, verificadas contra el Linux
+  real medido con syscall cruda: pid y pgid se
+  truncan a int de 32 bits (2^32+pid vale como pid
+  y 2^32 como 0); `getpgid`/`getsid` de un pid
+  inexistente o negativo dan -3 ESRCH; `setpgid`
+  con pid o pgid negativo da -22 EINVAL, sobre un
+  pid inexistente -3 ESRCH y uniendo a un grupo
+  inexistente o de otra sesión -1 EPERM; el líder
+  de sesión no puede `setpgid`, ni siquiera a su
+  propio grupo, y el líder de grupo no puede
+  `setsid`, ambos -1 EPERM medidos; `setsid` bueno
+  devuelve el pid y deja grupo y sesión en el pid.
+  Todo proceso nace en el grupo y la sesión 1 del
+  init del núcleo y puede crear su grupo, volver
+  al grupo 1 de la misma sesión y luego crear su
+  sesión. La prueba es `init-grupo/grupo.c`
+  compilado en cada corrida con
+  `cc -nostdlib -pie --hash-style=sysv`:
+  `GRUPO.ELF` de 13856 bytes, clusters 6200 a
+  6213, código 2013, datos 224, entrada
+  4923; desde anillo 3 verifica todo lo
+  anterior y sale 126 por `exit_group` con
+  39 llamadas y cs puerta `0x0043`, con
+  códigos de fallo distintos 514 a 521, y con
+  RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/SYNC/
+  FALLOC/FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+  VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/
+  SEN/LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/
+  TLS/SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 125/124/123/122/121/120/119/118/117/
+  116/115/114/113/112/111/110/109/108/107/106/
+  105/104/103/102/101/100/99/98/97/96/95/94/93/
+  92/91/85/86/90 en la misma corrida. Suite: 156
+  marcadores derivados, 155 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  994 ticks/s. Límites honestos: no hay proceso
+  1 en la tabla de usuario, así que
+  `getpgid(1)`/`getsid(1)` dan -3 ESRCH aunque la
+  sesión 1 exista como origen y el grupo 1 cuente
+  como grupo existente de esa sesión; todavía no
+  hay hijos (sin `clone`/`fork`), así que
+  `setpgid` solo mueve al proceso corriente y
+  sobre otro proceso existente da -1 EPERM
+  declarado; sin terminal de control todavía,
+  `setsid` no adquiere ninguna ni hay señales de
+  grupo; sin proceso corriente las cinco dan -3
+  ESRCH; la arena sigue acotada tras la imagen y
+  el runtime Go todavía no corre encima porque le
+  falta `clone`/hilos de verdad y una arena mayor;
+  sin WiFi real todavía (ChaseOS Debian sigue
+  siendo el usable). Evidencia
+  `evidencia/prueba-qemu-m610-grupo-2026-12-26.log`.
