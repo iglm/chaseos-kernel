@@ -4213,7 +4213,7 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    109/108/107/106/105/104/103/102/101/
    100/99/98/97/96/95/94/93/92/91/85/
    86/90. Marcador
-   CHASEOS_RUST_LINUX_GETDENTS_OK, versión
+   CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK, versión
    0x000C0073. Suite: 171 derivados, 170
    exigibles, 1 exento ath9k, 922 ticks/s.
    Límites: solo la raíz y sus dos
@@ -5296,4 +5296,33 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    completa, capa Linux suma utime pero
    runtime Go aún pide clone/hilos de
    verdad y arena mayor, sin WiFi real
+   todavía.
+6dx. ✅ M-676 getdents clásico de la raíz
+   estilo Linux (getdents 78 sobre el
+   descriptor de la única raíz declarada
+   sin namespace todavía, complemento
+   clásico de getdents64 217 de M-640 con
+   la misma posición del descriptor,
+   medido con syscall cruda en el Linux
+   real sobre directorio vacío: dos
+   entradas linux_dirent de 24 bytes 48
+   en total nombre en el byte 18 tipo
+   directorio 4 en el último byte 23
+   inodo 1 d_off 1 tras punto y
+   2147483647 tras punto-punto siguiente
+   llamada 0 y al final 0 antes de mirar
+   el búfer, búfer de 24 a 47 da solo la
+   primera y deja la posición en 1, menor
+   de 24 o cuenta negativa -22 sin mover,
+   fd malo -9 no directorio -20 O_PATH
+   -9 búfer nulo o malo -14 sin mover,
+   posición compartida con getdents64 y
+   lseek rebobina, duplicado comparte
+   posición, extra ignorados, DENTS.ELF
+   en anillo 3 saliendo 158, marcador
+   CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK,
+   versión 0x000C0084) regresión QEMU
+   completa, capa Linux suma getdents
+   pero runtime Go aún pide clone/hilos
+   de verdad y arena mayor, sin WiFi real
    todavía.

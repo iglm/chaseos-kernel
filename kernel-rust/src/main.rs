@@ -2924,7 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0083 (etapa 12, revision 119:
+//   3 version: devuelve 0x000C0084 (etapa 12, revision 120:
+//     M-676 getdents clasico estilo Linux,
+//     verificado contra el Linux real
+//     tras M-675 utime clasico estilo Linux,
+//     verificado contra el Linux real tras
 //     M-674 stat/lstat estilo Linux,
 //     verificado contra el Linux real
 //     tras M-672 creat estilo Linux, verificado
@@ -3448,7 +3452,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0083;
+const SYSCALL_VERSION: u64 = 0x000C_0084;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8079,6 +8083,97 @@ unsafe fn linux_getdents64(fd: u64, bufer: u64, cuenta: u64) -> u64 {
             };
             ptr::write_volatile((base + 19 + j) as *mut u8, byte);
         }
+    }
+    let nueva = if pos + n >= 2 {
+        2147483647
+    } else {
+        pos + n
+    };
+    PROC_DIR_POS[slot][instancia].store(nueva, Ordering::Relaxed);
+    bytes
+}
+
+// ---------------- listar clasico raiz (M-676) ----------------
+// Sexagesima octava pieza de la capa minima de
+// llamadas Linux, tras utime de M-675: getdents
+// clasico (78) sobre el descriptor de la unica
+// raiz "/" declarada, complemento clasico de
+// getdents64 (217) de M-640 y con la misma
+// posicion del descriptor: la raiz solo contiene
+// "." y "..", tipo directorio (4) e inodo 1, sin
+// fingir archivos. Medido con syscall cruda en
+// el Linux real sobre directorio vacio: dos
+// entradas linux_dirent de 24 bytes (48 total),
+// nombre en el byte 18 y tipo en el ultimo byte
+// del registro (23), d_off 1 tras "." y
+// 2147483647 tras "..", siguiente llamada 0,
+// buffer de 24 a 47 da solo la primera, menor
+// de 24 o cuenta negativa -22 EINVAL sin mover
+// la posicion, fd malo -9 EBADF, no directorio
+// -20 ENOTDIR, O_PATH -9, buffer nulo/malo -14
+// EFAULT sin mover; al final devuelve 0 antes
+// de mirar el buffer, como el medido y como
+// getdents64. La posicion se comparte con
+// getdents64 y con lseek, como en Linux.
+// Limites honestos: solo la raiz y sus dos
+// entradas, sin permisos ni usuarios; sin WiFi
+// real todavia.
+unsafe fn linux_getdents(fd: u64, bufer: u64, cuenta: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let instancia = match fd_desc_directorio(entrada & 0xff) {
+        Some(v) => v,
+        None => return (-20i64) as u64, // -ENOTDIR
+    };
+    if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+        & 0x20_0000
+        != 0
+    {
+        return (-9i64) as u64; // -EBADF: O_PATH
+    }
+    let pos = PROC_DIR_POS[slot][instancia].load(Ordering::Relaxed);
+    if pos >= 2 {
+        return 0; // fin: tras ".." no queda nada
+    }
+    if (cuenta as i64) < 24 {
+        return (-22i64) as u64; // -EINVAL: no cabe una
+    }
+    let quedan = 2 - pos;
+    let caben = cuenta / 24;
+    let n = if caben < quedan { caben } else { quedan };
+    let bytes = n * 24;
+    if !user_buffer_ok(bufer, bytes) {
+        return (-14i64) as u64; // -EFAULT sin mover
+    }
+    for i in 0..n {
+        let cual = pos + i;
+        let base = bufer + i * 24;
+        let (doff, nombre): (i64, &[u8]) = if cual == 0 {
+            (1, b".\0")
+        } else {
+            (2147483647, b"..\0")
+        };
+        ptr::write_volatile(base as *mut u64, 1); // inodo raiz
+        ptr::write_volatile((base + 8) as *mut i64, doff);
+        ptr::write_volatile((base + 16) as *mut u16, 24);
+        // Nombre desde el byte 18, ceros de relleno
+        // y tipo directorio (4) en el ultimo byte.
+        for j in 0..5u64 {
+            let byte = if (j as usize) < nombre.len() {
+                nombre[j as usize]
+            } else {
+                0
+            };
+            ptr::write_volatile((base + 18 + j) as *mut u8, byte);
+        }
+        ptr::write_volatile((base + 23) as *mut u8, 4); // DT_DIR
     }
     let nueva = if pos + n >= 2 {
         2147483647
@@ -14963,7 +15058,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 119, 0x000C0083), machine
+//     (etapa 12, revision 120, 0x000C0084), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -15026,8 +15121,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.119"),
-        (3, b"#119 ChaseOS ABI 0x000C0083"),
+        (2, b"12.120"),
+        (3, b"#120 ChaseOS ABI 0x000C0084"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -16248,6 +16343,12 @@ extern "C" fn chase_linux_syscall_handler(
             // "." y ".." de la raiz declarada,
             // posicion del descriptor (M-640).
             linux_getdents64(arg1, arg2, arg3)
+        },
+        78 => unsafe {
+            // getdents(fd, bufer, cuenta): formato
+            // clasico linux_dirent de la raiz
+            // declarada, misma posicion (M-676).
+            linux_getdents(arg1, arg2, arg3)
         },
         21 => unsafe {
             // access(ruta, modo): existencia y
@@ -17649,7 +17750,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0083",
+    "cmp rax, 0x000c0084",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -27539,6 +27640,14 @@ unsafe fn report_loader() {
     // STATR.ELF, y restaura la raiz a
     // 0/0 fijo conocido.
     let utime_elf = loader_run(b"UTIME.ELF");
+    // M-676: DENTS.ELF (init-directorio/
+    // dents.c, -pie) verifica getdents
+    // clasico desde anillo 3: formato
+    // linux_dirent de la raiz declarada,
+    // posicion compartida con getdents64,
+    // errores medidos y salida 158. Corre
+    // el ultimo, tras UTIME.ELF.
+    let dents_elf = loader_run(b"DENTS.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -28316,6 +28425,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_UTIME_OK\n");
     } else {
         print("cargador: la verificacion utime raiz Linux no paso, sin OK\n");
+    }
+    // M-676: el marcador getdents clasico
+    // raiz solo sale si DENTS.ELF salio
+    // 158 y el nucleo sigue vivo en la
+    // version nueva.
+    if dents_elf == Ok(158) && alive_version == SYSCALL_VERSION {
+        print("cargador: getdents clasico raiz Linux verificado, getdents de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK\n");
+    } else {
+        print("cargador: la verificacion getdents clasico raiz Linux no paso, sin OK\n");
     }
 }
 

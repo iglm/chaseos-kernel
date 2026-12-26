@@ -5797,7 +5797,7 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   `evidencia/prueba-qemu-m639-abrir-2026-12-26.log`.
 
 - **listar directorio raíz estilo Linux**
-  (M-640, marcador `CHASEOS_RUST_LINUX_GETDENTS_OK`,
+  (M-640, marcador `CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK`,
   versión de la ventanilla `0x000C0073`):
   quincuagésima primera pieza de la capa mínima
   de llamadas Linux, tras abrir directorio de
@@ -6799,3 +6799,33 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin persistencia entre arranques; el runtime Go
   todavía no corre encima, le faltan clone/hilos de
   verdad y una arena mayor; sin WiFi real todavía.
+
+- **getdents clásico de la raíz estilo Linux**
+  (M-676, marcador `CHASEOS_RUST_LINUX_GETDENTS_CLASICO_OK`,
+  versión de la ventanilla `0x000C0084`): sexagésima
+  octava pieza de la capa mínima de llamadas Linux,
+  tras utime de M-675. `getdents` (78) sobre el
+  descriptor de la única raíz `/` declarada, sin
+  namespace de archivos montado todavía, complemento
+  clásico de getdents64 (217) de M-640 con la misma
+  posición del descriptor: la raíz solo contiene `.`
+  y `..`, tipo directorio (4) e inodo 1, sin fingir
+  archivos. Medido con syscall cruda en el Linux real
+  sobre directorio vacío: dos entradas linux_dirent
+  de 24 bytes (48 en total), nombre en el byte 18 y
+  tipo en el último byte del registro (23), d_off 1
+  tras `.` y 2147483647 tras `..`, siguiente llamada
+  0 y al final 0 antes de mirar el búfer, búfer de
+  24 a 47 da solo la primera y deja la posición en
+  1, menor de 24 o cuenta negativa -22 EINVAL sin
+  mover la posición, fd malo -9 EBADF, no directorio
+  -20 ENOTDIR, O_PATH -9, búfer nulo o malo -14
+  EFAULT sin mover, posición compartida con
+  getdents64 y con lseek (rebobina), duplicado
+  comparte posición y extra ignorados. DENTS.ELF
+  verifica todo eso desde anillo 3 y sale 158.
+  Límites honestos: solo la raíz y sus dos entradas,
+  sin permisos ni usuarios, sin persistencia entre
+  arranques; el runtime Go todavía no corre encima,
+  le faltan clone/hilos de verdad y una arena mayor;
+  sin WiFi real todavía.
