@@ -3916,3 +3916,75 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   real todavía (ChaseOS Debian sigue siendo el
   usable). Evidencia
   `evidencia/prueba-qemu-m588-timerfd-2026-12-25.log`.
+
+- **readv/writev estilo Linux** (M-590, marcador
+  `CHASEOS_RUST_LINUX_IOVEC_OK`, versión de la
+  ventanilla `0x000C004F`): vigésima primera pieza de
+  la capa mínima de llamadas Linux que el runtime Go
+  espera, tras la pila de M-548, la entrada `syscall`
+  de M-549, el TLS de M-552, el `mmap` anónimo de
+  M-555, el `futex` de M-557, las llamadas chicas de
+  arranque de M-562, el `getrandom` de M-567, la
+  preparación de hilos de M-568, la identidad del
+  sistema de M-570, la afinidad de CPU de M-571, los
+  límites de recursos de M-572, las señales de M-573,
+  `madvise` de M-574, los descriptores de M-575, las
+  tuberías de M-576, el epoll de M-578, el eventfd de
+  M-581, el poll/ppoll de M-583, el select/pselect6
+  de M-586 y el timerfd de M-588. Son `readv` (19) y
+  `writev` (20) con vectores iovec {base, longitud}
+  de 16 bytes sobre la tabla de 16 fds: consola,
+  tuberías, eventfd, timerfd y fd epoll. IOV_MAX
+  declarado de 64 vectores por llamada y no los 1024
+  de Linux: iovcnt negativo o mayor de 64 da -22,
+  arreglo malo -14, suma de longitudes con
+  desbordamiento o mayor que SSIZE_MAX -22, todo
+  validado antes de tocar nada y sin efectos
+  parciales, con el fd malo mandando primero con -9.
+  Solo se valida de cada segmento la parte que se
+  transfiere: un segmento malo más allá de lo
+  transferido no estorba y uno malo dentro da -14 sin
+  consumir ni copiar nada; segmentos de longitud 0 se
+  saltan también con base nula. Tubería: `readv`
+  reparte en orden y devuelve lo leido, vacía sin
+  escritores 0 EOF y con escritores -11 EAGAIN
+  declarado sin bloqueo real todavía; `writev` junta
+  en orden, parcial si no cabe, llena -11 sin copiar
+  y sin lectores -32 EPIPE declarado sin SIGPIPE
+  entregada todavía, también con total 0. eventfd y
+  timerfd: total menor de 8 da -22 como `read`, sin
+  valor -11 declarado y con valor los 8 bytes se
+  reparten o se juntan entre segmentos consumiendo o
+  sumando una sola vez, con desborde de eventfd -11
+  sin sumar parcial y `writev` a timerfd -22 también
+  con total 0. Consola: `writev` a stdout/stderr con
+  el tope declarado de 8192 bytes por llamada que
+  `write`, `readv` a stdin -38 ENOSYS declarado con
+  total mayor que 0 y 0 con total 0, extremos
+  cruzados y fd epoll -9 como `read`/`write`. La
+  prueba es `init-iovec/iovec.c` compilado en cada
+  corrida con `cc -nostdlib -pie --hash-style=sysv`:
+  `VEC.ELF` de 18272 bytes, clusters 4700 a 4717,
+  código 6941, datos 18112, entrada 9611; desde
+  anillo 3 verifica todo lo anterior, el cruce del
+  búfer circular, un dup compartiendo la descripción
+  y 64 segmentos reales de 1 byte en ambas
+  direcciones, y sale 111 por `exit_group` con 108
+  llamadas y cs puerta `0x0043`, con códigos de fallo
+  distintos 368 a 377, y con TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+  RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/INITELF/INITPIE/
+  GOPIE intactos saliendo 110/109/108/107/106/105/
+  104/103/102/101/100/99/98/97/96/95/94/93/92/91/85/
+  86/90 en la misma corrida. Suite: 141 marcadores
+  derivados, 140 exigibles en QEMU y 1 exento ath9k
+  de hardware real, segunda medición 1002 ticks/s.
+  Límites honestos: IOV_MAX declarado de 64, sin
+  bloqueo real (-11 declarado), sin SIGPIPE
+  entregada, sin archivos ni sockets todavía; la
+  arena `mmap` sigue acotada tras la imagen y el
+  runtime Go todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin WiFi
+  real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m590-iovec-2026-12-25.log`.

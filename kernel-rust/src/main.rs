@@ -2924,8 +2924,11 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C004E (etapa 12, revision 72:
-//     M-588 timerfd estilo Linux sobre descriptores,
+//   3 version: devuelve 0x000C004F (etapa 12, revision 73:
+//     M-590 readv/writev estilo Linux con vectores
+//     iovec sobre consola, tuberias, eventfd, timerfd
+//     y fd epoll, sobre M-588 timerfd estilo Linux
+//     sobre descriptores,
 //     tuberias, epoll, eventfd, poll y select, sobre
 //     M-586 select/pselect6 estilo Linux sobre
 //     descriptores, tuberias, epoll, eventfd y poll,
@@ -3383,7 +3386,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_004E;
+const SYSCALL_VERSION: u64 = 0x000C_004F;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -8029,6 +8032,404 @@ fn linux_write_timerfd(fd: u64) -> Option<u64> {
     Some((-22i64) as u64) // -EINVAL: sin escritura
 }
 
+// ---------------- readv/writev estilo Linux (M-590) ----------------
+// Vigesima primera pieza de la capa minima que el
+// runtime Go espera, tras la pila de M-548, la entrada
+// syscall de M-549, el TLS de M-552, el mmap de M-555,
+// el futex de M-557, las llamadas chicas de M-562,
+// getrandom de M-567, la preparacion de hilos de
+// M-568, la identidad de M-570, la afinidad de M-571,
+// los limites de M-572, las senales de M-573, madvise
+// de M-574, los descriptores de M-575, las tuberias de
+// M-576, el epoll de M-578, el eventfd de M-581, el
+// poll/ppoll de M-583, el select/pselect6 de M-586 y
+// el timerfd de M-588: readv (19) y writev (20), la
+// lectura y escritura por vectores iovec que glibc y
+// el runtime Go usan para juntar cabecera y cuerpo en
+// una sola llamada. Sobre la misma tabla de 16 fds y
+// las mismas descripciones que read/write: consola,
+// tuberias, eventfd, timerfd y fd epoll.
+// Semantica de Linux declarada, sin fingir:
+//   Cada iovec es {void *iov_base; size_t iov_len} de
+//     16 bytes. IOV_MAX declarado de 64 vectores por
+//     llamada (Linux admite 1024; aqui la capacidad es
+//     fija y declarada como las 64 entradas de poll):
+//     iovcnt negativo o mayor de 64 da -22 EINVAL, el
+//     arreglo entero se valida antes de tocar nada y
+//     puntero malo da -14 EFAULT, la suma de iov_len
+//     con desbordamiento o mayor que SSIZE_MAX da -22
+//     EINVAL, todo sin efectos parciales. El fd malo
+//     manda primero con -9 EBADF, como fcntl.
+//   Solo se valida de cada segmento la parte que de
+//     verdad se va a transferir: un segmento malo mas
+//     alla de lo transferido no estorba (transferencia
+//     parcial legal, como Linux) y uno malo dentro de
+//     lo transferido da -14 EFAULT sin consumir ni
+//     copiar nada, validado todo antes de mover un
+//     byte. Segmentos de longitud 0 se saltan, tambien
+//     con base nula.
+//   readv a tuberia reparte los bytes en orden entre
+//     los segmentos y devuelve lo leido (parcial si
+//     hay menos datos que sitio); vacia sin escritores
+//     da 0 EOF y vacia con escritores -11 EAGAIN
+//     declarado sin bloqueo real todavia, igual que
+//     read. Total 0 da 0 tras validar fd y vectores.
+//   readv a eventfd/timerfd exige total de al menos 8
+//     bytes o -22 EINVAL como read, sin valor da -11
+//     EAGAIN declarado y con valor reparte los 8 bytes
+//     del contador o las expiraciones entre segmentos
+//     y devuelve 8, consumiendo una sola vez.
+//   readv a consola de entrada da -38 ENOSYS declarado
+//     con total mayor que 0 (sin entrada todavia) y 0
+//     con total 0, igual que read; a extremo de
+//     escritura, consola de salida o fd epoll -9
+//     EBADF, como read.
+//   writev desde tuberia junta los segmentos en orden
+//     y devuelve lo copiado (parcial si no cabe todo);
+//     sin lectores -32 EPIPE declarado sin SIGPIPE
+//     entregada todavia (senales guardadas, M-573),
+//     tambien con total 0 como write; llena da -11
+//     EAGAIN declarado sin copiar nada; total 0 da 0.
+//   writev a eventfd exige total de al menos 8 o -22,
+//     junta los primeros 8 bytes entre segmentos y
+//     suma una sola vez devolviendo 8, con valor
+//     UINT64_MAX -22 y desborde del contador -11 sin
+//     sumar parcial, como write. A timerfd -22 EINVAL
+//     sin operacion de escritura, tambien con total 0,
+//     como write.
+//   writev a consola de salida imprime lo imprimible
+//     de los segmentos con el mismo tope declarado de
+//     8192 bytes por llamada que write y devuelve lo
+//     aceptado; a extremo de lectura, consola de
+//     entrada o fd epoll -9 EBADF, como write.
+// Limites honestos: IOV_MAX declarado de 64 y no los
+// 1024 de Linux, sin bloqueo real (-11 declarado),
+// sin SIGPIPE entregada, sin archivos ni sockets
+// todavia y el runtime Go aun no corre: le faltan
+// clone/hilos de verdad y una arena mayor; sin WiFi
+// real todavia.
+const IOV_MAX_DECLARADO: usize = 64;
+
+// Lee y valida el arreglo iovec entero sin tocar nada:
+// bases y longitudes en arreglos fijos y total sumado
+// con desbordamiento cazado. Err(errno) sin efectos.
+unsafe fn iovec_leer(
+    iov: u64,
+    cuenta: u64,
+    bases: &mut [u64; IOV_MAX_DECLARADO],
+    longitudes: &mut [u64; IOV_MAX_DECLARADO],
+) -> Result<u64, u64> {
+    if cuenta > IOV_MAX_DECLARADO as u64 {
+        // Negativo llega como u64 enorme: -EINVAL, y mas
+        // de IOV_MAX declarado tambien, como Linux.
+        return Err((-22i64) as u64);
+    }
+    if cuenta > 0 && !user_buffer_ok(iov, cuenta * 16) {
+        return Err((-14i64) as u64); // -EFAULT: arreglo malo
+    }
+    let mut total: u64 = 0;
+    for i in 0..cuenta as usize {
+        let base = ptr::read_volatile(
+            (iov + (i as u64) * 16) as *const u64,
+        );
+        let longitud = ptr::read_volatile(
+            (iov + (i as u64) * 16 + 8) as *const u64,
+        );
+        bases[i] = base;
+        longitudes[i] = longitud;
+        total = match total.checked_add(longitud) {
+            Some(v) if v <= i64::MAX as u64 => v,
+            // Desbordamiento o suma mayor que SSIZE_MAX:
+            // -EINVAL sin efectos, como Linux.
+            _ => return Err((-22i64) as u64),
+        };
+    }
+    Ok(total)
+}
+
+// Valida solo la parte de cada segmento que se va a
+// transferir (n bytes en orden): malo dentro da false
+// y nada se mueve; mas alla de n no se mira.
+fn iovec_parte_ok(
+    bases: &[u64; IOV_MAX_DECLARADO],
+    longitudes: &[u64; IOV_MAX_DECLARADO],
+    cuenta: usize,
+    n: u64,
+) -> bool {
+    let mut resto = n;
+    for i in 0..cuenta {
+        if resto == 0 {
+            break;
+        }
+        let trozo = longitudes[i].min(resto);
+        if trozo > 0 && !user_buffer_ok(bases[i], trozo) {
+            return false;
+        }
+        resto -= trozo;
+    }
+    true
+}
+
+unsafe fn linux_readv(fd: u64, iov: u64, cuenta: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let mut bases = [0u64; IOV_MAX_DECLARADO];
+    let mut longitudes = [0u64; IOV_MAX_DECLARADO];
+    let total = match iovec_leer(iov, cuenta, &mut bases, &mut longitudes)
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let cuenta = cuenta as usize;
+    // eventfd y timerfd: el valor de 8 bytes repartido
+    // entre segmentos, consumido una sola vez.
+    let valor8 = if let Some(instancia) = fd_desc_eventfd(descripcion) {
+        if total < 8 {
+            return (-22i64) as u64; // -EINVAL: menor de 8
+        }
+        let contador = PROC_EVENTFD_COUNT[slot][instancia]
+            .load(Ordering::Relaxed);
+        if contador == 0 {
+            return (-11i64) as u64; // -EAGAIN declarado
+        }
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, 8) {
+            return (-14i64) as u64; // -EFAULT: sin consumir
+        }
+        if PROC_EVENTFD_SEMAPHORE[slot][instancia]
+            .load(Ordering::Relaxed)
+            != 0
+        {
+            PROC_EVENTFD_COUNT[slot][instancia]
+                .store(contador - 1, Ordering::Relaxed);
+            1
+        } else {
+            PROC_EVENTFD_COUNT[slot][instancia]
+                .store(0, Ordering::Relaxed);
+            contador
+        }
+    } else if let Some(instancia) = fd_desc_timerfd(descripcion) {
+        if total < 8 {
+            return (-22i64) as u64; // -EINVAL: menor de 8
+        }
+        timerfd_actualizar(slot, instancia);
+        let pendientes = PROC_TIMERFD_PENDIENTES[slot][instancia]
+            .load(Ordering::Relaxed);
+        if pendientes == 0 {
+            return (-11i64) as u64; // -EAGAIN declarado
+        }
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, 8) {
+            return (-14i64) as u64; // -EFAULT: sin consumir
+        }
+        PROC_TIMERFD_PENDIENTES[slot][instancia]
+            .store(0, Ordering::Relaxed);
+        pendientes
+    } else {
+        // Consola, tuberia o fd no legible: abajo.
+        if !fd_desc_lectura(descripcion) {
+            return (-9i64) as u64; // -EBADF: no legible
+        }
+        if total == 0 {
+            return 0;
+        }
+        let tuberia = match fd_desc_tuberia(descripcion) {
+            Some(v) => v,
+            // Consola: sin entrada todavia, -ENOSYS.
+            None => return (-38i64) as u64,
+        };
+        let len = PROC_PIPE_LEN[slot][tuberia].load(Ordering::Relaxed);
+        if len == 0 {
+            if fd_descripcion_refs(slot, descripcion + 1) == 0 {
+                return 0; // EOF: sin escritores, como Linux
+            }
+            return (-11i64) as u64; // -EAGAIN declarado
+        }
+        let n = total.min(len).min(PIPE_CAP as u64);
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+            return (-14i64) as u64; // -EFAULT: sin consumir
+        }
+        let head = PROC_PIPE_HEAD[slot][tuberia]
+            .load(Ordering::Relaxed) as usize;
+        let mut hecho: u64 = 0;
+        for i in 0..cuenta {
+            if hecho >= n {
+                break;
+            }
+            let trozo = longitudes[i].min(n - hecho);
+            for j in 0..trozo {
+                let byte = PROC_PIPE_DATA[slot][tuberia]
+                    [(head + (hecho + j) as usize) % PIPE_CAP]
+                    .load(Ordering::Relaxed);
+                ptr::write_volatile((bases[i] + j) as *mut u8, byte);
+            }
+            hecho += trozo;
+        }
+        PROC_PIPE_HEAD[slot][tuberia].store(
+            ((head + n as usize) % PIPE_CAP) as u64,
+            Ordering::Relaxed,
+        );
+        PROC_PIPE_LEN[slot][tuberia].store(len - n, Ordering::Relaxed);
+        return n;
+    };
+    // Repartir los 8 bytes del valor entre segmentos.
+    let mut hecho: u64 = 0;
+    for i in 0..cuenta {
+        if hecho >= 8 {
+            break;
+        }
+        let trozo = longitudes[i].min(8 - hecho);
+        for j in 0..trozo {
+            ptr::write_volatile(
+                (bases[i] + j) as *mut u8,
+                (valor8 >> (8 * (hecho + j))) as u8,
+            );
+        }
+        hecho += trozo;
+    }
+    8
+}
+
+unsafe fn linux_writev(fd: u64, iov: u64, cuenta: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    let descripcion = entrada & 0xff;
+    let mut bases = [0u64; IOV_MAX_DECLARADO];
+    let mut longitudes = [0u64; IOV_MAX_DECLARADO];
+    let total = match iovec_leer(iov, cuenta, &mut bases, &mut longitudes)
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let cuenta = cuenta as usize;
+    // timerfd: sin operacion de escritura, como write.
+    if fd_desc_timerfd(descripcion).is_some() {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // eventfd: los primeros 8 bytes juntados entre
+    // segmentos, sumados una sola vez.
+    if let Some(instancia) = fd_desc_eventfd(descripcion) {
+        if total < 8 {
+            return (-22i64) as u64; // -EINVAL: menor de 8
+        }
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, 8) {
+            return (-14i64) as u64; // -EFAULT: sin efectos
+        }
+        let mut valor: u64 = 0;
+        let mut hecho: u64 = 0;
+        for i in 0..cuenta {
+            if hecho >= 8 {
+                break;
+            }
+            let trozo = longitudes[i].min(8 - hecho);
+            for j in 0..trozo {
+                valor |= (ptr::read_volatile(
+                    (bases[i] + j) as *const u8,
+                ) as u64)
+                    << (8 * (hecho + j));
+            }
+            hecho += trozo;
+        }
+        if valor == u64::MAX {
+            return (-22i64) as u64; // -EINVAL, como Linux
+        }
+        let contador = PROC_EVENTFD_COUNT[slot][instancia]
+            .load(Ordering::Relaxed);
+        if valor > (u64::MAX - 1) - contador {
+            // Pasaria de UINT64_MAX-1: -EAGAIN declarado
+            // sin sumar parcial, como write.
+            return (-11i64) as u64;
+        }
+        PROC_EVENTFD_COUNT[slot][instancia]
+            .store(contador + valor, Ordering::Relaxed);
+        return 8;
+    }
+    // Tuberia: juntar los segmentos en orden al bufer.
+    if let Some(tuberia) = fd_desc_tuberia(descripcion) {
+        if !fd_desc_escritura(descripcion) {
+            return (-9i64) as u64; // -EBADF: extremo lectura
+        }
+        if fd_descripcion_refs(slot, descripcion - 1) == 0 {
+            // Sin lectores: -EPIPE declarado, sin SIGPIPE
+            // entregada todavia, tambien con total 0.
+            return (-32i64) as u64;
+        }
+        if total == 0 {
+            return 0;
+        }
+        let len = PROC_PIPE_LEN[slot][tuberia].load(Ordering::Relaxed);
+        let sitio = PIPE_CAP as u64 - len;
+        if sitio == 0 {
+            return (-11i64) as u64; // -EAGAIN declarado
+        }
+        let n = total.min(sitio);
+        if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+            return (-14i64) as u64; // -EFAULT: sin copiar
+        }
+        let head = PROC_PIPE_HEAD[slot][tuberia]
+            .load(Ordering::Relaxed) as usize;
+        let cola = (head + len as usize) % PIPE_CAP;
+        let mut hecho: u64 = 0;
+        for i in 0..cuenta {
+            if hecho >= n {
+                break;
+            }
+            let trozo = longitudes[i].min(n - hecho);
+            for j in 0..trozo {
+                let byte =
+                    ptr::read_volatile((bases[i] + j) as *const u8);
+                PROC_PIPE_DATA[slot][tuberia]
+                    [(cola + (hecho + j) as usize) % PIPE_CAP]
+                    .store(byte, Ordering::Relaxed);
+            }
+            hecho += trozo;
+        }
+        PROC_PIPE_LEN[slot][tuberia]
+            .store(len + n, Ordering::Relaxed);
+        return n;
+    }
+    // Consola de salida o fd no escribible.
+    if !fd_desc_escritura(descripcion) {
+        return (-9i64) as u64; // -EBADF
+    }
+    if total == 0 {
+        return 0;
+    }
+    let n = total.min(8192);
+    if !iovec_parte_ok(&bases, &longitudes, cuenta, n) {
+        return (-14i64) as u64; // -EFAULT: sin imprimir
+    }
+    let mut hecho: u64 = 0;
+    for i in 0..cuenta {
+        if hecho >= n {
+            break;
+        }
+        let trozo = longitudes[i].min(n - hecho);
+        for j in 0..trozo {
+            let byte = ptr::read_volatile((bases[i] + j) as *const u8);
+            if byte == b'\n' || byte == b'\t' || (0x20..0x7F).contains(&byte) {
+                let b = [byte];
+                print(core::str::from_utf8_unchecked(&b));
+            }
+        }
+        hecho += trozo;
+    }
+    n
+}
+
 // ---------------- futex minimo estilo Linux (M-557) ----------------
 // Quinta pieza de la capa minima que el runtime Go espera,
 // tras la pila de M-548, la entrada syscall de M-549, el
@@ -8391,8 +8792,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 72,
-//     0x000C004E), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 73,
+//     0x000C004F), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -8424,8 +8825,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.72",
-        b"#72 ChaseOS ABI 0x000C004E",
+        b"12.73",
+        b"#73 ChaseOS ABI 0x000C004F",
         b"x86_64",
         b"(none)",
     ];
@@ -9123,6 +9524,19 @@ extern "C" fn chase_linux_syscall_handler(
             // intervalo en milisegundos de su reloj
             // (M-588).
             linux_timerfd_gettime(arg1, arg2)
+        },
+        19 => unsafe {
+            // readv(fd, iov, iovcnt): vectores iovec
+            // sobre consola, tuberias, eventfd y
+            // timerfd, IOV_MAX declarado 64, sin efectos
+            // parciales ante errores (M-590).
+            linux_readv(arg1, arg2, arg3)
+        },
+        20 => unsafe {
+            // writev(fd, iov, iovcnt): vectores iovec
+            // sobre consola, tuberias y eventfd, EPIPE
+            // sin SIGPIPE entregada todavia (M-590).
+            linux_writev(arg1, arg2, arg3)
         },
         1 => {
             // write(fd, bufer, cuenta): respeta la tabla
@@ -10431,7 +10845,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c004e",
+    "cmp rax, 0x000c004f",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -19929,6 +20343,14 @@ unsafe fn report_loader() {
     // de instancias y tabla llena declaradas, reloj
     // real del RTC, y sale 110 por exit_group.
     let timer_elf = loader_run(b"TIMER.ELF");
+    // M-590: VEC.ELF (init-iovec/iovec.c, -pie)
+    // verifica readv/writev desde anillo 3: vectores
+    // iovec sobre tuberia, consola, eventfd, timerfd y
+    // fd epoll, IOV_MAX declarado 64, suma con
+    // desbordamiento y punteros malos sin efectos
+    // parciales, parciales legales, EPIPE sin SIGPIPE,
+    // y sale 111 por exit_group.
+    let vec_elf = loader_run(b"VEC.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -20238,6 +20660,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_TIMERFD_OK\n");
     } else {
         print("cargador: la verificacion timerfd Linux no paso, sin OK\n");
+    }
+    // M-590: el marcador iovec solo sale si VEC.ELF
+    // salio 111 (readv/writev verificados en anillo 3
+    // sobre tuberia, consola, eventfd y timerfd) y el
+    // nucleo sigue vivo en la version nueva.
+    if vec_elf == Ok(111) && alive_version == SYSCALL_VERSION {
+        print("cargador: iovec Linux readv/writev verificadas, vectores sin efectos parciales y sin SIGPIPE todavia\n");
+        serial_write("CHASEOS_RUST_LINUX_IOVEC_OK\n");
+    } else {
+        print("cargador: la verificacion iovec Linux no paso, sin OK\n");
     }
 }
 

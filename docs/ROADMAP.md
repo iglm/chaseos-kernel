@@ -2496,6 +2496,78 @@ aplique, prueba en hardware real declarada como tal.
    local pasa completa, cuando se pueda leer el
    artefacto de registro de la corrida.
 
+
+6cc. ✅ M-590 readv/writev estilo Linux (2026-12-25):
+   vigésima primera pieza de la capa mínima Linux
+   para el runtime Go, tras la pila de M-548, la
+   entrada syscall de M-549, el TLS de M-552, el
+   mmap de M-555, el futex de M-557, las llamadas
+   chicas de M-562, getrandom de M-567, la
+   preparación de hilos de M-568, la identidad de
+   M-570, la afinidad de M-571, los límites de
+   M-572, las señales de M-573, madvise de M-574,
+   los descriptores de M-575, las tuberías de
+   M-576, el epoll de M-578, el eventfd de M-581,
+   el poll/ppoll de M-583, el select/pselect6 de
+   M-586 y el timerfd de M-588. readv (19) y
+   writev (20) con vectores iovec de 16 bytes
+   sobre la tabla de 16 fds: consola, tuberías,
+   eventfd, timerfd y fd epoll. IOV_MAX declarado
+   de 64 y no los 1024 de Linux: iovcnt negativo o
+   mayor -22, arreglo malo -14, suma desbordada o
+   mayor que SSIZE_MAX -22 sin efectos parciales,
+   fd malo mandando primero -9, solo la parte
+   transferida de cada segmento validada con
+   segmento malo lejano sin estorbar y malo dentro
+   -14 sin consumir ni copiar, longitud 0 saltada
+   también con base nula. Tubería repartiendo y
+   juntando en orden con parciales legales, cruce
+   del búfer circular, llena -11 EAGAIN declarado
+   sin copiar, vacía con escritores -11 y sin
+   escritores 0 EOF, sin lectores -32 EPIPE
+   declarado sin SIGPIPE entregada todavía también
+   con total 0. eventfd/timerfd con total menor de
+   8 -22, sin valor -11 declarado y 8 bytes
+   repartidos o juntados entre segmentos una sola
+   vez, desborde eventfd -11 sin sumar parcial y
+   writev a timerfd -22 también con total 0.
+   Consola de salida con tope declarado de 8192
+   por llamada, stdin -38 ENOSYS declarado con
+   total mayor que 0 y 0 con total 0, extremos
+   cruzados y fd epoll -9, dup compartiendo la
+   descripción y 64 segmentos reales de 1 byte en
+   ambas direcciones. VEC.ELF
+   (init-iovec/iovec.c, -pie, 18272 bytes,
+   clusters 4700 a 4717, código 6941, datos 18112,
+   entrada 9611) verifica todo eso en anillo 3,
+   códigos de fallo 368 a 377 y sale 111 por
+   exit_group, 108 llamadas, cs puerta 0x0043;
+   TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/
+   LIM/AFIN/IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/
+   SYSCALL/AUXV/INITELF/INITPIE/GOPIE intactos
+   110/109/108/107/106/105/104/103/102/101/100/
+   99/98/97/96/95/94/93/92/91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_IOVEC_OK, versión
+   0x000C004F. Suite: 141 derivados, 140
+   exigibles, 1 exento ath9k, 1002 ticks/s.
+   Límites: IOV_MAX declarado de 64, sin bloqueo
+   real (-11 declarado), sin SIGPIPE entregada,
+   sin archivos/sockets todavía; sin clone ni
+   hilos de verdad todavía; arena mmap acotada
+   tras la imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi real
+   todavía. Evidencia
+   evidencia/prueba-qemu-m590-iovec-2026-12-25.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen Go
+   completa, una pieza verificable por corrida;
+   WiFi chip por chip sigue esperando hardware
+   real. Queda anotado revisar por qué la CI de
+   GitHub cierra en fallo en el paso de regresión
+   QEMU desde M-570 pese a que la regresión local
+   pasa completa, cuando se pueda leer el
+   artefacto de registro de la corrida.
+
 7. Chase Go encima: primero init reducido compilado para nuestro
    espacio de usuario; luego el agente completo con API/modelo.
 8. Gráfico liviano propio, USB HID, instalador y persistencia
