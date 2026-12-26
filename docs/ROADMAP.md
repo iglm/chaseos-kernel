@@ -4430,3 +4430,73 @@ en reposo en cientos de MB como máximo, nunca GB obligatorios.
    M-570 pese a que la regresión local pasa
    completa, cuando se pueda leer el
    artefacto de registro de la corrida.
+6dl. ✅ M-647 dueño de la raíz estilo
+   Linux (chown 92, fchown 93, lchown 94 y
+   fchownat 260 sobre la única raíz "/"
+   declarada sin namespace todavía, el dueño
+   vive en estado del kernel nace 0/0 y
+   stat/statx lo describen y la consola
+   guarda el suyo, sin usuarios todavía;
+   medido con syscall cruda en el Linux real
+   sobre directorio temporal propio: uid/gid
+   truncados a 32 bits, -1 no cambia ese
+   lado, -2 da -22 EINVAL sin parcial y
+   después de resolver ruta o descriptor,
+   vacía/ausente -2, nula/mala -14, chown
+   con modo 047777 no limpia
+   setuid/setgid/sticky con uid 0, lchown
+   igual que chown en la raíz que no es
+   enlace, fchown directorio y consola
+   guardan dueño malo/O_PATH -9 fd truncado
+   a int otro descriptor -95 declarado,
+   fchownat banderas validadas primero solo
+   0x100 NOFOLLOW y 0x1000 EMPTY_PATH
+   truncadas a int otra -22 incluso con ruta
+   nula/ausente/dirfd malo, vacía con 0x1000
+   actúa sobre el dirfd AT_FDCWD raíz
+   directorio y O_PATH valen consola cambia
+   su dueño malo -9, vacía sin 0x1000 -2
+   incluso con dirfd malo, dirfd malo
+   relativo -9 consola relativa -20 pero
+   vacía -2 absoluto ignora dirfd dirfd
+   truncado a int extra ignorados;
+   CHOWN.ELF de 14040 bytes, clusters 8200 a
+   8213) verifica todo eso en anillo 3
+   corriendo el último, restaura 0/0,
+   códigos de fallo 669 a 677 y sale 146 por
+   exit_group; CHMOD/ENLACE/STATFS/ACCESO/
+   LISTA/ABRIR/CHDIR/CWD/TIEMPO/RESID/
+   GRUPOS/HORA/DORMIR/RESOL/PADRE/UMASK/
+   NOMBRE/SCHED/PRIO/GRUPO/RUSAGE/MREMAP/
+   MLOCK/BRK/MSYNC/ACONSE/SYNC/FALLOC/
+   FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/
+   VEC/TIMER/SELECT/POLL/EVFD/EPOLL/TUBO/
+   FD/MADV/SEN/LIM/AFIN/IDENT/HILOS/AZAR/
+   RELOJ/FUTEX/MMAP/TLS/SYSCALL/AUXV/
+   INITELF/INITPIE/GOPIE intactos 145/144/
+   143/142/141/140/139/138/137/136/135/134/
+   133/132/131/130/129/128/127/126/125/124/
+   123/122/121/120/119/118/117/116/115/114/
+   113/112/111/110/109/108/107/106/105/104/
+   103/102/101/100/99/98/97/96/95/94/93/92/
+   91/85/86/90. Marcador
+   CHASEOS_RUST_LINUX_CHOWN_OK, versión
+   0x000C0078. Suite: 176 derivados, 175
+   exigibles, 1 exento ath9k, 995
+   ticks/s. Límites: solo la raíz y la
+   consola guardan dueño, sin usuarios ni
+   persistencia, arena mmap acotada tras la
+   imagen, el runtime Go todavía no corre
+   por clone/hilos y arena mayor; sin WiFi
+   real todavía. Evidencia
+   evidencia/prueba-qemu-m647-chown-2026-12-26.log.
+   Siguiente paso: clone/hilos de verdad o
+   agrandar la ventana/arena para la imagen
+   Go completa, una pieza verificable por
+   corrida; WiFi chip por chip sigue
+   esperando hardware real. Queda anotado
+   revisar por qué la CI de GitHub cierra en
+   fallo en el paso de regresión QEMU desde
+   M-570 pese a que la regresión local pasa
+   completa, cuando se pueda leer el
+   artefacto de registro de la corrida.

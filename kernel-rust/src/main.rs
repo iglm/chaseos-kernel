@@ -2924,8 +2924,10 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0077 (etapa 12, revision 107:
-//     M-646 chmod/fchmod/fchmodat estilo Linux, verificado
+//   3 version: devuelve 0x000C0078 (etapa 12, revision 108:
+//     M-647 chown/fchown/lchown/fchownat estilo Linux,
+//     verificado contra el Linux real tras M-646
+//     chmod/fchmod/fchmodat estilo Linux, verificado
 //     contra el Linux real tras M-645 readlink/readlinkat estilo
 //     Linux, verificado contra el Linux real tras M-643 statfs/fstatfs estilo
 //     Linux, verificado contra el Linux real tras M-642 access/faccessat estilo Linux,
@@ -3427,7 +3429,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0077;
+const SYSCALL_VERSION: u64 = 0x000C_0078;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -3854,6 +3856,14 @@ static PROC_DIR_POS: [[AtomicU64; DIR_SLOTS]; PROC_SLOTS] =
 // 0755 y 0600, sin usuarios todavia (dueno 0).
 static RAIZ_MODO: AtomicU64 = AtomicU64::new(0o755);
 static CONSOLA_MODO: AtomicU64 = AtomicU64::new(0o600);
+// Duenos vivos de la raiz y la consola declaradas
+// (M-647): chown/fchown/lchown/fchownat los cambian
+// y stat/statx los describen coherentes; nacen 0/0,
+// sin usuarios todavia (la identidad sigue 0).
+static RAIZ_UID: AtomicU64 = AtomicU64::new(0);
+static RAIZ_GID: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_UID: AtomicU64 = AtomicU64::new(0);
+static CONSOLA_GID: AtomicU64 = AtomicU64::new(0);
 // Tiempos de metadatos estilo Linux (M-592): nacimiento
 // por descripcion (indice descripcion - 1, segundos RTC
 // con resolucion declarada de 1 s; 0 si el RTC no
@@ -8342,6 +8352,174 @@ fn linux_fchmod(fd: u64, modo: u64) -> u64 {
     (-95i64) as u64 // -EOPNOTSUPP declarado
 }
 
+
+// ---------------- dueno de la raiz (M-647) ----------------
+// Quincuagesima sexta pieza de la capa minima de
+// llamadas Linux, tras permisos de M-646: chown
+// (92), fchown (93), lchown (94) y fchownat (260)
+// sobre la unica raiz "/" declarada, sin namespace
+// montado todavia: el dueno vive en RAIZ_UID/GID
+// (nace 0/0) y stat/statx lo describen; la consola
+// declarada guarda el suyo (nace 0/0, visible en
+// fstat), como el /dev/null medido. Medido con
+// syscall cruda en el Linux real sobre directorio
+// temporal propio: uid/gid se truncan a 32 bits,
+// -1 (0xffffffff) no cambia ese lado, -2
+// (0xfffffffe) da -22 EINVAL sin cambio parcial y
+// manda despues de resolver ruta o descriptor
+// (ausente/vacia con -2 da -2, nula -14, descriptor
+// malo u O_PATH con -2 da -9), vacia/ausente -2
+// ENOENT, nula o mala -14 EFAULT; chown con modo
+// 047777 no limpia setuid/setgid/sticky en el Linux
+// medido con uid 0; lchown sobre la raiz (no es
+// enlace) actua igual que chown; fchown sobre
+// directorio cambia la raiz, sobre consola cambia
+// su dueno, malo u O_PATH -9 EBADF, descriptor
+// truncado a int; fchownat valida las banderas
+// primero (solo 0x100 AT_SYMLINK_NOFOLLOW y 0x1000
+// AT_EMPTY_PATH, truncadas a int; otra da -22
+// incluso con ruta nula, ausente o dirfd malo),
+// vacia con 0x1000 actua sobre el propio dirfd
+// (AT_FDCWD es la raiz declarada, directorio y
+// O_PATH valen, consola cambia su dueno, malo -9),
+// vacia sin 0x1000 da -2 incluso con dirfd malo,
+// dirfd malo relativo -9, consola relativa -20
+// ENOTDIR pero vacia -2, absoluto ignora el dirfd,
+// dirfd truncado a int y argumentos extra
+// ignorados. Limites honestos: solo la raiz y la
+// consola guardan dueno; otro descriptor valido
+// (tuberia, memfd, epoll...) da -95 EOPNOTSUPP
+// declarado aunque en el Linux medido tuberia,
+// memfd y /dev/null si aceptan y los anonimos dan
+// -95; la identidad del proceso sigue 0, sin
+// usuarios ni persistencia entre arranques; sin
+// WiFi real todavia.
+fn linux_aplicar_dueno(uid: u64, gid: u64, consola: bool) -> u64 {
+    // uid/gid de 32 bits: -2 invalido sin parcial,
+    // -1 no cambia ese lado, como el medido.
+    let uid = uid as u32;
+    let gid = gid as u32;
+    if uid == 0xffff_fffe || gid == 0xffff_fffe {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let (destino_uid, destino_gid) = if consola {
+        (&CONSOLA_UID, &CONSOLA_GID)
+    } else {
+        (&RAIZ_UID, &RAIZ_GID)
+    };
+    if uid != 0xffff_ffff {
+        destino_uid.store(uid as u64, Ordering::Relaxed);
+    }
+    if gid != 0xffff_ffff {
+        destino_gid.store(gid as u64, Ordering::Relaxed);
+    }
+    0
+}
+
+fn linux_fchown(fd: u64, uid: u64, gid: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    // El descriptor se trunca a int, como el medido.
+    let fd_int = fd as u32 as i32;
+    if fd_int < 0 {
+        return (-9i64) as u64; // -EBADF
+    }
+    let entrada = match fd_entry(slot, fd_int as u64) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF
+    };
+    let descripcion = entrada & 0xff;
+    if let Some(instancia) = fd_desc_directorio(descripcion) {
+        if PROC_DIR_FLAGS[slot][instancia].load(Ordering::Relaxed)
+            & 0x20_0000
+            != 0
+        {
+            return (-9i64) as u64; // -EBADF: O_PATH
+        }
+        return linux_aplicar_dueno(uid, gid, false);
+    }
+    if descripcion <= 3 {
+        // Consola caracter declarada, como el
+        // /dev/null medido: guarda su dueno.
+        return linux_aplicar_dueno(uid, gid, true);
+    }
+    (-95i64) as u64 // -EOPNOTSUPP declarado
+}
+
+unsafe fn linux_fchownat(
+    dirfd: u64,
+    ruta: u64,
+    uid: u64,
+    gid: u64,
+    banderas: u64,
+) -> u64 {
+    // Las banderas mandan primero, truncadas a int:
+    // solo NOFOLLOW y EMPTY_PATH, como el medido.
+    let banderas = banderas as u32;
+    if banderas & !0x1100 != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    // El dirfd se trunca a int, como el medido.
+    let dirfd = dirfd as u32 as i32 as i64 as u64;
+    if !user_buffer_ok(ruta, 1) {
+        return (-14i64) as u64; // -EFAULT
+    }
+    let primero = ptr::read_volatile(ruta as *const u8);
+    if primero == 0 {
+        if banderas & 0x1000 == 0 {
+            // Vacia sin EMPTY_PATH: -ENOENT incluso
+            // con dirfd malo, como el medido.
+            return (-2i64) as u64;
+        }
+        // Vacia con EMPTY_PATH actua sobre el
+        // propio dirfd; AT_FDCWD es la raiz.
+        if dirfd == (-100i64) as u64 {
+            return linux_aplicar_dueno(uid, gid, false);
+        }
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        let entrada = match fd_entry(slot, dirfd) {
+            Some(v) => v,
+            None => return (-9i64) as u64, // -EBADF
+        };
+        let descripcion = entrada & 0xff;
+        if fd_desc_directorio(descripcion).is_some() {
+            // Directorio y O_PATH valen aqui.
+            return linux_aplicar_dueno(uid, gid, false);
+        }
+        if descripcion <= 3 {
+            return linux_aplicar_dueno(uid, gid, true);
+        }
+        return (-95i64) as u64; // -EOPNOTSUPP declarado
+    }
+    if primero != b'/' && dirfd != (-100i64) as u64 {
+        let pid = CURRENT_PID.load(Ordering::Relaxed);
+        if pid == 0 {
+            return (-9i64) as u64; // -EBADF: sin proceso
+        }
+        let slot = proc_slot(pid);
+        match fd_entry(slot, dirfd) {
+            Some(entrada)
+                if fd_desc_directorio(entrada & 0xff).is_some() => {}
+            Some(_) => return (-20i64) as u64, // -ENOTDIR
+            None => return (-9i64) as u64,     // -EBADF
+        }
+    }
+    // La raiz no es enlace: NOFOLLOW no cambia
+    // nada aqui, como lchown sobre directorio.
+    let resuelta = linux_resolver_raiz(ruta);
+    if resuelta != 0 {
+        return resuelta;
+    }
+    linux_aplicar_dueno(uid, gid, false)
+}
+
 fn linux_nice_objetivos(which: i32, who: i32) -> Option<[bool; PROC_SLOTS]> {
     let corriente = CURRENT_PID.load(Ordering::Relaxed);
     if corriente == 0 {
@@ -11978,6 +12156,8 @@ struct MetadatosLinux {
     ino: u64,
     nlink: u64,
     modo: u32,
+    uid: u32,
+    gid: u32,
     rdev: u64,
     tamano: u64,
     bloques: u64,
@@ -12008,6 +12188,8 @@ fn linux_metadatos_descripcion(
         ino: 0x4348_0000 + slot as u64 * 256 + ino_desc,
         nlink: 1,
         modo: 0o000600,
+        uid: 0,
+        gid: 0,
         rdev: 0,
         tamano: 0,
         bloques: 0,
@@ -12024,11 +12206,15 @@ fn linux_metadatos_descripcion(
         meta.ino = raiz.ino;
         meta.nlink = raiz.nlink;
         meta.modo = raiz.modo;
+        meta.uid = raiz.uid;
+        meta.gid = raiz.gid;
         meta.tamano = raiz.tamano;
         meta.bloques = raiz.bloques;
     } else if descripcion <= 3 {
         meta.dev = (5 << 8) | 1;
         meta.modo = 0o020000 | CONSOLA_MODO.load(Ordering::Relaxed) as u32;
+        meta.uid = CONSOLA_UID.load(Ordering::Relaxed) as u32;
+        meta.gid = CONSOLA_GID.load(Ordering::Relaxed) as u32;
         meta.rdev = (5 << 8) | 1;
     } else if fd_desc_tuberia(descripcion).is_some() {
         meta.dev = 16;
@@ -12059,6 +12245,8 @@ fn linux_metadatos_raiz(slot: usize) -> MetadatosLinux {
         ino: 1,
         nlink: 2,
         modo: 0o040000 | RAIZ_MODO.load(Ordering::Relaxed) as u32,
+        uid: RAIZ_UID.load(Ordering::Relaxed) as u32,
+        gid: RAIZ_GID.load(Ordering::Relaxed) as u32,
         rdev: 0,
         tamano: 4096,
         bloques: 8,
@@ -12083,7 +12271,10 @@ unsafe fn linux_escribir_stat(
     ptr::write_volatile((destino + 8) as *mut u64, meta.ino);
     ptr::write_volatile((destino + 16) as *mut u64, meta.nlink);
     ptr::write_volatile((destino + 24) as *mut u32, meta.modo);
-    // uid/gid 0 en 28/32: sin usuarios todavia, declarado.
+    // uid/gid en 28/32: raiz y consola guardan el
+    // suyo desde M-647; el resto nace 0 declarado.
+    ptr::write_volatile((destino + 28) as *mut u32, meta.uid);
+    ptr::write_volatile((destino + 32) as *mut u32, meta.gid);
     ptr::write_volatile((destino + 40) as *mut u64, meta.rdev);
     ptr::write_volatile((destino + 48) as *mut u64, meta.tamano);
     ptr::write_volatile((destino + 56) as *mut u64, 4096);
@@ -12123,7 +12314,10 @@ unsafe fn linux_escribir_statx(
         (destino + 16) as *mut u32,
         meta.nlink as u32,
     );
-    // uid/gid 0 en 20/24: sin usuarios todavia.
+    // uid/gid en 20/24: raiz y consola guardan el
+    // suyo desde M-647; el resto nace 0 declarado.
+    ptr::write_volatile((destino + 20) as *mut u32, meta.uid);
+    ptr::write_volatile((destino + 24) as *mut u32, meta.gid);
     ptr::write_volatile(
         (destino + 28) as *mut u16,
         meta.modo as u16,
@@ -13445,7 +13639,7 @@ unsafe fn linux_get_robust_list(
 //     nodename chaseos al nacer (cambiable con
 //     sethostname 170 desde M-616), release y version
 //     derivados de la version ABI de la ventanilla
-//     (etapa 12, revision 107, 0x000C0077), machine
+//     (etapa 12, revision 108, 0x000C0078), machine
 //     x86_64 y domainname (none) al nacer (cambiable
 //     con setdomainname 171 desde M-616). El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
@@ -13508,8 +13702,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     }
     let campos: [(usize, &[u8]); 4] = [
         (0, b"ChaseOS"),
-        (2, b"12.107"),
-        (3, b"#107 ChaseOS ABI 0x000C0077"),
+        (2, b"12.108"),
+        (3, b"#108 ChaseOS ABI 0x000C0078"),
         (4, b"x86_64"),
     ];
     for i in 0..390u64 {
@@ -14784,6 +14978,27 @@ extern "C" fn chase_linux_syscall_handler(
             // (M-646).
             linux_fchmodat(arg1, arg2, arg3)
         },
+        92 => unsafe {
+            // chown(ruta, uid, gid): dueno de la
+            // raiz declarada (M-647).
+            linux_fchownat((-100i64) as u64, arg1, arg2, arg3, 0)
+        },
+        93 => {
+            // fchown(fd, uid, gid): raiz o consola
+            // declaradas (M-647).
+            linux_fchown(arg1, arg2, arg3)
+        },
+        94 => unsafe {
+            // lchown(ruta, uid, gid): la raiz no es
+            // enlace, igual que chown (M-647).
+            linux_fchownat((-100i64) as u64, arg1, arg2, arg3, 0x100)
+        },
+        260 => unsafe {
+            // fchownat(dirfd, ruta, uid, gid,
+            // banderas NOFOLLOW/EMPTY_PATH):
+            // raiz declarada (M-647).
+            linux_fchownat(arg1, arg2, arg3, arg4, arg5)
+        },
         35 => unsafe {
             // nanosleep(plazo, resto): duerme de verdad con
             // hlt, acotado a 60 s declarado (M-562).
@@ -15990,7 +16205,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0077",
+    "cmp rax, 0x000c0078",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -25778,6 +25993,14 @@ unsafe fn report_loader() {
     // ultimo: ningun programa anterior ve otro
     // modo que el 040755 de nacimiento.
     let chmod_elf = loader_run(b"CHMOD.ELF");
+    // M-647: CHOWN.ELF (init-directorio/dueno.c,
+    // -pie) verifica chown/fchown/lchown/fchownat
+    // desde anillo 3: dueno vivo de la raiz
+    // declarada coherente con stat/statx, errores
+    // medidos, restaura 0/0 y salida 146. Corre el
+    // ultimo: ningun programa anterior ve otro
+    // dueno que el 0/0 de nacimiento.
+    let chown_elf = loader_run(b"CHOWN.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -26439,6 +26662,15 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_CHMOD_OK\n");
     } else {
         print("cargador: la verificacion permisos raiz Linux no paso, sin OK\n");
+    }
+    // M-647: el marcador dueno raiz solo sale si
+    // CHOWN.ELF salio 146 y el nucleo sigue vivo
+    // en la version nueva.
+    if chown_elf == Ok(146) && alive_version == SYSCALL_VERSION {
+        print("cargador: dueno raiz Linux verificado, chown/fchown/lchown/fchownat de la raiz declarada\n");
+        serial_write("CHASEOS_RUST_LINUX_CHOWN_OK\n");
+    } else {
+        print("cargador: la verificacion dueno raiz Linux no paso, sin OK\n");
     }
 }
 

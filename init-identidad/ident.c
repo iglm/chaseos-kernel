@@ -118,9 +118,9 @@ __attribute__((used)) long verificar(void)
         return 224; /* sysname no es ChaseOS */
     if (!texto_igual(uts.nodename, "chaseos"))
         return 224; /* nodename inesperado */
-    if (!texto_igual(uts.release, "12.107"))
+    if (!texto_igual(uts.release, "12.108"))
         return 225; /* release no sale de la ABI */
-    if (!texto_igual(uts.version, "#107 ChaseOS ABI 0x000C0077"))
+    if (!texto_igual(uts.version, "#108 ChaseOS ABI 0x000C0078"))
         return 225; /* version no sale de la ABI */
     if (!texto_igual(uts.machine, "x86_64"))
         return 226; /* machine no es x86_64 */

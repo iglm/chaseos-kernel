@@ -6070,3 +6070,78 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   sin WiFi real todavía (ChaseOS Debian sigue
   siendo el usable). Evidencia
   `evidencia/prueba-qemu-m646-chmod-2026-12-26.log`.
+
+- **dueño de la raíz estilo Linux**
+  (M-647, marcador `CHASEOS_RUST_LINUX_CHOWN_OK`,
+  versión de la ventanilla `0x000C0078`):
+  quincuagésima sexta pieza de la capa mínima
+  de llamadas Linux, tras permisos de M-646.
+  `chown` (92), `fchown` (93), `lchown` (94) y
+  `fchownat` (260) sobre la única raíz `/`
+  declarada, sin namespace de archivos montado
+  todavía: el dueño vive en estado del kernel
+  (nace 0/0), `stat`/`statx` lo describen y la
+  consola declarada guarda el suyo (nace 0/0,
+  visible en `fstat`), sin fingir usuarios (la
+  identidad del proceso sigue 0). Medido con
+  syscall cruda en el Linux real sobre
+  directorio temporal propio: uid/gid se
+  truncan a 32 bits, -1 no cambia ese lado, -2
+  da -22 EINVAL sin cambio parcial y manda
+  después de resolver ruta o descriptor
+  (ausente o vacía con -2 da -2, nula -14,
+  descriptor malo u O_PATH con -2 da -9),
+  vacía o ausente -2 ENOENT, nula o mala -14
+  EFAULT; `chown` con modo 047777 no limpia
+  setuid/setgid/sticky en el Linux medido con
+  uid 0; `lchown` sobre la raíz, que no es
+  enlace, actúa igual que `chown`; `fchown`
+  sobre directorio cambia la raíz y sobre
+  consola cambia su dueño, descriptor malo u
+  O_PATH -9 EBADF, el descriptor se trunca a
+  int y otro descriptor válido da -95
+  EOPNOTSUPP declarado; `fchownat` valida las
+  banderas primero (solo 0x100
+  AT_SYMLINK_NOFOLLOW y 0x1000 AT_EMPTY_PATH,
+  truncadas a int; otra da -22 incluso con
+  ruta nula, ausente o dirfd malo), vacía con
+  0x1000 actúa sobre el propio dirfd
+  (AT_FDCWD es la raíz, directorio y O_PATH
+  valen, consola cambia su dueño, malo -9),
+  vacía sin 0x1000 da -2 incluso con dirfd
+  malo, dirfd malo relativo -9, consola
+  relativa -20 ENOTDIR pero vacía -2, absoluto
+  ignora el dirfd, el dirfd se trunca a int y
+  los argumentos extra se ignoran. La prueba
+  es `init-directorio/dueno.c`: `CHOWN.ELF` de
+  14040 bytes, clusters 8200 a 8213; corre el
+  último, desde anillo 3 verifica todo eso,
+  restaura 0/0 en raíz y consola y sale 146
+  por `exit_group`, códigos de fallo 669 a
+  677, con CHMOD/ENLACE/STATFS/ACCESO/LISTA/
+  ABRIR/CHDIR/CWD/TIEMPO/RESID/GRUPOS/HORA/
+  DORMIR/RESOL/PADRE/UMASK/NOMBRE/SCHED/PRIO/
+  GRUPO/RUSAGE/MREMAP/MLOCK/BRK/MSYNC/ACONSE/
+  SYNC/FALLOC/FTRUNC/PREADV2/PREADV/PREAD/
+  STAT/MEMFD/VEC/TIMER/SELECT/POLL/EVFD/
+  EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/IDENT/
+  HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+  AUXV/INITELF/INITPIE/GOPIE intactos
+  saliendo 145/144/143/142/141/140/139/138/
+  137/136/135/134/133/132/131/130/129/128/
+  127/126/125/124/123/122/121/120/119/118/
+  117/116/115/114/113/112/111/110/109/108/
+  107/106/105/104/103/102/101/100/99/98/97/
+  96/95/94/93/92/91/85/86/90 en la misma
+  corrida. Suite: 176 marcadores derivados,
+  175 exigibles en QEMU y 1 exento ath9k de
+  hardware real, medición 995 ticks/s. Límites
+  honestos: solo la raíz y la consola guardan
+  dueño, sin usuarios ni persistencia entre
+  arranques, la arena sigue acotada tras la
+  imagen y el runtime Go todavía no corre
+  encima porque le falta `clone`/hilos de
+  verdad y una arena mayor; sin WiFi real
+  todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m647-chown-2026-12-26.log`.
