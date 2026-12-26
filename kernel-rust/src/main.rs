@@ -2924,7 +2924,9 @@ unsafe fn idt_init() {
 //     solo byte. Sin esto, anillo 3 podria usar escribir como
 //     lector de memoria del nucleo por la consola.
 //   2 ticks: devuelve los ticks del temporizador APIC.
-//   3 version: devuelve 0x000C0057 (etapa 12, revision 81:
+//   3 version: devuelve 0x000C0058 (etapa 12, revision 82:
+//     M-601 sync_file_range/readahead/fadvise64 estilo
+//     Linux, verificado contra el Linux real tras
 //     M-599 fsync/fdatasync/sync/syncfs estilo Linux,
 //     verificado contra el Linux real tras M-598
 //     fallocate estilo Linux sobre el memfd,
@@ -3404,7 +3406,7 @@ unsafe fn idt_init() {
 // solo, el de la unica pagina de usuario, declarado.
 
 const SYSCALL_VECTOR: usize = 0x80;
-const SYSCALL_VERSION: u64 = 0x000C_0057;
+const SYSCALL_VERSION: u64 = 0x000C_0058;
 // Registro fechado del init (M-493, llamada 16): bufer acotado
 // en memoria del nucleo; desde M-498 rota descartando las
 // lineas completas mas viejas y contando las descartadas.
@@ -9279,6 +9281,127 @@ fn linux_syncfs(fd: u64) -> u64 {
     0
 }
 
+// ---------------- consejo de E/S estilo Linux (M-601) ----------------
+// Trigesima pieza de la capa minima que el runtime Go
+// espera, tras fsync de M-599: la familia de consejo de
+// E/S, sync_file_range (277), readahead (187) y
+// fadvise64 (221), verificada contra la semantica del
+// Linux real medida con syscall cruda sobre memfd,
+// tuberia, eventfd, epoll, timerfd y consola de
+// caracteres. sync_file_range devuelve 0 sobre el
+// memfd, el unico archivo regular todavia, con
+// banderas 0..7 (WAIT_BEFORE|WRITE|WAIT_AFTER) y
+// desplazamiento y longitud ignorados, tambien
+// negativos o enormes, sin mover posicion, contenido,
+// tamano ni tiempos, porque el dato ya vive en memoria
+// y no hay disco detras que vaciar por rangos;
+// banderas con bits fuera de 0x7 dan -22 EINVAL
+// mandando sobre el -29 ESPIPE de tuberia en ambas
+// direcciones, eventfd, epoll, timerfd y consola, y
+// descriptor malo da -9 EBADF mandando sobre las
+// banderas. readahead devuelve 0 sobre el memfd con
+// desplazamiento y cuenta ignorados, tambien mas alla
+// del fin, sin mover posicion ni tiempos: no hay
+// cache de paginas que precargar porque el memfd ya
+// vive en memoria, declarado sin fingir precarga;
+// descriptores de solo escritura (extremo de escritura
+// de tuberia y consola stdout/stderr) dan -9 EBADF y
+// los legibles no regulares (extremo de lectura,
+// eventfd, epoll, timerfd y stdin) dan -22 EINVAL,
+// como el Linux real. fadvise64 devuelve 0 sobre el
+// memfd y tambien sobre eventfd, epoll, timerfd y
+// consola con consejo 0..5 (NORMAL, RANDOM,
+// SEQUENTIAL, WILLNEED, DONTNEED y NOREUSE) y
+// desplazamiento y longitud ignorados; consejo fuera
+// de rango da -22 EINVAL, pero la tuberia en ambas
+// direcciones da -29 ESPIPE mandando sobre el consejo
+// invalido, y descriptor malo da -9 EBADF mandando
+// sobre todo; DONTNEED no descarta el contenido del
+// memfd, como el Linux real. Los sellos del memfd no
+// frenan ninguna de las tres. Limite honesto
+// declarado: sin namespace de archivos ni archivos de
+// disco todavia, la FAT del cargador no se finge como
+// ese namespace; sin cache de paginas que precargar,
+// descartar ni sincronizar por rangos, el consejo se
+// valida y se acepta sin fingir efecto sobre disco;
+// solo el memfd es archivo regular y su contenido ya
+// esta en memoria, sin mmap del memfd todavia.
+fn linux_sync_file_range(fd: u64, banderas: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    if banderas & !0x7 != 0 {
+        // WAIT_BEFORE|WRITE|WAIT_AFTER y nada mas:
+        // -EINVAL antes que ESPIPE, como Linux.
+        return (-22i64) as u64;
+    }
+    if fd_desc_memfd(entrada & 0xff).is_none() {
+        // Tuberia, consola, epoll, eventfd y timerfd:
+        // -ESPIPE, como el Linux real.
+        return (-29i64) as u64;
+    }
+    // El memfd ya vive en memoria: ningun rango que
+    // vaciar, sin mover posicion ni tiempos.
+    0
+}
+
+fn linux_readahead(fd: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: descriptor malo
+    };
+    let descripcion = entrada & 0xff;
+    if fd_desc_memfd(descripcion).is_some() {
+        // Sin cache de paginas que precargar: el memfd
+        // ya vive en memoria, 0 declarado sin fingir.
+        return 0;
+    }
+    if fd_desc_escritura(descripcion) {
+        // Solo escritura (tuberia y consola de salida):
+        // -EBADF, como el Linux real.
+        return (-9i64) as u64;
+    }
+    // Legible no regular (tuberia de lectura, stdin,
+    // epoll, eventfd y timerfd): -EINVAL.
+    (-22i64) as u64
+}
+
+fn linux_fadvise64(fd: u64, consejo: u64) -> u64 {
+    let pid = CURRENT_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return (-9i64) as u64; // -EBADF: sin proceso
+    }
+    let slot = proc_slot(pid);
+    let entrada = match fd_entry(slot, fd) {
+        Some(v) => v,
+        None => return (-9i64) as u64, // -EBADF: manda primero
+    };
+    if fd_desc_tuberia(entrada & 0xff).is_some() {
+        // Tuberia en ambas direcciones: -ESPIPE
+        // mandando sobre el consejo, como Linux.
+        return (-29i64) as u64;
+    }
+    if consejo > 5 {
+        // NORMAL..NOREUSE y nada mas: -EINVAL.
+        return (-22i64) as u64;
+    }
+    // Memfd, consola, epoll, eventfd y timerfd: el
+    // consejo se acepta sin fingir cache que mover;
+    // DONTNEED no descarta el contenido del memfd.
+    0
+}
+
 // ---------------- metadatos estilo Linux (M-592) ----------------
 // Vigesima tercera pieza de la capa minima que el
 // runtime Go espera, tras la pila de M-548, la entrada
@@ -10585,8 +10708,8 @@ unsafe fn linux_get_robust_list(
 // PR_GET_NAME (16). Honestidad declarada, sin fingir:
 //   uname devuelve sysname ChaseOS (no se finge Linux),
 //     nodename chaseos, release y version derivados de la
-//     version ABI de la ventanilla (etapa 12, revision 81,
-//     0x000C0057), machine x86_64 y domainname (none)
+//     version ABI de la ventanilla (etapa 12, revision 82,
+//     0x000C0058), machine x86_64 y domainname (none)
 //     porque no hay dominio de red configurado. El bufer
 //     entero (390 bytes, 6 campos de 65) se valida con
 //     user_buffer_ok o devuelve -14 EFAULT sin escribir
@@ -10618,8 +10741,8 @@ unsafe fn linux_uname(destino: u64) -> u64 {
     let campos: [&[u8]; 6] = [
         b"ChaseOS",
         b"chaseos",
-        b"12.81",
-        b"#81 ChaseOS ABI 0x000C0057",
+        b"12.82",
+        b"#82 ChaseOS ABI 0x000C0058",
         b"x86_64",
         b"(none)",
     ];
@@ -11373,6 +11496,28 @@ extern "C" fn chase_linux_syscall_handler(
             // sync(): sincroniza todo y devuelve 0
             // siempre, sin argumentos (M-599).
             0
+        }
+        277 => {
+            // sync_file_range(fd, desplazamiento,
+            // longitud, banderas): 0 sobre el memfd
+            // con banderas 0..7, -EINVAL con bits
+            // fuera, -ESPIPE sobre lo no regular y
+            // -EBADF si el descriptor es malo (M-601).
+            linux_sync_file_range(arg1, arg4)
+        }
+        187 => {
+            // readahead(fd, desplazamiento, cuenta):
+            // 0 sobre el memfd sin cache que
+            // precargar, -EBADF de solo escritura,
+            // -EINVAL legible no regular (M-601).
+            linux_readahead(arg1)
+        }
+        221 => {
+            // fadvise64(fd, desplazamiento, longitud,
+            // consejo): 0 con consejo 0..5 salvo
+            // tuberia -ESPIPE mandando sobre el
+            // consejo invalido, -EBADF malo (M-601).
+            linux_fadvise64(arg1, arg4)
         }
         5 => unsafe {
             // fstat(fd, stat): metadatos reales de la
@@ -12744,7 +12889,7 @@ global_asm!(
     "jne 3f",
     "mov rax, 3",
     "int 0x80",
-    "cmp rax, 0x000c0057",
+    "cmp rax, 0x000c0058",
     "jne 3f",
     "mov rax, 2",
     "int 0x80",
@@ -22327,6 +22472,14 @@ unsafe fn report_loader() {
     // cerrado -EBADF y sellos sin frenar, y sale 119
     // por exit_group.
     let sync_elf = loader_run(b"SYNC.ELF");
+    // M-601: ACONSE.ELF (init-aconsejar/aconsejar.c,
+    // -pie) verifica sync_file_range/readahead/
+    // fadvise64 desde anillo 3: consejo de E/S sobre
+    // el memfd y lo no regular con su orden de
+    // validacion exacto, sellos sin frenar, DONTNEED
+    // sin descartar contenido y tiempos intactos, y
+    // sale 120 por exit_group.
+    let aconse_elf = loader_run(b"ACONSE.ELF");
     let ram_mib = USABLE_PAGES * 4096 / (1024 * 1024);
     let init_esperado: u64 = if ram_mib == 0 {
         82
@@ -22733,6 +22886,16 @@ unsafe fn report_loader() {
         serial_write("CHASEOS_RUST_LINUX_FSYNC_OK\n");
     } else {
         print("cargador: la verificacion fsync Linux no paso, sin OK\n");
+    }
+    // M-601: el marcador aconsejar solo sale si
+    // ACONSE.ELF salio 120 (sync_file_range/
+    // readahead/fadvise64 verificados en anillo 3) y
+    // el nucleo sigue vivo en la version nueva.
+    if aconse_elf == Ok(120) && alive_version == SYSCALL_VERSION {
+        print("cargador: aconsejar Linux sync_file_range/readahead/fadvise64 verificados, el consejo sobre el memfd no mueve posicion ni tiempos y DONTNEED no descarta contenido\n");
+        serial_write("CHASEOS_RUST_LINUX_ACONSEJAR_OK\n");
+    } else {
+        print("cargador: la verificacion aconsejar Linux no paso, sin OK\n");
     }
 }
 

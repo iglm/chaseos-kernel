@@ -4505,3 +4505,83 @@ aceptación), `docs/ROADMAP.md` (hoja de ruta honesta),
   una arena mayor; sin WiFi real todavía (ChaseOS
   Debian sigue siendo el usable). Evidencia
   `evidencia/prueba-qemu-m599-fsync-2026-12-25.log`.
+
+- **sync_file_range/readahead/fadvise64 estilo
+  Linux** (M-601, marcador
+  `CHASEOS_RUST_LINUX_ACONSEJAR_OK`, versión de la
+  ventanilla `0x000C0058`): trigésima pieza de la
+  capa mínima de llamadas Linux que el runtime Go
+  espera, tras fsync de M-599. Es la familia de
+  consejo de E/S: `sync_file_range` (277),
+  `readahead` (187) y `fadvise64` (221), verificada
+  contra la semántica del Linux real medida con
+  syscall cruda sobre memfd, tubería, eventfd,
+  epoll, timerfd y consola de caracteres.
+  `sync_file_range` devuelve 0 sobre el memfd, el
+  único archivo regular todavía, con banderas 0..7
+  (WAIT_BEFORE|WRITE|WAIT_AFTER) y desplazamiento y
+  longitud ignorados, también negativos o enormes,
+  sin mover la posición, sin tocar contenido ni
+  tamaño y sin actualizar ningún tiempo (acceso,
+  modificación y cambio quedan como estaban,
+  también durmiendo 1,1 s entre medias por la
+  resolución RTC declarada de 1 s), porque el dato
+  ya vive en memoria y no hay disco detrás que
+  vaciar por rangos; banderas con bits fuera de 0x7
+  dan -22 EINVAL mandando sobre el -29 ESPIPE de
+  tubería en ambas direcciones, eventfd, epoll,
+  timerfd y consola stdin, stdout y stderr, y
+  descriptor malo da -9 EBADF mandando sobre las
+  banderas. `readahead` devuelve 0 sobre el memfd
+  con desplazamiento y cuenta ignorados, también
+  más allá del fin, sin mover posición ni tiempos:
+  no hay caché de páginas que precargar porque el
+  memfd ya vive en memoria, declarado sin fingir
+  precarga; descriptores de solo escritura (extremo
+  de escritura de tubería y consola stdout y
+  stderr) dan -9 EBADF y los legibles no regulares
+  (extremo de lectura, eventfd, epoll, timerfd y
+  stdin) dan -22 EINVAL, como el Linux real.
+  `fadvise64` devuelve 0 sobre el memfd y también
+  sobre eventfd, epoll, timerfd y consola con
+  consejo 0..5 (NORMAL, RANDOM, SEQUENTIAL,
+  WILLNEED, DONTNEED y NOREUSE) y desplazamiento y
+  longitud ignorados; consejo fuera de rango da -22
+  EINVAL, pero la tubería en ambas direcciones da
+  -29 ESPIPE mandando sobre el consejo inválido, y
+  descriptor malo da -9 EBADF mandando sobre todo;
+  DONTNEED no descarta el contenido del memfd, como
+  el Linux real. Los sellos del memfd (WRITE,
+  FUTURE_WRITE, GROW, SHRINK y SEAL, solos o
+  combinados) no frenan ninguna de las tres. La
+  prueba es `init-aconsejar/aconsejar.c` compilado
+  en cada corrida con `cc -nostdlib -pie
+  --hash-style=sysv`: `ACONSE.ELF` de 18264 bytes,
+  clusters 5600 a 5617, código 5817, datos 480,
+  entrada 8407; desde anillo 3 verifica todo lo
+  anterior y sale 120 por `exit_group` con 225
+  llamadas y cs puerta `0x0043`, con códigos de
+  fallo distintos 458 a 467, y con SYNC/FALLOC/
+  FTRUNC/PREADV2/PREADV/PREAD/STAT/MEMFD/VEC/TIMER/
+  SELECT/POLL/EVFD/EPOLL/TUBO/FD/MADV/SEN/LIM/AFIN/
+  IDENT/HILOS/AZAR/RELOJ/FUTEX/MMAP/TLS/SYSCALL/
+  AUXV/INITELF/INITPIE/GOPIE intactos saliendo 119/
+  118/117/116/115/114/113/112/111/110/109/108/107/
+  106/105/104/103/102/101/100/99/98/97/96/95/94/93/
+  92/91/85/86/90 en la misma corrida. Suite: 150
+  marcadores derivados, 149 exigibles en QEMU y 1
+  exento ath9k de hardware real, segunda medición
+  1001 ticks/s. Límites honestos: sin namespace de
+  archivos ni archivos de disco todavía, la FAT del
+  cargador no se finge como ese namespace; sin caché
+  de páginas que precargar, descartar ni sincronizar
+  por rangos, el consejo se valida y se acepta sin
+  fingir efecto sobre disco; solo el memfd es
+  archivo regular y su contenido ya está en memoria,
+  sin `mmap` del memfd todavía; la arena `mmap`
+  sigue acotada tras la imagen y el runtime Go
+  todavía no corre encima porque le falta
+  `clone`/hilos de verdad y una arena mayor; sin
+  WiFi real todavía (ChaseOS Debian sigue siendo el
+  usable). Evidencia
+  `evidencia/prueba-qemu-m601-aconsejar-2026-12-25.log`.
